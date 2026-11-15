@@ -110,6 +110,22 @@ pub fn paint_stills(root: &Element) {
             .get_attribute("data-mascot")
             .and_then(|name| State::from_name(&name))
             .unwrap_or(State::Idle);
+        // Size the backing store to the canvas's real displayed size times
+        // the device pixel ratio. Without this the still is painted at a
+        // fixed STILL_SIDE and the CSS stretches it up (the 220px overview
+        // mascot from a 76px image), which looks pixelated on HiDPI screens.
+        let ratio = dom::window().device_pixel_ratio().clamp(1.0, 3.0);
+        let rect = canvas.get_bounding_client_rect();
+        let css = rect.width().max(rect.height());
+        let side = if css > 0.0 {
+            ((css * ratio).round() as u32).clamp(STILL_SIDE, 512)
+        } else {
+            STILL_SIDE
+        };
+        if canvas.width() != side {
+            canvas.set_width(side);
+            canvas.set_height(side);
+        }
         // A moment into the state, where its pose has settled.
         paint(
             &canvas,
