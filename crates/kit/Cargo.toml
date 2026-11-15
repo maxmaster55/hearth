@@ -1,0 +1,17 @@
+[package]
+name = "hearth-kit"
+description = "What Hearth's servers share: database, login, jobs and notifications."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hearth-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "io-util"] }
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
+rusqlite = { version = "0.42", features = ["bundled", "fallible_uint"] }
+ureq = "3"

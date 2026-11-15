@@ -1,0 +1,472 @@
+//! `hearthd` serves the Hearth UI and streams live host state to it.
+//!
+//! One task samples the machine every second, others poll Docker, and every
+//! browser tab gets its own WebSocket fed from them all.
+
+mod alerts;
+mod apps;
+mod db;
+mod docker;
+mod files;
+mod host;
+mod ops;
+mod smart;
+mod store;
+mod term;
+mod ws;
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use axum::extract::DefaultBodyLimit;
+use axum::routing::get;
+use axum::Router;
+use hearth_proto::{App, AppState, Caps, DiskHealth, Event, Level, ServerMsg, Snapshot};
+use tokio::process::Command;
+use tokio::sync::{broadcast, watch};
+use tower_http::services::ServeDir;
+
+use alerts::Alerts;
+use db::{Db, Store};
+use docker::{Docker, Inspected, Usage};
+use hearth_kit::jobs::Jobs;
+pub use hearth_kit::now;
+use hearth_kit::{auth, data_dir, die, jobs, notify};
+
+/// How many events a newly connected browser is shown.
+const EVENT_BACKLOG: usize = 30;
+const APP_POLL: Duration = Duration::from_secs(3);
+const STATS_POLL: Duration = Duration::from_secs(5);
+const UPDATE_CHECK: Duration = Duration::from_secs(6 * 3600);
+const SMART_CHECK: Duration = Duration::from_secs(30 * 60);
+/// Largest file the browser may upload in one request.
+const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
+
+pub struct Config {
+    pub demo: bool,
+    /// One folder per managed app, each holding a compose file.
+    pub stacks: PathBuf,
+    pub catalog: PathBuf,
+    pub backups: PathBuf,
+    /// The folder the file browser is confined to, when it is enabled.
+    pub files: Option<PathBuf>,
+    pub caps: Caps,
+    /// User and group that own the data folder; apps are told to run as them.
+    pub owner: (u32, u32),
+}
+
+pub struct Shared {
+    pub snapshot: watch::Sender<Snapshot>,
+    /// Messages for every open browser: events, job output.
+    pub wire: broadcast::Sender<ServerMsg>,
+    pub db: Arc<Db>,
+    pub auth: Arc<auth::Auth>,
+    pub docker: Docker,
+    pub jobs: Jobs,
+    pub alerts: Alerts,
+    pub config: Config,
+    /// Docker's containers as of the last poll.
+    pub containers: RwLock<Vec<Inspected>>,
+    pub usage: RwLock<HashMap<String, Usage>>,
+    /// Images for which the registry has something newer.
+    pub updatable: RwLock<HashSet<String>>,
+    pub health: RwLock<HashMap<String, DiskHealth>>,
+}
+
+impl Shared {
+    /// Records something that happened and tells every browser.
+    pub fn emit(&self, app: Option<&str>, text: impl Into<String>) {
+        let event = Event {
+            time: now(),
+            app: app.map(str::to_owned),
+            text: text.into(),
+        };
+        self.db.add_event(&event);
+        // No receivers just means no browser is open.
+        let _ = self.wire.send(ServerMsg::Event(event));
+    }
+
+    /// `docker compose` for one app, with the variables catalog files expect.
+    pub fn compose(&self, id: &str, file: &Path, args: &[&str]) -> Command {
+        let file_arg = file.to_string_lossy();
+        let mut full = vec!["compose", "--project-name", id, "--file", &file_arg];
+        full.extend(args);
+        let mut command = self.docker.command(&full, file.parent());
+        command
+            .env("AppID", id)
+            .env("PUID", self.config.owner.0.to_string())
+            .env("PGID", self.config.owner.1.to_string())
+            .env("TZ", timezone());
+        command
+    }
+
+    /// Asks Docker for its containers and publishes the app list.
+    pub async fn refresh_apps(self: &Arc<Self>) -> Result<(), String> {
+        let containers = self.docker.containers().await?;
+        let stacks = apps::scan_stacks(&self.config.stacks);
+        let apps = apps::assemble(
+            &containers,
+            &stacks,
+            &self.usage.read().unwrap(),
+            &self.db.pins(),
+            &self.updatable.read().unwrap(),
+        );
+        *self.containers.write().unwrap() = containers;
+        self.publish_apps(apps);
+        self.refresh_alerts();
+        Ok(())
+    }
+
+    /// Publishes a new app list, and reports what changed as events.
+    fn publish_apps(&self, apps: Vec<App>) {
+        let previous = self.snapshot.borrow().apps.clone();
+        if previous == apps {
+            return;
+        }
+        // The first list after start is not news.
+        if !previous.is_empty() {
+            for app in &apps {
+                match previous.iter().find(|p| p.id == app.id) {
+                    Some(old) if old.running() != app.running() => {
+                        let verb = if app.running() { "started" } else { "stopped" };
+                        self.emit(Some(&app.name), format!("{} {verb}", app.name));
+                    }
+                    Some(old) if old.state != app.state && app.state == AppState::Restarting => {
+                        self.emit(Some(&app.name), format!("{} is restarting", app.name));
+                    }
+                    None => self.emit(Some(&app.name), format!("{} was added", app.name)),
+                    _ => {}
+                }
+            }
+            for old in previous
+                .iter()
+                .filter(|p| !apps.iter().any(|a| a.id == p.id))
+            {
+                self.emit(Some(&old.name), format!("{} was removed", old.name));
+            }
+        }
+        self.snapshot.send_modify(|s| s.apps = apps);
+    }
+
+    /// Re-evaluates the alert rules; new and cleared problems become events
+    /// and, when an address is set, notifications.
+    pub fn refresh_alerts(self: &Arc<Self>) {
+        let found = alerts::evaluate(&self.snapshot.borrow(), &self.containers.read().unwrap());
+        let (current, change) = self.alerts.apply(found, now());
+        for alert in &change.raised {
+            self.emit(None, alert.text.clone());
+            self.notify("Hearth alert", &alert.text, alert.level);
+        }
+        for alert in &change.resolved {
+            let text = format!("Resolved: {}", alert.text);
+            self.emit(None, text.clone());
+            self.notify("Hearth", &text, Level::Info);
+        }
+        self.snapshot.send_if_modified(|s| {
+            let changed = s.alerts != current;
+            if changed {
+                s.alerts = current;
+            }
+            changed
+        });
+    }
+
+    /// Pushes a notification in the background, if an address is set.
+    pub fn notify(self: &Arc<Self>, title: &str, text: &str, level: Level) {
+        let Some(url) = self.db.get(ops::NOTIFY_KEY).filter(|url| !url.is_empty()) else {
+            return;
+        };
+        let host = self.snapshot.borrow().host.clone();
+        let title = if host.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title} ({host})")
+        };
+        let text = text.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Err(message) = notify::send(&url, &title, &text, level) {
+                eprintln!("hearthd: {message}");
+            }
+        });
+    }
+}
+
+/// The zone name apps should use, as the system has it configured.
+fn timezone() -> String {
+    std::env::var("TZ")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/timezone").ok())
+        .map(|zone| zone.trim().to_owned())
+        .filter(|zone| !zone.is_empty())
+        .unwrap_or_else(|| "UTC".into())
+}
+
+struct Args {
+    bind: SocketAddr,
+    web: PathBuf,
+    data: PathBuf,
+    stacks: Option<PathBuf>,
+    catalog: PathBuf,
+    docker: PathBuf,
+    files: Option<PathBuf>,
+    demo: bool,
+    terminal: bool,
+    power: bool,
+}
+
+const HELP: &str = "\
+hearthd [options]
+
+  --bind ADDR       address to listen on (default 127.0.0.1:8787)
+  --web DIR         folder holding index.html and pkg/ (default ./web)
+  --data DIR        where Hearth keeps its database, stacks and backups
+                    (default ~/.local/share/hearth)
+  --stacks DIR      folder of apps, one sub-folder with a compose file each
+                    (default DATA/stacks)
+  --catalog DIR     app catalog in CasaOS app-store layout (default ./catalog)
+  --docker PATH     docker executable to use (default: docker)
+  --demo            simulate Docker with the bundled fake-docker
+
+Off unless asked for, because each is as powerful as a root shell:
+  --allow-terminal  a web terminal on the host and inside containers
+  --files DIR       a file browser confined to DIR
+  --allow-power     restart and shut down the machine from the UI";
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        bind: "127.0.0.1:8787".parse().unwrap(),
+        web: PathBuf::from("web"),
+        data: data_dir("hearth"),
+        stacks: None,
+        catalog: PathBuf::from("catalog"),
+        docker: PathBuf::from("docker"),
+        files: None,
+        demo: false,
+        terminal: false,
+        power: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |what: &str| it.next().ok_or(format!("{arg} needs {what}"));
+        match arg.as_str() {
+            "--bind" => {
+                let text = value("an address, like 0.0.0.0:8787")?;
+                args.bind = text.parse().map_err(|e| format!("--bind {text}: {e}"))?;
+            }
+            "--web" => args.web = value("a folder")?.into(),
+            "--data" => args.data = value("a folder")?.into(),
+            "--stacks" => args.stacks = Some(value("a folder")?.into()),
+            "--catalog" => args.catalog = value("a folder")?.into(),
+            "--docker" => args.docker = value("a path")?.into(),
+            "--files" => args.files = Some(value("a folder")?.into()),
+            "--demo" => args.demo = true,
+            "--allow-terminal" => args.terminal = true,
+            "--allow-power" => args.power = true,
+            "-h" | "--help" => {
+                println!("{HELP}");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument {other}; try --help")),
+        }
+    }
+    Ok(args)
+}
+
+#[tokio::main]
+async fn main() {
+    hearth_kit::init("hearthd");
+    let args = parse_args().unwrap_or_else(|message| die(message));
+    if !args.web.join("index.html").is_file() {
+        die(format!(
+            "no index.html in {}; pass --web or run from the project root",
+            args.web.display()
+        ));
+    }
+    if let Err(e) = std::fs::create_dir_all(&args.data) {
+        die(format!("cannot create {}: {e}", args.data.display()));
+    }
+    let db = Arc::new(
+        Db::open(&args.data.join("hearth.db"), db::MIGRATIONS)
+            .unwrap_or_else(|message| die(message)),
+    );
+
+    // Demo mode keeps its own stacks and a simulated Docker, so trying
+    // Hearth out never touches real containers.
+    let (docker, stacks) = if args.demo {
+        let fake = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("fake-docker")))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| die("--demo needs the fake-docker binary beside hearthd; build it with cargo build -p fake-docker"));
+        let state = args.data.join("demo/docker").to_string_lossy().into_owned();
+        (
+            Docker::new(fake, vec![("FAKE_DOCKER_STATE".into(), state)]),
+            args.data.join("demo/stacks"),
+        )
+    } else {
+        (
+            Docker::new(args.docker.clone(), Vec::new()),
+            args.stacks
+                .clone()
+                .unwrap_or_else(|| args.data.join("stacks")),
+        )
+    };
+    let backups = args.data.join("backups");
+    for dir in [&stacks, &backups] {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            die(format!("cannot create {}: {e}", dir.display()));
+        }
+    }
+    let files = args.files.as_ref().map(|dir| {
+        dir.canonicalize()
+            .unwrap_or_else(|e| die(format!("--files {}: {e}", dir.display())))
+    });
+    #[cfg(unix)]
+    let owner = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&args.data)
+            .map(|m| (m.uid(), m.gid()))
+            .unwrap_or((1000, 1000))
+    };
+    #[cfg(not(unix))]
+    let owner = (1000, 1000);
+
+    let auth = Arc::new(auth::Auth::new(db.clone(), "hearth_session"));
+    // Only for the default data folder: a custom one is a separate install.
+    if args.data == data_dir("hearth") {
+        import_legacy_password(&auth);
+    }
+    if !auth.has_password() {
+        eprintln!(
+            "hearthd: no password is set yet. Open the page to set one.\n\
+             hearthd: from another machine you will be asked for this setup code: {}",
+            auth.setup_code()
+        );
+    }
+    if !docker.available().await {
+        eprintln!("hearthd: Docker is not answering. The app list stays empty until it does; --demo simulates it.");
+    }
+
+    let (snapshot, _) = watch::channel(Snapshot::default());
+    let (wire, _) = broadcast::channel(256);
+    let shared = Arc::new(Shared {
+        snapshot,
+        jobs: {
+            let wire = wire.clone();
+            Jobs::new(move |id, title, state, line| {
+                // No receivers just means no browser is open.
+                let _ = wire.send(ServerMsg::Job {
+                    id,
+                    title,
+                    state,
+                    line,
+                });
+            })
+        },
+        wire,
+        db,
+        auth,
+        docker,
+        alerts: Alerts::default(),
+        config: Config {
+            demo: args.demo,
+            stacks,
+            catalog: args.catalog.clone(),
+            backups,
+            caps: Caps {
+                terminal: args.terminal,
+                files: files.is_some(),
+                power: args.power,
+            },
+            files,
+            owner,
+        },
+        containers: RwLock::default(),
+        usage: RwLock::default(),
+        updatable: RwLock::default(),
+        health: RwLock::default(),
+    });
+
+    tokio::spawn(host::sample_loop(shared.clone()));
+    tokio::spawn(app_loop(shared.clone()));
+    tokio::spawn(stats_loop(shared.clone()));
+    tokio::spawn(update_loop(shared.clone()));
+    tokio::spawn(smart_loop(shared.clone()));
+
+    let router = Router::new()
+        .route("/ws", get(ws::upgrade))
+        .route("/ws/term", get(term::upgrade))
+        .route("/api/files", get(files::list).post(files::act))
+        .route("/api/files/raw", get(files::download).post(files::upload))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD))
+        .fallback_service(ServeDir::new(&args.web))
+        .with_state(shared.clone())
+        .merge(shared.auth.routes());
+    hearth_kit::serve(router, args.bind).await;
+}
+
+/// Earlier versions kept the password hash in `~/.config/hearth/config.json`.
+fn import_legacy_password(auth: &auth::Auth) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let path = PathBuf::from(home).join(".config/hearth/config.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let hash = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v["password_hash"].as_str().map(str::to_owned));
+    if let Some(hash) = hash {
+        auth.import_hash(&hash);
+    }
+}
+
+/// Keeps the app list fresh. Commands also refresh it right away.
+async fn app_loop(shared: Arc<Shared>) {
+    let mut failing = false;
+    loop {
+        match shared.refresh_apps().await {
+            Ok(()) => failing = false,
+            Err(e) => {
+                // Say it once, not every three seconds.
+                if !failing {
+                    eprintln!("hearthd: cannot list apps: {e}");
+                }
+                failing = true;
+            }
+        }
+        tokio::time::sleep(APP_POLL).await;
+    }
+}
+
+/// Per-container CPU and memory. `docker stats` takes a second or two, so
+/// it runs on its own clock.
+async fn stats_loop(shared: Arc<Shared>) {
+    loop {
+        if let Ok(usage) = shared.docker.stats().await {
+            *shared.usage.write().unwrap() = usage;
+        }
+        tokio::time::sleep(STATS_POLL).await;
+    }
+}
+
+async fn update_loop(shared: Arc<Shared>) {
+    // Let the first container list arrive before asking about its images.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    loop {
+        ops::check_updates(&shared).await;
+        tokio::time::sleep(UPDATE_CHECK).await;
+    }
+}
+
+async fn smart_loop(shared: Arc<Shared>) {
+    loop {
+        let health = smart::read_all().await;
+        *shared.health.write().unwrap() = health;
+        tokio::time::sleep(SMART_CHECK).await;
+    }
+}

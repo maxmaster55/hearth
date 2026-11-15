@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""End-to-end check of hearthd, without a browser.
+
+Usage, from the project root, after `cargo build -p hearthd -p fake-docker`:
+
+    python3 scripts/check-server.py [--hearthd PATH]
+
+Starts `hearthd --demo` on a throwaway data folder, sets a password, opens the
+WebSocket and drives every command against the simulated Docker. Prints one
+line per check and exits non-zero if any fails. Needs only python3.
+"""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PASSWORD = "correct horse battery"
+failed = 0
+
+
+def check(name, ok, detail=""):
+    global failed
+    failed += not ok
+    print(("ok    " if ok else "FAIL  ") + name + (f"  [{detail}]" if detail else ""))
+
+
+class Socket:
+    """Just enough WebSocket to talk JSON text frames to hearthd."""
+
+    def __init__(self, port, cookie, path="/ws", origin=None):
+        self.sock = socket.create_connection(("127.0.0.1", port))
+        key = base64.b64encode(os.urandom(16)).decode()
+        lines = [f"GET {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", "Upgrade: websocket",
+                 "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
+        if cookie:
+            lines.append(f"Cookie: {cookie}")
+        if origin:
+            lines.append(f"Origin: {origin}")
+        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(1)
+            if not chunk:
+                break
+            head += chunk
+        self.status = int(head.split(b" ")[1]) if head else 0
+        self.buffer = b""
+        self.pending = []
+
+    def _read(self, count):
+        while len(self.buffer) < count:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("socket closed")
+            self.buffer += chunk
+        out, self.buffer = self.buffer[:count], self.buffer[count:]
+        return out
+
+    def _frame(self):
+        first, second = self._read(2)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", self._read(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", self._read(8))[0]
+        return first & 0x0F, self._read(length)
+
+    def send(self, message):
+        self._send_frame(0x1, json.dumps(message).encode())
+
+    def send_bytes(self, data):
+        self._send_frame(0x2, data)
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        head = bytes([0x80 | opcode])
+        if len(payload) < 126:
+            head += bytes([0x80 | len(payload)])
+        elif len(payload) < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", len(payload))
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", len(payload))
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def raw(self, timeout=5.0):
+        """The next frame as (opcode, bytes), or None on timeout."""
+        self.sock.settimeout(timeout)
+        try:
+            return self._frame()
+        except (socket.timeout, TimeoutError):
+            return None
+
+    def wait(self, want, timeout=10.0):
+        """The first message for which `want(message)` is true."""
+        for i, message in enumerate(self.pending):
+            if want(message):
+                return self.pending.pop(i)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            frame = self.raw(max(0.05, deadline - time.time()))
+            if frame is None:
+                break
+            if frame[0] == 0x1:
+                message = json.loads(frame[1])
+                if want(message):
+                    return message
+                self.pending.append(message)
+        return None
+
+    def of(self, kind, timeout=10.0):
+        return self.wait(lambda m: m["type"] == kind, timeout)
+
+    def apps(self, want, timeout=12.0):
+        """The app list of the first snapshot for which `want(apps by id)` is true."""
+        self.pending = [m for m in self.pending if m["type"] != "snapshot"]
+        found = self.wait(lambda m: m["type"] == "snapshot" and want({a["id"]: a for a in m["apps"]}), timeout)
+        return {a["id"]: a for a in found["apps"]} if found else None
+
+    def job(self, title_part, timeout=25.0):
+        """Waits for a job to end; returns (state, lines)."""
+        lines = []
+
+        def ended(m):
+            if m["type"] == "job" and title_part in m["title"]:
+                if m.get("line"):
+                    lines.append(m["line"])
+                return m["state"] != "running"
+            return False
+
+        done = self.wait(ended, timeout)
+        # The server frees the app a moment after announcing the end.
+        time.sleep(0.2)
+        return (done["state"] if done else "timeout"), lines
+
+
+def request(port, method, path, body=None, cookie=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    send = dict(headers or {})
+    if cookie:
+        send["Cookie"] = cookie
+    data = None
+    if isinstance(body, (bytes, bytearray)):
+        data = body
+    elif body is not None:
+        data = json.dumps(body).encode()
+        send["Content-Type"] = "application/json"
+    conn.request(method, path, body=data, headers=send)
+    response = conn.getresponse()
+    raw = response.read()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = raw
+    return response.status, parsed, response.getheader("Set-Cookie")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
+    parser.add_argument("--hearthd", default=os.path.join(target, "debug", "hearthd"))
+    args = parser.parse_args()
+    if not os.path.exists(args.hearthd):
+        sys.exit(f"check-server: {args.hearthd} is missing; run cargo build -p hearthd -p fake-docker")
+
+    port = free_port()
+    with tempfile.TemporaryDirectory() as tmp:
+        files = os.path.join(tmp, "shared")
+        os.makedirs(os.path.join(files, "docs"))
+        with open(os.path.join(files, "docs", "note.txt"), "w") as f:
+            f.write("hello")
+        with open(os.path.join(tmp, "secret.txt"), "w") as f:
+            f.write("outside")
+        command = [args.hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                   "--catalog", os.path.join(ROOT, "catalog"), "--data", os.path.join(tmp, "data"),
+                   "--files", files, "--allow-terminal", "--allow-power"]
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen(command, stderr=log)
+        try:
+            time.sleep(0.8)
+            run(port, tmp, files)
+            # Sessions and history must survive a restart.
+            server.terminate()
+            server.wait()
+            server = subprocess.Popen(command, stderr=log)
+            time.sleep(0.8)
+            after_restart(port)
+        finally:
+            server.terminate()
+            server.wait()
+            log.close()
+            if failed:
+                print("--- hearthd output ---")
+                print(open(os.path.join(tmp, "hearthd.log")).read()[-3000:])
+    sys.exit(1 if failed else 0)
+
+
+COOKIE = None
+
+
+def run(port, tmp, files):
+    global COOKIE
+    # ---- Login ------------------------------------------------------------
+    check("the socket refuses anyone not logged in", Socket(port, None).status == 401)
+    status, _, set_cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
+    COOKIE = (set_cookie or "").split(";")[0]
+    check("first run sets the password and logs in", status == 200 and COOKIE.startswith("hearth_session="))
+    check("a page from another site cannot open the socket", Socket(port, COOKIE, origin="http://evil.example").status == 403)
+    ws = Socket(port, COOKIE)
+    check("the socket opens with a session", ws.status == 101, ws.status)
+
+    hello = ws.of("hello")
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 2
+          and hello["caps"] == {"terminal": True, "files": True, "power": True}, hello and hello["caps"])
+
+    # ---- Apps -------------------------------------------------------------
+    apps = ws.apps(lambda a: len(a) == 8 and a["immich"]["mem"] > 0, 20)
+    check("eight apps, with per-app CPU and memory", apps is not None, apps and sorted(apps))
+    immich = apps["immich"]
+    check("a Compose project is one app with all its containers",
+          immich["stack"] and len(immich["containers"]) == 2 and immich["state"] == "running" and immich["port"] == 2283,
+          [c["name"] for c in immich["containers"]])
+    check("a stopped container is a stopped app", apps["qbittorrent"]["state"] == "stopped")
+    check("names, categories and ports are worked out",
+          (apps["home-assistant"]["name"], apps["jellyfin"]["category"], apps["jellyfin"]["port"]) == ("Home assistant", "Media", 8096))
+
+    ws.send({"type": "set_app", "id": "jellyfin", "running": False})
+    check("stopping an app", ws.apps(lambda a: a["jellyfin"]["state"] == "stopped") is not None)
+    event = ws.wait(lambda m: m["type"] == "event" and m["text"] == "Jellyfin stopped")
+    check("the stop is reported as an event", event is not None)
+    ws.send({"type": "set_app", "id": "immich", "running": False})
+    stopped = ws.apps(lambda a: a["immich"]["state"] == "stopped")
+    check("stopping a stack stops every container", stopped and all(c["state"] == "exited" for c in stopped["immich"]["containers"]))
+    ws.send({"type": "set_app", "id": "immich", "running": True})
+    ws.send({"type": "set_app", "id": "jellyfin", "running": True})
+    check("starting them again", ws.apps(lambda a: a["immich"]["state"] == "running" and a["jellyfin"]["state"] == "running") is not None)
+    ws.send({"type": "restart", "id": "pihole"})
+    check("restarting an app is reported", ws.wait(lambda m: m["type"] == "event" and m["text"] == "Pihole restarted") is not None)
+    ws.send({"type": "set_app", "id": "nope", "running": True})
+    error = ws.of("error")
+    check("an unknown app is refused with a reason", error and "no longer exists" in error["text"], error)
+
+    ws.send({"type": "pin", "id": "jellyfin", "pinned": True})
+    check("pinning an app", ws.apps(lambda a: a["jellyfin"]["pinned"]) is not None)
+
+    # ---- Details and logs ---------------------------------------------------
+    ws.send({"type": "watch", "id": "immich"})
+    detail = ws.of("app_detail")
+    database = next((c for c in detail["containers"] if "database" in c["name"]), None) if detail else None
+    env = dict(database["env"]) if database else {}
+    check("an app's details arrive when its page opens", detail and len(detail["containers"]) == 2
+          and detail["containers"][1]["ports"] == [{"host": 2283, "container": 2283, "proto": "tcp"}], detail)
+    check("secrets in the environment are masked", env.get("POSTGRES_PASSWORD") == "••••••••" and env.get("TZ") == "Etc/UTC", env)
+    first = ws.of("log")
+    check("its recent logs arrive, labelled per container", first and first["id"] == "immich" and len(first["lines"]) > 10
+          and all(l.startswith(("immich-server-1 | ", "immich-database-1 | ")) for l in first["lines"]), first and first["lines"][:1])
+    more = ws.of("log", 6)
+    check("new log lines keep streaming", more is not None and len(more["lines"]) >= 1)
+    ws.send({"type": "watch", "id": None})
+    # Read what was already on its way before the server heard that.
+    ws.wait(lambda m: False, 1.0)
+    ws.pending = [m for m in ws.pending if m["type"] != "log"]
+    check("logs stop when the page closes", ws.of("log", 4.5) is None)
+
+    # ---- Updates ------------------------------------------------------------
+    ws.send({"type": "check_updates"})
+    flagged = ws.apps(lambda a: a["pihole"]["update"] and a["nextcloud"]["update"], 30)
+    check("newer images are found by comparing digests", flagged is not None and not flagged["jellyfin"]["update"])
+    ws.send({"type": "update", "id": "pihole"})
+    error = ws.of("error")
+    check("a container not made with Compose cannot be updated, and says why", error and "not created with Compose" in error["text"], error)
+
+    # ---- Store, install, edit, back up, remove -------------------------------
+    ws.send({"type": "store"})
+    store = ws.of("store")
+    catalog = {a["id"]: a for a in store["apps"]} if store else {}
+    check("the catalog lists its apps", len(catalog) == 12 and catalog["uptimekuma"]["name"] == "Uptime Kuma"
+          and catalog["uptimekuma"]["port"] == 3001 and not catalog["uptimekuma"]["installed"], sorted(catalog))
+    ws.send({"type": "get_compose", "id": "uptimekuma", "store": True})
+    compose = ws.of("compose")
+    check("a catalog app's compose file can be read before installing", compose and "louislam/uptime-kuma" in compose["text"]
+          and compose["path"].endswith("stacks/uptimekuma/compose.yaml"), compose and compose["path"])
+    ws.send({"type": "install", "id": "uptimekuma", "compose": compose["text"]})
+    state, lines = ws.job("Installing Uptime Kuma")
+    check("installing runs as a job that shows its commands", state == "done" and any("compose" in l and "up --detach" in l for l in lines), lines[:2])
+    installed = ws.apps(lambda a: "uptimekuma" in a and a["uptimekuma"]["state"] == "running")
+    app = installed and installed["uptimekuma"]
+    check("the installed app is managed, named and has its icon", app and app["managed"] and app["name"] == "Uptime Kuma"
+          and app["port"] == 3001 and app["icon"].endswith("uptime-kuma.png"), app)
+    on_disk = os.path.join(tmp, "data", "demo", "stacks", "uptimekuma", "compose.yaml")
+    check("its compose file on disk is the plain file", os.path.exists(on_disk) and open(on_disk).read() == compose["text"])
+    ws.send({"type": "install", "id": "uptimekuma", "compose": compose["text"]})
+    error = ws.of("error")
+    check("installing twice is refused", error and "already installed" in error["text"], error)
+
+    ws.send({"type": "save_compose", "id": "uptimekuma", "text": "services: [oops"})
+    error = ws.of("error")
+    check("a broken compose file is refused and not written", error and "YAML" in error["text"] and open(on_disk).read() == compose["text"], error)
+    edited = compose["text"].replace('"3001:3001"', '"3002:3001"')
+    ws.send({"type": "save_compose", "id": "uptimekuma", "text": edited})
+    state, _ = ws.job("Applying changes to Uptime Kuma")
+    changed = ws.apps(lambda a: a["uptimekuma"]["containers"] and a["uptimekuma"]["state"] == "running")
+    ws.send({"type": "watch", "id": "uptimekuma"})
+    detail = ws.of("app_detail")
+    ws.send({"type": "watch", "id": None})
+    check("editing the compose file applies it", state == "done" and changed is not None and detail
+          and detail["containers"][0]["ports"][0]["host"] == 3002 and detail["compose_path"] == on_disk, detail)
+
+    ws.send({"type": "set_app", "id": "uptimekuma", "running": False})
+    ws.apps(lambda a: a["uptimekuma"]["state"] == "stopped")
+    ws.send({"type": "update", "id": "uptimekuma"})
+    state, lines = ws.job("Updating Uptime Kuma")
+    check("updating pulls, then recreates", state == "done" and any(" pull" in l for l in lines) and any("Pulled" in l for l in lines), lines[:3])
+
+    ws.send({"type": "backup", "id": "uptimekuma"})
+    state, lines = ws.job("Backing up Uptime Kuma")
+    backups = os.listdir(os.path.join(tmp, "data", "backups"))
+    check("a backup archive is written", state == "done" and len(backups) == 1 and backups[0].startswith("uptimekuma-") and backups[0].endswith(".tar.gz"), (state, lines, backups))
+    listing = subprocess.run(["tar", "-tzf", os.path.join(tmp, "data", "backups", backups[0])], capture_output=True, text=True).stdout if backups else ""
+    check("the archive holds the app's folder", "uptimekuma/compose.yaml" in listing, listing.strip())
+
+    broken = compose["text"].replace("louislam/uptime-kuma:1", "example/will-fail")
+    ws.send({"type": "save_compose", "id": "uptimekuma", "text": broken})
+    state, lines = ws.job("Applying changes to Uptime Kuma")
+    check("a failing job ends as failed and keeps Docker's own message", state == "failed" and any("pull access denied" in l for l in lines), lines[-2:])
+
+    ws.send({"type": "remove", "id": "uptimekuma", "delete_data": False})
+    state, _ = ws.job("Removing Uptime Kuma")
+    gone = ws.apps(lambda a: "uptimekuma" not in a)
+    folder = os.path.dirname(on_disk)
+    check("removing takes it down but keeps its data folder", state == "done" and gone is not None and os.path.isdir(folder) and not os.path.exists(on_disk))
+    ws.send({"type": "remove", "id": "jellyfin", "delete_data": True})
+    error = ws.of("error")
+    check("an app Hearth does not manage cannot be removed", error and "does not manage" in error["text"], error)
+    ws.send({"type": "install", "id": "../x", "compose": "services: {a: {image: b}}"})
+    error = ws.of("error")
+    check("a made-up catalog id is refused", error and "not in the catalog" in error["text"], error)
+
+    # ---- History, settings, power --------------------------------------------
+    time.sleep(1.2)
+    ws.send({"type": "history", "range": "hour"})
+    history = ws.of("history")
+    check("history answers with points", history and history["range"] == "hour" and isinstance(history["points"], list), history and len(history["points"]))
+    ws.send({"type": "set_notify", "url": "not a url"})
+    error = ws.of("error")
+    check("a bad notification address is refused", error and "https://" in error["text"], error)
+    ws.send({"type": "set_notify", "url": "http://127.0.0.1:9/hearth"})
+    settings = ws.of("settings")
+    check("a notification address is saved", settings and settings["notify_url"] == "http://127.0.0.1:9/hearth")
+    ws.send({"type": "test_notify"})
+    error = ws.of("error", 15)
+    check("a test to an address that is down says it was not delivered", error and "not delivered" in error["text"], error)
+    ws.send({"type": "set_notify", "url": ""})
+    ws.of("settings")
+    ws.send({"type": "power", "action": "restart"})
+    notice = ws.wait(lambda m: m["type"] == "notice" and "demo mode" in m["text"])
+    check("power is simulated in demo mode", notice is not None)
+
+    # ---- Files ----------------------------------------------------------------
+    status, _, _ = request(port, "GET", "/api/files?path=")
+    check("files need a login", status == 401, status)
+    status, listing, _ = request(port, "GET", "/api/files?path=", cookie=COOKIE)
+    check("the shared folder is listed", status == 200 and [e["name"] for e in listing["entries"]] == ["docs"] and listing["entries"][0]["dir"], listing)
+    status, body, _ = request(port, "GET", "/api/files/raw?path=docs/note.txt", cookie=COOKIE)
+    check("a file downloads", status == 200 and body == b"hello", body)
+    for escape in ["../secret.txt", "docs/../../secret.txt", "/etc/passwd"]:
+        status, body, _ = request(port, "GET", "/api/files/raw?path=" + escape, cookie=COOKIE)
+        check(f"reading {escape} is refused", status == 400 and b"outside" not in json.dumps(body).encode(), status)
+    status, _, _ = request(port, "POST", "/api/files/raw?path=docs/up.bin", body=b"\x00\x01binary", cookie=COOKIE)
+    check("a file uploads", status == 200 and open(os.path.join(files, "docs", "up.bin"), "rb").read() == b"\x00\x01binary")
+    status, _, _ = request(port, "POST", "/api/files/raw?path=docs/up.bin", body=b"again", cookie=COOKIE)
+    check("an upload does not overwrite", status == 409)
+    status, _, _ = request(port, "POST", "/api/files/raw?path=docs/x.bin", body=b"x", cookie=COOKIE, headers={"Origin": "http://evil.example"})
+    check("another site cannot upload", status == 403 and not os.path.exists(os.path.join(files, "docs", "x.bin")))
+    request(port, "POST", "/api/files", {"op": "mkdir", "path": "docs/new"}, cookie=COOKIE)
+    request(port, "POST", "/api/files", {"op": "rename", "path": "docs/up.bin", "to": "docs/new/moved.bin"}, cookie=COOKIE)
+    check("folders are made and files renamed", os.path.exists(os.path.join(files, "docs", "new", "moved.bin")))
+    status, _, _ = request(port, "POST", "/api/files", {"op": "delete", "path": "docs/new"}, cookie=COOKIE)
+    check("a folder is deleted", status == 200 and not os.path.exists(os.path.join(files, "docs", "new")))
+    status, _, _ = request(port, "POST", "/api/files", {"op": "delete", "path": ""}, cookie=COOKIE)
+    check("the shared folder itself cannot be deleted", status == 400 and os.path.isdir(files))
+
+    # ---- Terminal --------------------------------------------------------------
+    check("the terminal needs a login", Socket(port, None, "/ws/term").status == 401)
+    term = Socket(port, COOKIE, "/ws/term")
+    term.send({"cols": 100, "rows": 30})
+    term.send_bytes(b"echo hearth-$((6*7))\n")
+    output = b""
+    deadline = time.time() + 8
+    while time.time() < deadline and b"hearth-42" not in output:
+        frame = term.raw(1.0)
+        if frame and frame[0] == 0x2:
+            output += frame[1]
+    check("the terminal runs a real shell", b"hearth-42" in output, output[-80:])
+    term.sock.close()
+    check("a terminal for an unknown container is refused", Socket(port, COOKIE, "/ws/term?container=nope").status == 404)
+
+    # ---- Password ---------------------------------------------------------------
+    status, body, _ = request(port, "POST", "/api/password", {"current": "wrong wrong", "new": "another password"}, cookie=COOKIE)
+    check("changing the password needs the current one", status == 401, body)
+    status, _, _ = request(port, "POST", "/api/password", {"current": PASSWORD, "new": "another password"}, cookie=COOKIE)
+    status2, _, _ = request(port, "POST", "/api/login", {"password": "another password"})
+    check("the password changes", status == 200 and status2 == 200)
+    ws.sock.close()
+
+
+def after_restart(port):
+    status, session, _ = request(port, "GET", "/api/session", cookie=COOKIE)
+    check("the session survives a restart", status == 200 and session["authed"], session)
+    ws = Socket(port, COOKIE)
+    hello = ws.of("hello")
+    texts = [e["text"] for e in hello["events"]] if hello else []
+    check("the activity log survives a restart", "Jellyfin stopped" in texts and any("installed" in t for t in texts), texts[-3:])
+    apps = ws.apps(lambda a: len(a) >= 8)
+    check("pins survive a restart", apps and apps["jellyfin"]["pinned"])
+    ws.sock.close()
+
+
+if __name__ == "__main__":
+    main()

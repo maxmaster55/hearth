@@ -1,0 +1,10 @@
+{
+  "name": "Beacon",
+  "short_name": "Beacon",
+  "description": "Your home router: devices, firewall, Wi-Fi and VPN at a glance.",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#fdf7ff",
+  "theme_color": "#6a3fc4",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

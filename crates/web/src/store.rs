@@ -1,0 +1,164 @@
+//! The app store page, and the compose editor it shares with the app page.
+
+use hearth_proto::{ClientMsg, StoreApp};
+
+use crate::{dom, sheet, tiles, with, Ui};
+
+/// Why a compose file was asked for.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Purpose {
+    Install,
+    Edit,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    apps: Vec<StoreApp>,
+    filter: String,
+}
+
+impl Ui {
+    pub(crate) fn open_store(&mut self) {
+        self.send(&ClientMsg::Store);
+    }
+
+    pub(crate) fn on_store(&mut self, apps: Vec<StoreApp>) {
+        self.store.apps = apps;
+        self.render_store();
+    }
+
+    fn render_store(&mut self) {
+        let mut categories: Vec<&str> = self
+            .store
+            .apps
+            .iter()
+            .map(|a| a.category.as_str())
+            .collect();
+        categories.sort_unstable();
+        categories.dedup();
+        if !categories.contains(&self.store.filter.as_str()) {
+            self.store.filter = "All".into();
+        }
+        let chip = |name: &str, on: bool| {
+            format!(
+                r#"<button class="filter" data-filter="{0}" aria-pressed="{on}">{0}</button>"#,
+                dom::esc(name)
+            )
+        };
+        let mut chips = chip("All", self.store.filter == "All");
+        for category in &categories {
+            chips.push_str(&chip(category, self.store.filter == *category));
+        }
+        self.html(
+            "store-filters",
+            if categories.len() > 1 {
+                chips
+            } else {
+                String::new()
+            },
+        );
+
+        let mut cards = String::new();
+        for (index, app) in self.store.apps.iter().enumerate() {
+            if self.store.filter != "All" && app.category != self.store.filter {
+                continue;
+            }
+            let action = if app.installed {
+                format!(
+                    r##"<a class="more" href="#app/{}">Installed</a>"##,
+                    dom::esc(&app.id)
+                )
+            } else {
+                format!(
+                    r#"<button class="primary small" data-install="{}" type="button">Install</button>"#,
+                    dom::esc(&app.id)
+                )
+            };
+            cards.push_str(&format!(
+                r#"<article class="tile"><div class="tile-top"><span class="mini t{}" aria-hidden="true">{}</span><span class="state">{}</span></div><div><div class="tile-name">{}</div><p>{}</p></div>{action}</article>"#,
+                index % 4,
+                tiles::mark(&app.name, app.icon.as_deref()),
+                dom::esc(&app.category),
+                dom::esc(&app.name),
+                dom::esc(&app.tagline),
+            ));
+        }
+        dom::id("store-empty").set_hidden(!self.store.apps.is_empty());
+        self.html("store-grid", cards);
+    }
+
+    /// A compose file arrived: open the editor for whatever asked for it.
+    pub(crate) fn on_compose(&mut self, id: String, text: String, path: String) {
+        let Some(purpose) = self.compose_for.take() else {
+            return;
+        };
+        let (title, intro, ok) = match purpose {
+            Purpose::Install => {
+                let app = self.store.apps.iter().find(|a| a.id == id);
+                let name = app.map_or(id.as_str(), |a| a.name.as_str());
+                let about = app.map(|a| a.description.as_str()).unwrap_or_default();
+                (
+                    format!("Install {name}"),
+                    format!("<p>{}</p><p>This is the compose file that will be written. Change ports, folders or passwords here before installing.</p>", dom::esc(about)),
+                    "Install",
+                )
+            }
+            Purpose::Edit => (
+                "Edit compose file".to_owned(),
+                "<p>Saving applies the file straight away: containers whose settings changed are recreated.</p>".to_owned(),
+                "Save and apply",
+            ),
+        };
+        let body = format!(
+            r#"{intro}<p class="path"><code>{}</code></p><textarea id="sheet-compose" spellcheck="false" aria-label="Compose file">{}</textarea>"#,
+            dom::esc(&path),
+            dom::esc(&text)
+        );
+        sheet::ask(&title, &body, ok, false, move || {
+            let text = dom::id("sheet-compose").unchecked_text();
+            with(|ui| {
+                ui.request(match purpose {
+                    Purpose::Install => ClientMsg::Install { id, compose: text },
+                    Purpose::Edit => ClientMsg::SaveCompose { id, text },
+                })
+            });
+        });
+    }
+}
+
+/// The current value of a textarea.
+trait TextValue {
+    fn unchecked_text(&self) -> String;
+}
+
+impl TextValue for web_sys::HtmlElement {
+    fn unchecked_text(&self) -> String {
+        js_sys::Reflect::get(self, &"value".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) fn wire() {
+    dom::listen_forever(&dom::id("store-grid"), "click", |e: web_sys::Event| {
+        if let Some(id) =
+            dom::hit(&e, "[data-install]").and_then(|b| b.get_attribute("data-install"))
+        {
+            with(|ui| {
+                ui.compose_for = Some(Purpose::Install);
+                ui.request(ClientMsg::GetCompose { id, store: true });
+            });
+        }
+    });
+    dom::listen_forever(&dom::id("store-filters"), "click", |e: web_sys::Event| {
+        if let Some(name) =
+            dom::hit(&e, "[data-filter]").and_then(|b| b.get_attribute("data-filter"))
+        {
+            with(|ui| {
+                ui.store.filter = name;
+                ui.render_store();
+            });
+        }
+    });
+}

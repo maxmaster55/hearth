@@ -1,0 +1,28 @@
+[package]
+name = "hearth-ui"
+description = "What Hearth's frontends share: springs, shapes and DOM helpers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hearth-proto.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
+weave-web = { git = "https://github.com/maxmaster55/weave-motion" }
+weave-geometry = { git = "https://github.com/maxmaster55/weave-motion", features = ["std"] }
+mascot-core = { git = "https://github.com/maxmaster55/material-mascot" }
+weaver-charts = { git = "https://github.com/maxmaster55/weaver-charts", features = ["motion"] }
+weaver-icons = { git = "https://github.com/maxmaster55/weaver-icons", default-features = false, features = ["lucide"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "CanvasRenderingContext2d", "CloseEvent", "CssStyleDeclaration", "Document", "DomRect", "DomTokenList", "Element",
+    "Event", "EventTarget", "File", "FileList", "Blob", "Headers", "HtmlCanvasElement", "HtmlCollection", "ImageData",
+    "HtmlDialogElement", "HtmlElement", "HtmlInputElement", "KeyboardEvent", "Location",
+    "MediaQueryList", "MessageEvent", "MouseEvent", "Node", "NodeList", "PointerEvent",
+    "Request", "RequestInit", "Response", "Storage", "Text", "WebSocket", "Window",
+]

@@ -1,0 +1,40 @@
+# Nextcloud, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: nextcloud
+services:
+  nextcloud:
+    image: nextcloud:stable
+    restart: unless-stopped
+    depends_on:
+      - database
+    environment:
+      - POSTGRES_HOST=database
+      - POSTGRES_DB=nextcloud
+      - POSTGRES_USER=nextcloud
+      - POSTGRES_PASSWORD=change-me
+    ports:
+      - "8080:80"
+    volumes:
+      - ./data/nextcloud:/var/www/html
+  database:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=nextcloud
+      - POSTGRES_USER=nextcloud
+      - POSTGRES_PASSWORD=change-me
+    volumes:
+      - ./data/database:/var/lib/postgresql/data
+
+x-casaos:
+  title:
+    en_us: Nextcloud
+  tagline:
+    en_us: Your own cloud for files, calendar and contacts.
+  description:
+    en_us: >-
+      Nextcloud with a PostgreSQL database. Change the database password below before installing; it is only used between the two containers.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/nextcloud.png
+  category: Cloud
+  port_map: "8080"

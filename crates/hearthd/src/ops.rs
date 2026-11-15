@@ -1,0 +1,601 @@
+//! What each command from a browser does.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hearth_proto::{App, ClientMsg, Level, PowerAction, ServerMsg};
+use tokio::process::Command;
+
+use crate::db::Store;
+use crate::{apps, notify, now, store, Shared};
+
+pub const NOTIFY_KEY: &str = "notify_url";
+/// Backups kept per app; older ones are deleted.
+const KEEP_BACKUPS: usize = 5;
+
+type Reply = Result<Vec<ServerMsg>, String>;
+
+/// Runs one command. Returns messages for the browser that sent it, or the
+/// error to show there.
+pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
+    match msg {
+        // Following an app is per connection; `ws.rs` handles it.
+        ClientMsg::Watch { .. } => Ok(Vec::new()),
+        ClientMsg::SetApp { id, running } => set_app(shared, &id, running).await,
+        ClientMsg::Restart { id } => {
+            let app = find(shared, &id)?;
+            shared.docker.restart(&container_ids(&app)).await?;
+            shared.emit(Some(&app.name), format!("{} restarted", app.name));
+            refreshed(shared).await
+        }
+        ClientMsg::Pin { id, pinned } => {
+            find(shared, &id)?;
+            shared.db.set_pin(&id, pinned);
+            refreshed(shared).await
+        }
+        ClientMsg::Update { id } => {
+            let app = find(shared, &id)?;
+            update(shared, &app)?;
+            Ok(Vec::new())
+        }
+        ClientMsg::UpdateAll => {
+            let waiting: Vec<App> = shared
+                .snapshot
+                .borrow()
+                .apps
+                .iter()
+                .filter(|a| a.update)
+                .cloned()
+                .collect();
+            let mut started = 0;
+            let mut skipped = Vec::new();
+            for app in &waiting {
+                match update(shared, app) {
+                    Ok(()) => started += 1,
+                    Err(_) => skipped.push(app.name.clone()),
+                }
+            }
+            let text = match (started, skipped.is_empty()) {
+                (0, true) => "Everything is up to date.".to_owned(),
+                (_, true) => format!("Updating {started} {}.", plural(started, "app")),
+                (_, false) => format!(
+                    "Updating {started} {}. Skipped {}: not created with Compose, so Hearth cannot recreate them.",
+                    plural(started, "app"),
+                    skipped.join(", ")
+                ),
+            };
+            Ok(vec![ServerMsg::Notice { text }])
+        }
+        ClientMsg::CheckUpdates => {
+            let shared = shared.clone();
+            tokio::spawn(async move { check_updates(&shared).await });
+            Ok(vec![ServerMsg::Notice {
+                text: "Checking the registries for newer images.".into(),
+            }])
+        }
+        ClientMsg::History { range } => {
+            let db = shared.db.clone();
+            let points = tokio::task::spawn_blocking(move || db.history(range, now()))
+                .await
+                .unwrap_or_default();
+            Ok(vec![ServerMsg::History { range, points }])
+        }
+        ClientMsg::Store => {
+            let installed: Vec<String> = apps::scan_stacks(&shared.config.stacks)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            Ok(vec![ServerMsg::Store {
+                apps: store::list(&shared.config.catalog, &installed),
+            }])
+        }
+        ClientMsg::GetCompose { id, store: true } => {
+            let text = store::compose(&shared.config.catalog, &id)
+                .ok_or("That app is no longer in the catalog.")?;
+            let path = shared.config.stacks.join(&id).join(apps::COMPOSE_NAMES[0]);
+            Ok(vec![ServerMsg::Compose {
+                id,
+                text,
+                path: path.display().to_string(),
+            }])
+        }
+        ClientMsg::GetCompose { id, store: false } => {
+            let path = managed_file(shared, &id)?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+            Ok(vec![ServerMsg::Compose {
+                id,
+                text,
+                path: path.display().to_string(),
+            }])
+        }
+        ClientMsg::Install { id, compose } => install(shared, id, compose),
+        ClientMsg::SaveCompose { id, text } => save_compose(shared, id, text),
+        ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
+        ClientMsg::Backup { id } => backup(shared, id),
+        ClientMsg::Power { action } => power(shared, action).await,
+        ClientMsg::SetNotify { url } => {
+            let url = notify::check_url(&url)?;
+            if !shared.db.set(NOTIFY_KEY, &url) {
+                return Err("The address was not saved: the database could not be written.".into());
+            }
+            Ok(vec![ServerMsg::Settings { notify_url: url }])
+        }
+        ClientMsg::TestNotify => {
+            let url = shared
+                .db
+                .get(NOTIFY_KEY)
+                .filter(|u| !u.is_empty())
+                .ok_or("Save an address first.")?;
+            let sent = tokio::task::spawn_blocking(move || {
+                notify::send(
+                    &url,
+                    "Hearth",
+                    "This is a test. Alerts from your server will arrive like this.",
+                    Level::Info,
+                )
+            })
+            .await
+            .map_err(|_| "The test was interrupted.".to_owned())?;
+            sent.map(|()| {
+                vec![ServerMsg::Notice {
+                    text: "Test notification sent.".into(),
+                }]
+            })
+        }
+    }
+}
+
+fn plural(count: usize, word: &str) -> String {
+    if count == 1 {
+        word.to_owned()
+    } else {
+        format!("{word}s")
+    }
+}
+
+fn find(shared: &Shared, id: &str) -> Result<App, String> {
+    shared
+        .snapshot
+        .borrow()
+        .apps
+        .iter()
+        .find(|a| a.id == id)
+        .cloned()
+        .ok_or_else(|| "That app no longer exists.".to_owned())
+}
+
+fn container_ids(app: &App) -> Vec<String> {
+    app.containers.iter().map(|c| c.id.clone()).collect()
+}
+
+async fn refreshed(shared: &Arc<Shared>) -> Reply {
+    // The poll would catch up in a few seconds; this makes the page settle now.
+    let _ = shared.refresh_apps().await;
+    Ok(Vec::new())
+}
+
+/// The compose file of an app Hearth manages, or why it has none.
+fn managed_file(shared: &Shared, id: &str) -> Result<PathBuf, String> {
+    if !apps::valid_id(id) {
+        return Err("That is not an app Hearth manages.".into());
+    }
+    apps::compose_file(&shared.config.stacks.join(id)).ok_or_else(|| {
+        "Hearth does not manage this app: its compose file is not in the stacks folder.".into()
+    })
+}
+
+/// Runs a job on an app in the background. `then` runs afterwards with
+/// whether it succeeded; the app list is refreshed either way.
+fn spawn_job(
+    shared: &Arc<Shared>,
+    id: &str,
+    title: String,
+    steps: Vec<Command>,
+    then: impl FnOnce(&Arc<Shared>, bool) + Send + 'static,
+) -> Result<(), String> {
+    // Claim now, so a second click is refused instead of queued.
+    drop(shared.jobs.claim(id)?);
+    let (shared, id) = (shared.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let Ok(claim) = shared.jobs.claim(&id) else {
+            return;
+        };
+        let ok = shared.jobs.run(title, steps).await;
+        then(&shared, ok);
+        // The app is free again before the list refresh, which can be slow.
+        drop(claim);
+        let _ = shared.refresh_apps().await;
+    });
+    Ok(())
+}
+
+async fn set_app(shared: &Arc<Shared>, id: &str, running: bool) -> Reply {
+    let app = find(shared, id)?;
+    let ids = container_ids(&app);
+    if running && ids.is_empty() {
+        // A managed app that was taken down has no containers to start.
+        let file = managed_file(shared, id)?;
+        let name = app.name.clone();
+        let steps = vec![shared.compose(id, &file, &["up", "--detach", "--remove-orphans"])];
+        spawn_job(
+            shared,
+            id,
+            format!("Starting {}", app.name),
+            steps,
+            move |shared, ok| {
+                if !ok {
+                    shared.emit(Some(&name), format!("{name} could not be started"));
+                }
+            },
+        )?;
+        return Ok(Vec::new());
+    }
+    let done = if running {
+        shared.docker.start(&ids).await
+    } else {
+        shared.docker.stop(&ids).await
+    };
+    done.map_err(|e| {
+        format!(
+            "Could not {} {}: {e}",
+            if running { "start" } else { "stop" },
+            app.name
+        )
+    })?;
+    refreshed(shared).await
+}
+
+/// Pulls newer images for a Compose app and recreates what changed.
+fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
+    let file = apps::compose_path(&app.id, &shared.containers.read().unwrap(), &shared.config.stacks).ok_or_else(|| {
+        format!("{} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.", app.name)
+    })?;
+    let steps = vec![
+        shared.compose(&app.id, &file, &["pull"]),
+        shared.compose(&app.id, &file, &["up", "--detach", "--remove-orphans"]),
+    ];
+    let name = app.name.clone();
+    let images: Vec<String> = app.containers.iter().map(|c| c.image.clone()).collect();
+    spawn_job(
+        shared,
+        &app.id,
+        format!("Updating {}", app.name),
+        steps,
+        move |shared, ok| {
+            if ok {
+                let mut updatable = shared.updatable.write().unwrap();
+                for image in &images {
+                    updatable.remove(image);
+                }
+                shared.emit(Some(&name), format!("{name} updated"));
+            } else {
+                shared.emit(Some(&name), format!("Updating {name} failed"));
+            }
+        },
+    )
+}
+
+/// Compares each image in use with what its registry serves now.
+pub async fn check_updates(shared: &Arc<Shared>) {
+    let mut images: Vec<String> = shared
+        .containers
+        .read()
+        .unwrap()
+        .iter()
+        .map(|c| c.image.clone())
+        .collect();
+    images.sort();
+    images.dedup();
+    let mut found = std::collections::HashSet::new();
+    for image in images {
+        let local = shared.docker.local_digests(&image).await;
+        // No registry digest means it was built here; there is nothing to compare.
+        if local.is_empty() {
+            continue;
+        }
+        if let Ok(remote) = shared.docker.remote_digest(&image).await {
+            if !local.contains(&remote) {
+                found.insert(image);
+            }
+        }
+    }
+    let news = {
+        let mut updatable = shared.updatable.write().unwrap();
+        let news = found.difference(&updatable).count();
+        *updatable = found;
+        news
+    };
+    if news > 0 {
+        shared.emit(
+            None,
+            format!(
+                "Newer images are available for {news} {}",
+                plural(news, "image")
+            ),
+        );
+    }
+    let _ = shared.refresh_apps().await;
+}
+
+fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
+    if !apps::valid_id(&id) || store::compose(&shared.config.catalog, &id).is_none() {
+        return Err("That app is not in the catalog.".into());
+    }
+    let dir = shared.config.stacks.join(&id);
+    if apps::compose_file(&dir).is_some() {
+        return Err("That app is already installed.".into());
+    }
+    store::check_compose(&compose)?;
+    let file = dir.join(apps::COMPOSE_NAMES[0]);
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&file, &compose))
+        .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
+    let name = apps::Meta::parse(&compose)
+        .title
+        .unwrap_or_else(|| apps::display_name(&id));
+    let steps = vec![shared.compose(&id, &file, &["up", "--detach"])];
+    let title = name.clone();
+    spawn_job(
+        shared,
+        &id,
+        format!("Installing {name}"),
+        steps,
+        move |shared, ok| {
+            if ok {
+                shared.emit(Some(&title), format!("{title} installed"));
+            } else {
+                // The files stay, so the compose file can be fixed and started.
+                shared.emit(
+                    Some(&title),
+                    format!("Installing {title} failed; its compose file is kept"),
+                );
+            }
+        },
+    )?;
+    Ok(vec![ServerMsg::Notice {
+        text: format!("Installing {name}."),
+    }])
+}
+
+fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
+    let file = managed_file(shared, &id)?;
+    store::check_compose(&text)?;
+    // Write beside the file and rename, so a crash never leaves half of it.
+    let temp = file.with_extension("tmp");
+    std::fs::write(&temp, &text)
+        .and_then(|()| std::fs::rename(&temp, &file))
+        .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
+    let name = find(shared, &id)
+        .map(|a| a.name)
+        .unwrap_or_else(|_| apps::display_name(&id));
+    let steps = vec![shared.compose(&id, &file, &["up", "--detach", "--remove-orphans"])];
+    let title = name.clone();
+    spawn_job(
+        shared,
+        &id,
+        format!("Applying changes to {name}"),
+        steps,
+        move |shared, ok| {
+            let outcome = if ok {
+                "was changed"
+            } else {
+                "could not apply its new compose file"
+            };
+            shared.emit(Some(&title), format!("{title} {outcome}"));
+        },
+    )?;
+    Ok(vec![ServerMsg::Notice {
+        text: format!("Saved. Applying it to {name}."),
+    }])
+}
+
+fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
+    let file = managed_file(shared, &id)?;
+    let name = find(shared, &id)
+        .map(|a| a.name)
+        .unwrap_or_else(|_| apps::display_name(&id));
+    let steps = vec![shared.compose(&id, &file, &["down", "--remove-orphans"])];
+    let (title, app_id) = (name.clone(), id.clone());
+    spawn_job(
+        shared,
+        &id,
+        format!("Removing {name}"),
+        steps,
+        move |shared, ok| {
+            if !ok {
+                shared.emit(
+                    Some(&title),
+                    format!("Removing {title} failed; nothing was deleted"),
+                );
+                return;
+            }
+            // `managed_file` proved the id is a plain folder name under stacks.
+            let dir = shared.config.stacks.join(&app_id);
+            let deleted = if delete_data {
+                std::fs::remove_dir_all(&dir)
+            } else {
+                std::fs::remove_file(&file)
+            };
+            shared.db.set_pin(&app_id, false);
+            match (deleted, delete_data) {
+                (Ok(()), true) => {
+                    shared.emit(Some(&title), format!("{title} and its data were removed"))
+                }
+                (Ok(()), false) => shared.emit(
+                    Some(&title),
+                    format!("{title} was removed; its data is kept in {}", dir.display()),
+                ),
+                (Err(e), _) => shared.emit(
+                    Some(&title),
+                    format!("{title} was stopped, but its files could not be deleted: {e}"),
+                ),
+            }
+        },
+    )?;
+    Ok(vec![ServerMsg::Notice {
+        text: format!("Removing {name}."),
+    }])
+}
+
+/// Archives a managed app's folder (compose file and data) while it is stopped.
+fn backup(shared: &Arc<Shared>, id: String) -> Reply {
+    managed_file(shared, &id)?;
+    let app = find(shared, &id)?;
+    let archive = shared
+        .config
+        .backups
+        .join(format!("{id}-{}.tar.gz", stamp(now())));
+    let mut tar = Command::new("tar");
+    tar.arg("--create")
+        .arg("--gzip")
+        .arg("--file")
+        .arg(&archive);
+    tar.arg("--directory").arg(&shared.config.stacks).arg(&id);
+    let running = container_ids(&app)
+        .into_iter()
+        .filter(|_| app.running())
+        .collect::<Vec<_>>();
+    let mut steps = Vec::new();
+    if !running.is_empty() {
+        // Files copied while an app writes them can be inconsistent.
+        let mut args = vec!["stop"];
+        args.extend(running.iter().map(String::as_str));
+        steps.push(shared.docker.command(&args, None));
+    }
+    steps.push(tar);
+    let (name, prefix) = (app.name.clone(), format!("{id}-"));
+    spawn_job(
+        shared,
+        &id,
+        format!("Backing up {}", app.name),
+        steps,
+        move |shared, ok| {
+            // Start it again whether or not the archive was written.
+            if !running.is_empty() {
+                let (docker, ids) = (shared.docker.clone(), running);
+                tokio::spawn(async move { docker.start(&ids).await });
+            }
+            if ok {
+                prune_backups(&shared.config.backups, &prefix);
+                shared.emit(
+                    Some(&name),
+                    format!("{name} backed up to {}", archive.display()),
+                );
+            } else {
+                let _ = std::fs::remove_file(&archive);
+                shared.emit(Some(&name), format!("Backing up {name} failed"));
+            }
+        },
+    )?;
+    Ok(vec![ServerMsg::Notice {
+        text: format!(
+            "Backing up {}. It is stopped while its files are copied.",
+            app.name
+        ),
+    }])
+}
+
+fn prune_backups(dir: &std::path::Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with(prefix) && name.ends_with(".tar.gz"))
+        .collect();
+    // The timestamp in the name sorts oldest first.
+    names.sort();
+    for old in names.iter().rev().skip(KEEP_BACKUPS) {
+        let _ = std::fs::remove_file(dir.join(old));
+    }
+}
+
+/// A Unix time as "20261115-003012" (UTC), for file names.
+fn stamp(unix: u64) -> String {
+    let (days, secs) = (unix / 86_400, unix % 86_400);
+    // Days since 1970 to a calendar date (Howard Hinnant's civil_from_days).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        secs / 3_600,
+        secs % 3_600 / 60,
+        secs % 60
+    )
+}
+
+async fn power(shared: &Arc<Shared>, action: PowerAction) -> Reply {
+    if !shared.config.caps.power {
+        return Err(
+            "Power controls are off. Start hearthd with --allow-power to enable them.".into(),
+        );
+    }
+    let (verb, text) = match action {
+        PowerAction::Restart => ("reboot", "The server is restarting"),
+        PowerAction::ShutDown => ("poweroff", "The server is shutting down"),
+    };
+    if shared.config.demo {
+        shared.emit(None, format!("{text} (simulated)"));
+        return Ok(vec![ServerMsg::Notice {
+            text: format!("{text}. In demo mode nothing really happens."),
+        }]);
+    }
+    shared.emit(None, text);
+    let out = Command::new("systemctl")
+        .arg(verb)
+        .output()
+        .await
+        .map_err(|e| format!("Cannot run systemctl: {e}"))?;
+    if out.status.success() {
+        Ok(vec![ServerMsg::Notice {
+            text: format!("{text}."),
+        }])
+    } else {
+        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(format!(
+            "The system refused: {reason}. hearthd may need permission to run `systemctl {verb}`."
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_for_file_names() {
+        assert_eq!(stamp(0), "19700101-000000");
+        assert_eq!(stamp(951_782_400), "20000229-000000");
+        assert_eq!(stamp(1_794_701_412), "20261115-001012");
+    }
+
+    #[test]
+    fn old_backups_are_pruned_per_app() {
+        let dir = std::env::temp_dir().join(format!("hearth-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("app-2026010{i}-000000.tar.gz")), "").unwrap();
+        }
+        std::fs::write(dir.join("other-20200101-000000.tar.gz"), "").unwrap();
+        prune_backups(&dir, "app-");
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), KEEP_BACKUPS + 1);
+        assert_eq!(left[0], "app-20260103-000000.tar.gz");
+        assert!(left.contains(&"other-20200101-000000.tar.gz".to_owned()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

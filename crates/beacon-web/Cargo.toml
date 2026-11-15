@@ -1,0 +1,28 @@
+[package]
+name = "beacon-web"
+description = "Beacon's browser frontend, compiled to WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hearth-proto.workspace = true
+hearth-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
+weaver-charts = { git = "https://github.com/maxmaster55/weaver-charts", features = ["motion"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "CssStyleDeclaration", "Document", "DomRect", "DomTokenList", "Element", "Event",
+    "EventTarget", "HtmlCollection", "HtmlDialogElement", "HtmlElement", "HtmlInputElement",
+    "HtmlSelectElement", "HtmlTextAreaElement", "KeyboardEvent", "Location", "MouseEvent",
+    "Node", "NodeList", "PointerEvent", "Window",
+]

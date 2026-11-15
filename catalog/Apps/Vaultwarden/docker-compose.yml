@@ -1,0 +1,24 @@
+# Vaultwarden, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: vaultwarden
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    restart: unless-stopped
+    ports:
+      - "8222:80"
+    volumes:
+      - ./data:/data
+
+x-casaos:
+  title:
+    en_us: Vaultwarden
+  tagline:
+    en_us: A password manager you host yourself.
+  description:
+    en_us: >-
+      Vaultwarden is a small server that works with the Bitwarden apps and browser extensions. Bitwarden's apps need HTTPS, so put it behind a reverse proxy before using it from other devices.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/vaultwarden.png
+  category: Cloud
+  port_map: "8222"

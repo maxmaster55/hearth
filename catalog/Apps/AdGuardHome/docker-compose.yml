@@ -1,0 +1,27 @@
+# AdGuard Home, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: adguardhome
+services:
+  adguardhome:
+    image: adguard/adguardhome:latest
+    restart: unless-stopped
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+      - "3003:3000"
+    volumes:
+      - ./data/work:/opt/adguardhome/work
+      - ./data/conf:/opt/adguardhome/conf
+
+x-casaos:
+  title:
+    en_us: AdGuard Home
+  tagline:
+    en_us: Network-wide ad blocking with parental controls.
+  description:
+    en_us: >-
+      AdGuard Home is a DNS server that blocks ads and trackers for your whole network. Port 53 must be free on the server. Finish its setup wizard on port 3003 and keep the admin interface on port 3000 inside the container.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/adguard-home.png
+  category: Home
+  port_map: "3003"

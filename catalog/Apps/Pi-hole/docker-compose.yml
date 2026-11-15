@@ -1,0 +1,28 @@
+# Pi-hole, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: pi-hole
+services:
+  pihole:
+    image: pihole/pihole:latest
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-UTC}
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+      - "8053:80"
+    volumes:
+      - ./data/etc-pihole:/etc/pihole
+
+x-casaos:
+  title:
+    en_us: Pi-hole
+  tagline:
+    en_us: Block ads for every device on your network.
+  description:
+    en_us: >-
+      Pi-hole answers DNS for your network and drops requests to ad and tracker domains. After installing, point your router's DNS at this server. Port 53 must be free on the server.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/pi-hole.png
+  category: Home
+  port_map: "8053"

@@ -1,0 +1,26 @@
+# Navidrome, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: navidrome
+services:
+  navidrome:
+    image: deluan/navidrome:latest
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "4533:4533"
+    volumes:
+      - ./data:/data
+      - ./music:/music:ro
+
+x-casaos:
+  title:
+    en_us: Navidrome
+  tagline:
+    en_us: Your music collection, streamed anywhere.
+  description:
+    en_us: >-
+      Navidrome serves your music library to its web player and to any Subsonic-compatible app. Put your music in the music folder beside this file.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/navidrome.png
+  category: Media
+  port_map: "4533"

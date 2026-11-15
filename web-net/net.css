@@ -1,0 +1,108 @@
+/* Beacon: what a router needs on top of Hearth's design system
+   (pkg/hearth.css). Same tokens, shapes and motion rules. */
+
+/* A beacon for a logo: a drop with a light in it. */
+.logo span{border-radius:50% 50% 50% 8px;transform:none}
+.logo span+span{inset:14px;border-radius:50%;background:var(--bg);transform:none}
+.gate-card .logo span+span{background:var(--pc)}
+
+/* The mascot: Material Mascot, painted on a canvas in the theme's colour. */
+.mascot{display:block;width:220px;height:220px;margin:-12px 0;border-radius:50%}
+.mascot canvas{display:block;width:100%;height:100%}
+.mascot-still{display:block;width:100%;height:100%}
+.event-mark{background:none;width:38px;height:38px}
+
+.grow3{flex:3 1 420px;min-width:0}
+.grow2{flex:2 1 320px;min-width:0}
+.panel.tight{padding-top:10px;padding-bottom:10px}
+.stat.short{min-height:118px}
+.stat{text-decoration:none}
+
+/* Lists of things with a state: devices, forwards, rules, links. */
+.list{display:flex;flex-direction:column}
+.item{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;min-height:64px;padding:8px 0;color:inherit;text-decoration:none}
+.item+.item{border-top:1px solid var(--s2)}
+.item .grow{flex:1 1 180px;min-width:0;color:inherit;text-decoration:none}
+.panel a.item,.panel .item a.grow{color:inherit;font-weight:inherit}
+.item b{display:block;font-weight:700;overflow-wrap:anywhere}
+.item .sub{display:block;font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.item .rate{flex:0 0 92px;text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.item .bar{flex:1 1 120px;height:10px;border-radius:10px;background:var(--s2);overflow:hidden}
+.item .bar i{display:block;height:100%;border-radius:10px;background:var(--p);transform-origin:left;transition:transform .5s cubic-bezier(.23,1,.32,1)}
+a.item .grow b{text-decoration:none}
+.blob{flex:none;width:44px;height:44px;display:flex;align-items:center;justify-content:center;transition:border-radius .35s cubic-bezier(.3,1.4,.4,1),background-color .2s ease}
+.b0{background:var(--pc);color:var(--onpc);border-radius:50%}
+.b1{background:var(--a1);color:var(--ona1);border-radius:30%}
+.b2{background:var(--a2);color:var(--ona2);border-radius:50% 50% 8px 50%}
+.b3{background:var(--a3);color:var(--ona3);border-radius:8px 50% 50% 50%}
+.boff{background:var(--s2);color:var(--mut);border-radius:30%}
+.dot{flex:none;width:10px;height:10px;border-radius:50%;background:var(--p)}
+.dot.off{background:transparent;box-shadow:inset 0 0 0 2px var(--mut)}
+.tag{height:26px;padding:0 10px;border-radius:26px;background:var(--s2);font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.tag.new{background:var(--a3);color:var(--ona3)}
+.tag.bad{background:var(--badc);color:var(--onbadc)}
+.tag.on{background:var(--p);color:var(--onp)}
+.alert .grow{flex:1 1 240px;min-width:0}
+.alert{flex-wrap:wrap;padding:10px 12px 10px 20px;min-height:64px}
+.alert.info{background:var(--s1);color:var(--ink)}
+.alert .more{background:color-mix(in srgb,currentColor 14%,transparent)}
+
+/* Devices */
+.search{flex:1 1 220px;max-width:340px;height:44px;border-radius:22px;border:2px solid var(--mut);background:var(--bg);color:var(--ink);padding:0 18px;font:inherit}
+.app-hero .blob{width:84px;height:84px;background:var(--onpc);color:var(--pc)}
+.app-hero .blob svg{width:36px;height:36px}
+
+/* Settings */
+.subnav{flex:0 0 268px;border-radius:32px;background:var(--s1);padding:12px;display:flex;flex-direction:column;gap:2px}
+.sub-link{min-height:48px;padding:0 16px;border-radius:16px;display:flex;align-items:center;gap:12px;font-weight:600;text-decoration:none;transition:border-radius .2s cubic-bezier(.3,1.4,.4,1),background-color .15s ease,color .15s ease}
+.sub-link[aria-current="page"]{background:var(--p);color:var(--onp);border-radius:24px}
+.sub-link:active{transform:scale(.98)}
+.stack{flex:999 1 480px;min-width:0;display:flex;flex-direction:column;gap:20px}
+.form.wide{max-width:none;flex-direction:row;flex-wrap:wrap}
+.form.wide .field{flex:1 1 200px;min-width:0}
+.panel .field input,.sheet .field input,.field select,.field textarea{height:52px;width:100%;border-radius:16px;border:2px solid var(--mut);background:var(--bg);color:var(--ink);padding:0 16px;font:inherit;font-size:16px;font-variant-numeric:tabular-nums}
+.field textarea{height:auto;min-height:120px;padding:12px 16px;resize:vertical}
+.field small{margin:0;font-size:13px;font-weight:500;color:var(--mut)}
+.setrow{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:60px;padding:6px 0}
+.setrow+.setrow{border-top:1px solid var(--s2)}
+.setrow>div:first-child{min-width:0}
+.setrow p{font-size:14px;color:var(--mut);max-width:none}
+.setrow .times{display:flex;align-items:center;gap:8px;font-weight:600}
+.setrow .times input{height:44px;border-radius:14px;border:2px solid var(--mut);background:var(--bg);color:var(--ink);padding:0 10px;font:inherit}
+.switch{background:none}
+.knob{transition:transform .25s cubic-bezier(.3,1.6,.4,1),background-color .2s ease}
+.switch[aria-checked="true"] .knob{transform:translateX(20px)}
+.sheet .form{max-width:none}
+.sheet .field select{height:52px}
+.sheet pre.file{margin:0;max-height:60vh;overflow:auto;overscroll-behavior:contain;border-radius:18px;background:#0f1416;color:#dee3e5;color-scheme:dark;padding:16px 18px;font:13px/1.5 ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;white-space:pre;tab-size:4}
+.qr{align-self:center;width:min(280px,100%);border-radius:24px;background:#fff;padding:14px}
+.qr svg{display:block;width:100%;height:auto}
+.changes{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;line-height:1.45}
+
+/* Safe apply: waiting changes, then the countdown to keep them. */
+.apply-anchor{position:fixed;left:0;right:0;bottom:20px;z-index:4;height:0;display:flex;justify-content:center;align-items:flex-end;pointer-events:none;padding:0 16px}
+.apply{pointer-events:auto;max-width:100%;border-radius:28px;background:var(--ink);color:var(--bg);padding:10px 10px 10px 24px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.14),0 10px 28px rgba(0,0,0,.2)}
+.apply .count{font-variant-numeric:tabular-nums;font-weight:800}
+.apply .more{background:rgba(127,127,127,.3);color:inherit}
+.apply .primary{background:var(--pc);color:var(--onpc)}
+.ring{flex:none;width:36px;height:36px;border-radius:50%;background:conic-gradient(var(--pc) var(--left,100%),rgba(127,127,127,.3) 0);display:flex;align-items:center;justify-content:center}
+.ring::after{content:"";width:24px;height:24px;border-radius:50%;background:var(--ink)}
+/* Room for the bar under the last panel. */
+main{padding-bottom:110px}
+.toast-anchor{bottom:96px}
+
+@media (hover:hover) and (pointer:fine){
+  .item:hover .blob{border-radius:50%}
+  .sub-link:not([aria-current="page"]):hover{background:var(--s2)}
+  a.item:hover .grow b,.item a.grow:hover b{text-decoration:underline}
+}
+@media (max-width:700px){
+  .subnav{flex:1 1 100%;flex-direction:row;flex-wrap:wrap}
+  .sub-link{flex:1 1 140px}
+  .item .rate{flex-basis:auto}
+  .mascot{width:170px;height:170px}
+  .jobs{bottom:170px}
+}
+@media (prefers-reduced-motion:reduce){
+  .item .bar i{transition:none}
+}

@@ -1,0 +1,482 @@
+//! Login: one admin password and sessions that survive a restart.
+//!
+//! The password is stored as an Argon2 hash. A session is a random token in
+//! an HttpOnly cookie; only its SHA-256 is stored, so the database alone
+//! cannot be used to log in.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use argon2::password_hash::rand_core::{OsRng, RngCore};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use axum::extract::{ConnectInfo, State};
+use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::db::Db;
+use crate::now;
+
+pub const MIN_PASSWORD: usize = 8;
+const SESSION_LIFE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Wrong passwords allowed before logins are refused for `LOCKOUT`.
+const MAX_FAILURES: u32 = 5;
+const LOCKOUT: Duration = Duration::from_secs(60);
+const HASH_KEY: &str = "password_hash";
+
+pub struct Auth {
+    db: Arc<Db>,
+    /// Cookies are shared by every port of a host, so each app names its own.
+    cookie: &'static str,
+    /// Proves that whoever sets the first password can read the server's
+    /// console. Not needed from the machine itself.
+    setup_code: String,
+    failures: Mutex<(u32, Instant)>,
+}
+
+fn hash_token(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Auth {
+    pub fn new(db: Arc<Db>, cookie: &'static str) -> Auth {
+        Auth {
+            db,
+            cookie,
+            setup_code: format!("{:06}", OsRng.next_u32() % 1_000_000),
+            failures: Mutex::new((0, Instant::now())),
+        }
+    }
+
+    pub fn has_password(&self) -> bool {
+        self.db.get(HASH_KEY).is_some()
+    }
+
+    pub fn setup_code(&self) -> &str {
+        &self.setup_code
+    }
+
+    /// Takes over a hash written by a version that kept it in a JSON file.
+    pub fn import_hash(&self, hash: &str) {
+        if !self.has_password() && PasswordHash::new(hash).is_ok() {
+            self.db.set(HASH_KEY, hash);
+        }
+    }
+
+    fn set_password(&self, password: &str) -> Result<(), String> {
+        let salt = SaltString::generate(&mut OsRng);
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|e| format!("cannot hash the password: {e}"))?
+            .to_string();
+        if self.db.set(HASH_KEY, &hash) {
+            Ok(())
+        } else {
+            Err("the database could not be written".into())
+        }
+    }
+
+    fn verify(&self, password: &str) -> bool {
+        let Some(stored) = self.db.get(HASH_KEY) else {
+            return false;
+        };
+        let Ok(parsed) = PasswordHash::new(&stored) else {
+            return false;
+        };
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok()
+    }
+
+    fn new_session(&self) -> String {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        self.db
+            .add_session(&hash_token(&token), now() + SESSION_LIFE.as_secs(), now());
+        token
+    }
+
+    /// Whether these request headers carry a live session.
+    pub fn is_authed(&self, headers: &HeaderMap) -> bool {
+        self.session_cookie(headers)
+            .is_some_and(|token| self.db.session_is_live(&hash_token(token), now()))
+    }
+
+    /// Seconds left of a lockout, if too many wrong passwords came in.
+    fn locked_for(&self) -> Option<u64> {
+        let failures = self.failures.lock().unwrap();
+        let since = failures.1.elapsed();
+        (failures.0 >= MAX_FAILURES && since < LOCKOUT).then(|| (LOCKOUT - since).as_secs().max(1))
+    }
+
+    fn note_failure(&self) {
+        let mut failures = self.failures.lock().unwrap();
+        if failures.1.elapsed() >= LOCKOUT {
+            failures.0 = 0;
+        }
+        failures.0 += 1;
+        failures.1 = Instant::now();
+    }
+
+    /// Checks a password off the async threads (Argon2 is slow on purpose),
+    /// counting failures toward the lockout.
+    async fn check(self: &Arc<Self>, password: String) -> bool {
+        let auth = self.clone();
+        let right = tokio::task::spawn_blocking(move || auth.verify(&password))
+            .await
+            .unwrap_or(false);
+        if right {
+            *self.failures.lock().unwrap() = (0, Instant::now());
+        } else {
+            self.note_failure();
+        }
+        right
+    }
+
+    fn session_cookie<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        headers
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .find_map(|pair| pair.trim().strip_prefix(self.cookie)?.strip_prefix('='))
+    }
+
+    /// Refuses a request unless it comes from our own page with a live
+    /// session. The Origin check stops another site's page from using the
+    /// visitor's cookie.
+    pub fn guard(&self, headers: &HeaderMap) -> Result<(), Response> {
+        if !same_origin(headers) {
+            return Err(StatusCode::FORBIDDEN.into_response());
+        }
+        if !self.is_authed(headers) {
+            return Err(StatusCode::UNAUTHORIZED.into_response());
+        }
+        Ok(())
+    }
+
+    /// The login endpoints, ready to merge into an app's router.
+    pub fn routes(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/api/session", get(session))
+            .route("/api/setup", post(setup))
+            .route("/api/login", post(login))
+            .route("/api/logout", post(logout))
+            .route("/api/password", post(change_password))
+            .with_state(self.clone())
+    }
+}
+
+fn cookie(name: &str, token: &str, max_age: u64, headers: &HeaderMap) -> String {
+    // Mark it Secure when a proxy says the browser is on HTTPS.
+    let https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        == Some("https");
+    let secure = if https { "; Secure" } else { "" };
+    format!("{name}={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}")
+}
+
+/// True when a browser request comes from our own page. A page on another
+/// site can make the browser send requests here; its Origin gives it away.
+/// Requests with no Origin are not from a cross-site page.
+pub fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    origin
+        .split_once("://")
+        .is_some_and(|(_, origin_host)| origin_host == host)
+}
+
+/// The machine itself, and not through a proxy running on it.
+fn is_local(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    peer.ip().is_loopback() && !headers.contains_key("x-forwarded-for")
+}
+
+fn fail(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn logged_in(auth: &Auth, headers: &HeaderMap) -> Response {
+    let token = auth.new_session();
+    let set = cookie(auth.cookie, &token, SESSION_LIFE.as_secs(), headers);
+    ([(SET_COOKIE, set)], Json(json!({ "ok": true }))).into_response()
+}
+
+// ---- Handlers ------------------------------------------------------------
+
+async fn session(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let setup = !auth.has_password();
+    Json(json!({
+        "setup": setup,
+        "needs_code": setup && !is_local(peer, &headers),
+        "authed": auth.is_authed(&headers),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SetupBody {
+    password: String,
+    #[serde(default)]
+    code: String,
+}
+
+async fn setup(
+    State(auth): State<Arc<Auth>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<SetupBody>,
+) -> Response {
+    if !same_origin(&headers) {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "This request came from another site.",
+        );
+    }
+    if auth.has_password() {
+        return fail(
+            StatusCode::CONFLICT,
+            "A password is already set. Log in instead.",
+        );
+    }
+    if let Some(seconds) = auth.locked_for() {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many attempts. Try again in {seconds} seconds."),
+        );
+    }
+    if !is_local(peer, &headers) && body.code.trim() != auth.setup_code() {
+        auth.note_failure();
+        return fail(
+            StatusCode::FORBIDDEN,
+            format!("That setup code is not right. {} printed it when it started; check its output on the server.", crate::name()),
+        );
+    }
+    if body.password.chars().count() < MIN_PASSWORD {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            format!("Use at least {MIN_PASSWORD} characters."),
+        );
+    }
+    match store_password(&auth, body.password).await {
+        Ok(()) => logged_in(&auth, &headers),
+        Err(message) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The password was not saved: {message}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LoginBody {
+    password: String,
+}
+
+async fn login(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    if !same_origin(&headers) {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "This request came from another site.",
+        );
+    }
+    if let Some(seconds) = auth.locked_for() {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many wrong passwords. Try again in {seconds} seconds."),
+        );
+    }
+    if auth.check(body.password).await {
+        logged_in(&auth, &headers)
+    } else {
+        fail(StatusCode::UNAUTHORIZED, "That password is not right.")
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordBody {
+    current: String,
+    new: String,
+}
+
+/// Changes the password and logs out every other device.
+async fn change_password(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordBody>,
+) -> Response {
+    if !same_origin(&headers) {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "This request came from another site.",
+        );
+    }
+    let Some(token) = auth
+        .session_cookie(&headers)
+        .filter(|_| auth.is_authed(&headers))
+    else {
+        return fail(StatusCode::UNAUTHORIZED, "Log in first.");
+    };
+    if let Some(seconds) = auth.locked_for() {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Too many wrong passwords. Try again in {seconds} seconds."),
+        );
+    }
+    if body.new.chars().count() < MIN_PASSWORD {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            format!("Use at least {MIN_PASSWORD} characters."),
+        );
+    }
+    if !auth.check(body.current).await {
+        return fail(
+            StatusCode::UNAUTHORIZED,
+            "The current password is not right.",
+        );
+    }
+    match store_password(&auth, body.new).await {
+        Ok(()) => {
+            auth.db.drop_other_sessions(&hash_token(token));
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(message) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The password was not saved: {message}"),
+        ),
+    }
+}
+
+async fn store_password(auth: &Arc<Auth>, password: String) -> Result<(), String> {
+    let auth = auth.clone();
+    tokio::task::spawn_blocking(move || auth.set_password(&password))
+        .await
+        .map_err(|_| "the server was interrupted".to_owned())?
+}
+
+async fn logout(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
+    if !same_origin(&headers) {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "This request came from another site.",
+        );
+    }
+    if let Some(token) = auth.session_cookie(&headers) {
+        auth.db.drop_session(&hash_token(token));
+    }
+    (
+        [(SET_COOKIE, cookie(auth.cookie, "", 0, &headers))],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    const COOKIE_NAME: &str = "test_session";
+
+    fn auth() -> Auth {
+        Auth::new(
+            Arc::new(Db::in_memory(&[crate::base_schema!()])),
+            COOKIE_NAME,
+        )
+    }
+
+    fn with_cookie(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn password_round_trip() {
+        let auth = auth();
+        assert!(!auth.has_password());
+        assert!(!auth.verify("correct horse"));
+        auth.set_password("correct horse").unwrap();
+        assert!(auth.verify("correct horse"));
+        assert!(!auth.verify("correct horsf"));
+        // The hash, not the password, is what is stored.
+        let stored = auth.db.get(HASH_KEY).unwrap();
+        assert!(stored.starts_with("$argon2") && !stored.contains("correct horse"));
+    }
+
+    #[test]
+    fn a_legacy_hash_is_imported_once() {
+        let old = auth();
+        old.set_password("from the json file").unwrap();
+        let hash = old.db.get(HASH_KEY).unwrap();
+        let new = auth();
+        new.import_hash("not a hash");
+        assert!(!new.has_password());
+        new.import_hash(&hash);
+        assert!(new.verify("from the json file"));
+    }
+
+    #[test]
+    fn sessions_are_checked_by_cookie_and_stored_hashed() {
+        let auth = auth();
+        let token = auth.new_session();
+        assert!(auth.is_authed(&with_cookie(&format!("theme=dark; {COOKIE_NAME}={token}"))));
+        assert!(!auth.is_authed(&with_cookie(&format!("{COOKIE_NAME}=not-a-session"))));
+        assert!(!auth.is_authed(&with_cookie(&format!("other_{COOKIE_NAME}={token}"))));
+        assert!(!auth.is_authed(&HeaderMap::new()));
+        // The raw token is not what the database holds.
+        assert!(!auth.db.session_is_live(&token, now()));
+        assert!(auth.db.session_is_live(&hash_token(&token), now()));
+    }
+
+    #[test]
+    fn lockout_after_repeated_failures() {
+        let auth = auth();
+        for _ in 0..MAX_FAILURES - 1 {
+            auth.note_failure();
+        }
+        assert!(auth.locked_for().is_none());
+        auth.note_failure();
+        assert!(auth.locked_for().is_some());
+    }
+
+    #[test]
+    fn cross_site_requests_are_recognised() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("server.lan:8787"));
+        assert!(
+            same_origin(&headers),
+            "no Origin means not a cross-site page"
+        );
+        headers.insert(ORIGIN, HeaderValue::from_static("http://server.lan:8787"));
+        assert!(same_origin(&headers));
+        headers.insert(ORIGIN, HeaderValue::from_static("http://evil.example"));
+        assert!(!same_origin(&headers));
+        headers.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin(&headers));
+    }
+}

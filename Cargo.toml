@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/kit",
+    "crates/ui",
+    "crates/hearthd",
+    "crates/fake-docker",
+    "crates/web",
+    "crates/beacond",
+    "crates/beacon-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+hearth-proto = { path = "crates/proto" }
+hearth-kit = { path = "crates/kit" }
+hearth-ui = { path = "crates/ui" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# The frontend ships over the network: optimise it for size.
+[profile.release.package.hearth-web]
+opt-level = "s"
+[profile.release.package.beacon-web]
+opt-level = "s"

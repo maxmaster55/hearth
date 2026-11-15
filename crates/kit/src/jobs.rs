@@ -1,0 +1,233 @@
+//! Long operations (install, update, backup) run as jobs: every line they
+//! print is kept and streamed to all open browsers, so nothing happens
+//! behind the person's back.
+
+use std::collections::{HashSet, VecDeque};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use hearth_proto::{Job, JobState};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+/// Finished jobs kept so a browser that connects later can still see them.
+const KEEP_JOBS: usize = 8;
+const KEEP_LINES: usize = 400;
+const MAX_LINE: usize = 500;
+
+pub struct Jobs {
+    next: AtomicU64,
+    list: Mutex<VecDeque<Job>>,
+    /// Apps with a job in flight; a second one must wait.
+    busy: Mutex<HashSet<String>>,
+    /// Told about every change: the job's id, title, state and new line.
+    tell: Tell,
+}
+
+type Tell = Box<dyn Fn(u64, String, JobState, Option<String>) + Send + Sync>;
+
+/// Held while a job runs on an app. Dropping it frees the app.
+pub struct Claim<'a> {
+    jobs: &'a Jobs,
+    key: String,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.jobs.busy.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl Jobs {
+    pub fn new(
+        tell: impl Fn(u64, String, JobState, Option<String>) + Send + Sync + 'static,
+    ) -> Jobs {
+        Jobs {
+            next: AtomicU64::new(1),
+            list: Mutex::new(VecDeque::new()),
+            busy: Mutex::new(HashSet::new()),
+            tell: Box::new(tell),
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<Job> {
+        self.list.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Reserves `key` (an app id) for one job, or says it is taken.
+    pub fn claim(&self, key: &str) -> Result<Claim<'_>, String> {
+        if self.busy.lock().unwrap().insert(key.to_owned()) {
+            Ok(Claim {
+                jobs: self,
+                key: key.to_owned(),
+            })
+        } else {
+            Err("Something is already running for this app. Wait for it to finish.".into())
+        }
+    }
+
+    fn update(&self, id: u64, state: JobState, line: Option<String>) {
+        let mut list = self.list.lock().unwrap();
+        let Some(job) = list.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        job.state = state;
+        if let Some(line) = &line {
+            if job.lines.len() == KEEP_LINES {
+                job.lines.remove(0);
+            }
+            job.lines.push(line.clone());
+        }
+        (self.tell)(id, job.title.clone(), state, line);
+    }
+
+    /// Runs `steps` in order as one job and returns whether all succeeded.
+    /// The first failure stops it.
+    pub async fn run(&self, title: String, steps: Vec<Command>) -> bool {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut list = self.list.lock().unwrap();
+            while list.len() >= KEEP_JOBS {
+                // Drop the oldest finished job; running ones are never dropped.
+                match list.iter().position(|j| j.state != JobState::Running) {
+                    Some(index) => list.remove(index),
+                    None => break,
+                };
+            }
+            list.push_back(Job {
+                id,
+                title: title.clone(),
+                state: JobState::Running,
+                lines: Vec::new(),
+            });
+        }
+        (self.tell)(id, title, JobState::Running, None);
+
+        for mut step in steps {
+            let shown = describe(&step);
+            self.update(id, JobState::Running, Some(format!("$ {shown}")));
+            let child = step
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn();
+            let mut child = match child {
+                Ok(child) => child,
+                Err(e) => {
+                    self.update(id, JobState::Failed, Some(format!("Could not start: {e}")));
+                    return false;
+                }
+            };
+            let (tx, mut rx) = mpsc::channel::<String>(64);
+            forward(child.stdout.take(), tx.clone());
+            forward(child.stderr.take(), tx);
+            while let Some(line) = rx.recv().await {
+                self.update(id, JobState::Running, Some(line));
+            }
+            match child.wait().await {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    self.update(
+                        id,
+                        JobState::Failed,
+                        Some(format!("Stopped: the command exited with {status}.")),
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    self.update(id, JobState::Failed, Some(format!("Stopped: {e}")));
+                    return false;
+                }
+            }
+        }
+        self.update(id, JobState::Done, None);
+        true
+    }
+}
+
+/// Sends each line a pipe prints into `tx`, until the pipe closes.
+pub fn forward(pipe: Option<impl AsyncRead + Unpin + Send + 'static>, tx: mpsc::Sender<String>) {
+    let Some(pipe) = pipe else { return };
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(pipe).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            // Progress bars rewrite one line with carriage returns; keep the last state.
+            let line = line.rsplit('\r').next().unwrap_or("").trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            let line: String = line.chars().take(MAX_LINE).collect();
+            if tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// The command as someone would type it, for the job's output.
+fn describe(command: &Command) -> String {
+    let std = command.as_std();
+    let program = std::path::Path::new(std.get_program())
+        .file_name()
+        .unwrap_or(std.get_program())
+        .to_string_lossy()
+        .into_owned();
+    std.get_args().fold(program, |mut line, arg| {
+        line.push(' ');
+        line.push_str(&arg.to_string_lossy());
+        line
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[tokio::test]
+    async fn output_is_kept_and_success_reported() {
+        let told = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let jobs = Jobs::new(move |_, _, state, line| sink.lock().unwrap().push((state, line)));
+        assert!(
+            jobs.run("Echo".into(), vec![sh("echo one; echo two >&2")])
+                .await
+        );
+        let job = &jobs.snapshot()[0];
+        assert_eq!(job.state, JobState::Done);
+        assert!(job.lines[0].starts_with("$ sh -c"));
+        assert!(job.lines.contains(&"one".to_owned()) && job.lines.contains(&"two".to_owned()));
+        // The first message announces the job.
+        assert_eq!(told.lock().unwrap()[0], (JobState::Running, None));
+    }
+
+    #[tokio::test]
+    async fn a_failing_step_stops_the_job() {
+        let jobs = Jobs::new(|_, _, _, _| {});
+        assert!(
+            !jobs
+                .run("Fail".into(), vec![sh("exit 3"), sh("echo never")])
+                .await
+        );
+        let job = &jobs.snapshot()[0];
+        assert_eq!(job.state, JobState::Failed);
+        assert!(!job.lines.contains(&"never".to_owned()));
+    }
+
+    #[test]
+    fn one_job_per_app_at_a_time() {
+        let jobs = Jobs::new(|_, _, _, _| {});
+        let claim = jobs.claim("jellyfin").unwrap();
+        assert!(jobs.claim("jellyfin").is_err());
+        assert!(jobs.claim("immich").is_ok());
+        drop(claim);
+        assert!(jobs.claim("jellyfin").is_ok());
+    }
+}

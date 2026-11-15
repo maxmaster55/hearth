@@ -1,0 +1,171 @@
+//! What Hearth adds to the shared database: metric history and pinned apps.
+//!
+//! All SQL lives here and in `hearth_kit::db`.
+
+use std::collections::HashSet;
+
+pub use hearth_kit::db::Db;
+use hearth_proto::{HistoryPoint, Range};
+use rusqlite::params;
+
+/// Schema changes, applied in order. Append; never edit one that has shipped.
+/// The first is `hearth_kit::base_schema!()` plus Hearth's own tables, kept
+/// as one literal because databases in the field ran it that way.
+pub const MIGRATIONS: &[&str] = &["
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY,
+        time INTEGER NOT NULL,
+        app TEXT,
+        text TEXT NOT NULL
+    );
+    CREATE TABLE samples (
+        time INTEGER PRIMARY KEY,
+        cpu REAL NOT NULL,
+        mem REAL NOT NULL,
+        net_down REAL NOT NULL,
+        net_up REAL NOT NULL,
+        temp REAL
+    ) WITHOUT ROWID;
+    CREATE TABLE pins (app TEXT PRIMARY KEY) WITHOUT ROWID;
+"];
+
+const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
+/// How many points a history chart gets, whatever its range.
+const HISTORY_POINTS: u64 = 120;
+
+/// One reading of the machine, for the history charts.
+pub struct Sample {
+    pub time: u64,
+    pub cpu: f32,
+    /// Memory in use, 0 to 100.
+    pub mem: f32,
+    /// Megabits per second.
+    pub net_down: f32,
+    pub net_up: f32,
+    pub temp_c: Option<f32>,
+}
+
+/// Hearth's own tables.
+pub trait Store {
+    fn add_sample(&self, sample: &Sample);
+    fn history(&self, range: Range, now: u64) -> Vec<HistoryPoint>;
+    fn pins(&self) -> HashSet<String>;
+    fn set_pin(&self, app: &str, pinned: bool);
+}
+
+impl Store for Db {
+    fn add_sample(&self, sample: &Sample) {
+        self.run("add sample", |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO samples (time, cpu, mem, net_down, net_up, temp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    sample.time,
+                    sample.cpu,
+                    sample.mem,
+                    sample.net_down,
+                    sample.net_up,
+                    sample.temp_c
+                ],
+            )?;
+            c.execute(
+                "DELETE FROM samples WHERE time < ?1",
+                [sample.time.saturating_sub(KEEP_SAMPLES_SECS)],
+            )
+        });
+    }
+
+    /// The last `range` up to `now`, averaged into evenly spaced buckets.
+    fn history(&self, range: Range, now: u64) -> Vec<HistoryPoint> {
+        let bucket = (range.seconds() / HISTORY_POINTS).max(1);
+        self.run("read history", |c| {
+            let mut statement = c.prepare(
+                "SELECT (time / ?1) * ?1, AVG(cpu), AVG(mem), AVG(net_down), AVG(net_up), AVG(temp)
+                 FROM samples WHERE time > ?2 GROUP BY 1 ORDER BY 1",
+            )?;
+            let rows = statement.query_map(
+                params![bucket, now.saturating_sub(range.seconds())],
+                |row| {
+                    Ok(HistoryPoint {
+                        time: row.get(0)?,
+                        cpu: row.get(1)?,
+                        mem: row.get(2)?,
+                        net_down: row.get(3)?,
+                        net_up: row.get(4)?,
+                        temp_c: row.get(5)?,
+                    })
+                },
+            )?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    // ---- Pinned apps
+
+    fn pins(&self) -> HashSet<String> {
+        self.run("read pins", |c| {
+            let mut statement = c.prepare("SELECT app FROM pins")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn set_pin(&self, app: &str, pinned: bool) {
+        self.run("write pin", |c| {
+            if pinned {
+                c.execute("INSERT OR IGNORE INTO pins (app) VALUES (?1)", [app])
+            } else {
+                c.execute("DELETE FROM pins WHERE app = ?1", [app])
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_is_bucketed_and_bounded() {
+        let db = Db::in_memory(MIGRATIONS);
+        let now = 1_000_000;
+        for i in 0..360u64 {
+            let cpu = if i < 180 { 10.0 } else { 30.0 };
+            db.add_sample(&Sample {
+                time: now - 3_600 + i * 10 + 10,
+                cpu,
+                mem: 50.0,
+                net_down: 1.0,
+                net_up: 0.5,
+                temp_c: None,
+            });
+        }
+        let points = db.history(Range::Hour, now);
+        // An hour in 120 buckets is 30 s each: three 10 s samples per bucket.
+        assert!(
+            (119..=121).contains(&points.len()),
+            "{} points",
+            points.len()
+        );
+        assert!(
+            (points[0].cpu - 10.0).abs() < 0.01 && (points.last().unwrap().cpu - 30.0).abs() < 0.01
+        );
+        assert!(points.iter().all(|p| p.temp_c.is_none()));
+        // A sample outside the range is not returned.
+        assert!(db.history(Range::Hour, now + 7_200).is_empty());
+    }
+
+    #[test]
+    fn pins_toggle() {
+        let db = Db::in_memory(MIGRATIONS);
+        db.set_pin("jellyfin", true);
+        db.set_pin("jellyfin", true);
+        assert!(db.pins().contains("jellyfin"));
+        db.set_pin("jellyfin", false);
+        assert!(db.pins().is_empty());
+    }
+}

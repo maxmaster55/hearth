@@ -1,0 +1,28 @@
+# Gitea, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: gitea
+services:
+  gitea:
+    image: gitea/gitea:latest
+    restart: unless-stopped
+    environment:
+      - USER_UID=${PUID:-1000}
+      - USER_GID=${PGID:-1000}
+    ports:
+      - "3000:3000"
+      - "2222:22"
+    volumes:
+      - ./data:/data
+
+x-casaos:
+  title:
+    en_us: Gitea
+  tagline:
+    en_us: Host your own Git repositories.
+  description:
+    en_us: >-
+      Gitea is a light Git service with a web interface, issues and pull requests. SSH for Git is on port 2222.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/gitea.png
+  category: Tools
+  port_map: "3000"

@@ -1,0 +1,11 @@
+[package]
+name = "fake-docker"
+description = "A stand-in for the docker CLI that keeps its containers in a JSON file. Powers Hearth's demo mode and its tests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true

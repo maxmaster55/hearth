@@ -1,0 +1,223 @@
+# Hearth and Beacon
+
+Two things you manage from a browser, built on the same parts and the same
+design:
+
+- **Hearth** runs your home server: live health, Docker apps, an app store,
+  logs, updates, alerts, files and a terminal.
+- **Beacon** makes a Linux box your home router: devices, firewall, Wi-Fi,
+  DHCP and DNS with ad blocking, VPN, and every setting behind them.
+
+Each is one small Rust server with a Rust and WebAssembly frontend and a
+SQLite file. Neither hides what it does: Hearth's apps are ordinary Compose
+files, and Beacon shows you the nftables, dnsmasq, hostapd and
+systemd-networkd files your settings turn into.
+
+## Status
+
+Hearth has only ever run against a simulated Docker (`fake-docker`).
+Beacon's firewall rules and DNS settings are tested with real traffic in a
+real kernel and a real dnsmasq, inside network namespaces. Nothing here has
+run on a real router or a real Docker host yet: the parts that drive
+systemd-networkd, hostapd, pppd, WireGuard and `tc` are written from their
+documentation and are untested. Expect to find problems on first contact,
+and read "Before Beacon touches a real network" below.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `crates/proto` | The messages servers and pages exchange (`net` is Beacon's) |
+| `crates/kit` | Shared by the servers: SQLite, login, jobs, alerts, notifications |
+| `crates/ui` | Shared by the pages: springs, mascot, toast, sheet, palette, login |
+| `crates/hearthd`, `crates/web`, `web/` | Hearth: server, frontend, page |
+| `crates/beacond`, `crates/beacon-web`, `web-net/` | Beacon: server, frontend, page |
+| `crates/fake-docker` | A stand-in `docker` for Hearth's demo mode and tests |
+| `catalog/` | Hearth's bundled app catalog, in CasaOS app-store layout |
+| `scripts/` | Build and check scripts |
+
+Motion is [weave-motion](https://github.com/maxmaster55/weave-motion) springs,
+outlines morph with `weave-geometry`, charts are
+[weaver-charts](https://github.com/maxmaster55/weaver-charts), icons are
+[weaver-icons](https://github.com/maxmaster55/weaver-icons), and Beacon's
+mascot is [material-mascot](https://github.com/maxmaster55/material-mascot)'s
+`mascot-core`, painted on a canvas in the theme's colour.
+
+## Build and run
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version "$(sh scripts/build-web.sh --bindgen-version)"
+
+sh scripts/build-web.sh        # both frontends -> web/pkg and web-net/pkg
+cargo build --release -p hearthd -p fake-docker -p beacond
+
+target/release/hearthd         # http://127.0.0.1:8787
+target/release/beacond         # http://127.0.0.1:8788
+```
+
+Run them from the project root, or pass `--web`. To try either without
+touching anything real, add `--demo`: Hearth simulates Docker, Beacon
+simulates a home network of ten devices.
+
+The first visit sets a password. From another machine it also asks for the
+six-digit setup code the server prints at start. Both have four themes,
+Night being the dark one; until you pick, they follow your system's
+light or dark setting.
+
+## Hearth
+
+- **Home.** CPU, memory, storage, network and temperature, live. Alerts for
+  what needs you. Pinned apps. History for the last hour, day or week.
+- **Apps.** Every Compose project and container, with a switch each. An
+  app's page has its containers, ports, storage, environment (secrets
+  masked), CPU and memory, live logs, restart, update, back up, and its
+  compose file to edit.
+- **Store.** One-click installs from a catalog of compose files. You see,
+  and can change, the file before it is written.
+- **Updates.** Compares each image with its registry without pulling.
+- **Alerts.** A disk filling up, a failing drive, high temperature, an app
+  that crashed. Shown on Home and, if you give an address, pushed through
+  ntfy or a webhook.
+- **Storage.** Every disk, with SMART health when `smartctl` can read it.
+- **Files, Terminal, Power.** Off unless you start `hearthd` with their flags.
+- **Go anywhere.** Ctrl+K (Cmd+K) jumps to any app or page.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--bind ADDR` | `127.0.0.1:8787` | Address to listen on |
+| `--web DIR` | `./web` | Folder with `index.html` and `pkg/` |
+| `--data DIR` | `~/.local/share/hearth` | Database, stacks and backups |
+| `--stacks DIR` | `DATA/stacks` | One sub-folder with a compose file per app |
+| `--catalog DIR` | `./catalog` | App catalog |
+| `--docker PATH` | `docker` | Docker executable |
+| `--demo` | off | Simulate Docker with `fake-docker` |
+| `--allow-terminal` | off | Web terminal on the host and in containers |
+| `--files DIR` | off | File browser confined to `DIR` |
+| `--allow-power` | off | Restart and shut down from the UI |
+
+The user running `hearthd` needs to be allowed to run `docker`. Drive health
+needs `smartctl` and permission to read the drives. A backup is the app's
+whole folder, taken while it is stopped; to restore one, remove the app
+keeping nothing, then `tar -xzf backups/<file> -C stacks` and switch it on.
+
+## Beacon
+
+- **Overview.** Whether the internet is up, how fast it is going, latency,
+  what was used today, who is using the most right now, and each connection
+  the router has.
+- **Devices.** Everything that has joined, by name, maker and kind. Per
+  device: block it, reserve its address, give it a bedtime, limit its
+  speed, wake it. A device you have not seen before raises an alert.
+- **Firewall.** Port forwards, your own rules between zones (home,
+  internet, guest, VPN, the router), and the built-in rules in words.
+- **Settings.** Internet (automatic, fixed address or PPPoE; MTU, IPv6),
+  the home network and the addresses it hands out, DNS with blocklists and
+  local names, Wi-Fi with a guest network, WireGuard VPN with QR codes,
+  fair sharing (SQM), a dynamic name, static routes, diagnostics, alerts,
+  backup and earlier versions.
+- **Go anywhere.** Ctrl+K (Cmd+K) jumps to any device, page or section.
+
+### Changes cannot lock you out
+
+Nothing you change touches the system until you press **Apply**. Beacon
+then loads the new settings and gives you a minute to press **Keep**. If
+the change cut you off from the router, nobody presses Keep, and the
+earlier settings come back by themselves. Every kept change is saved as a
+version you can load again.
+
+### How it changes the machine
+
+| What | How |
+| --- | --- |
+| Ports, bridges, addresses, WireGuard | Units in `/run/systemd/network`, then `networkctl reload` |
+| Firewall, NAT, forwards, per-device rules | One nftables table, `inet beacon`, replaced as a whole |
+| DHCP, DNS, blocking | A `dnsmasq` that `beacond` runs and restarts if it dies |
+| Wi-Fi | A `hostapd` that `beacond` runs |
+| PPPoE | A `pppd` that `beacond` runs |
+| Fair sharing | `tc` with CAKE on the internet port and the home bridge |
+
+Beacon only ever touches its own table and its own units, so other rules on
+the machine (Docker's, for one) stay as they are. The units live in `/run`,
+which is cleared at boot: remove Beacon and restart, and the machine is as
+it was. `beacond` puts the kept settings back each time it starts, so run
+it as a system service.
+
+On a machine with Docker, Docker sets the kernel's forwarding policy to
+drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
+passes; its own table still decides what is allowed. Ports that Docker
+publishes stay reachable from the internet, as on any Docker host.
+
+`beacond --render DIR` writes the files your settings turn into without
+applying anything; add `--config FILE` to render a settings export.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--bind ADDR` | `127.0.0.1:8788` | Address to listen on |
+| `--web DIR` | `./web-net` | Folder with `index.html` and `pkg/` |
+| `--data DIR` | `/var/lib/beacon` as root, else `~/.local/share/beacon` | Database and generated files |
+| `--demo` | off | Simulate a home network; nothing real is touched |
+| `--render DIR` | | Write the generated files to `DIR` and exit |
+| `--config FILE` | | With `--render`: use this settings export |
+
+It needs `systemd-networkd`, `nft` and `dnsmasq`; `hostapd` and `iw` for
+Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
+`pppd` for PPPoE. Settings, Diagnostics lists which are missing.
+
+### Before Beacon touches a real network
+
+- Run `beacond` as root. Without root it shows the network and applies nothing.
+- Make sure nothing else manages the ports you give it. On a machine with
+  NetworkManager, mark them unmanaged first.
+- Do the first apply with a screen and keyboard on the machine, or over a
+  port you are not handing to Beacon. The undo depends on systemd-networkd
+  taking the earlier settings back, and that is untested.
+- If you reach the machine from the internet side (SSH, or this page), add
+  a firewall rule that allows it before you apply: the internet side is
+  closed by default.
+- Look at the files first: Settings, Backup and versions, "What Beacon writes".
+
+## Security
+
+- **Login.** One admin password each, stored as an Argon2 hash. Sessions
+  last 30 days, survive restarts, and are stored hashed. Five wrong
+  passwords lock logins for a minute. Hearth and Beacon use separate cookies.
+- **No HTTPS built in.** On a network you do not fully trust, put a reverse
+  proxy with TLS in front, or the password crosses the network in the clear.
+- **Hearth's risky features are opt-in.** A web terminal is a shell as the
+  user running `hearthd`; with Docker access that is as good as root.
+- **Beacon runs as root**, and so do the dnsmasq and hostapd it starts.
+  Its page is reachable from the home network and the VPN, never from the
+  internet side.
+- **Keys.** The router's WireGuard key never leaves the server except in a
+  settings export. A VPN device's key is shown once, when you add it, and
+  is not stored.
+
+To reset a password, stop the server, run
+`sqlite3 <data>/hearth.db "DELETE FROM meta WHERE key = 'password_hash'"`
+(`beacon.db` for Beacon), and start it again.
+
+## Check it
+
+```sh
+cargo test --workspace --exclude hearth-web --exclude beacon-web
+python3 scripts/check-server.py       # hearthd end to end, against fake-docker
+python3 scripts/check-web.py          # Hearth's page in headless Firefox
+python3 scripts/check-net-server.py   # beacond end to end, in demo mode
+python3 scripts/check-net-web.py      # Beacon's page in headless Firefox
+python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
+```
+
+`check-net-rules.py` needs `nft` and `dnsmasq` but no root: it builds a
+provider, a router, a PC and a camera out of network namespaces, loads the
+generated rules into the kernel, and checks what gets through. The browser
+checks save screenshots to `--out`. `check-web.py`'s headline check reads
+the machine it runs on, so it fails on one that is running hot.
+
+## Not built
+
+- Hearth: several servers in one UI, more users and roles, two-factor
+  login, a reverse proxy with HTTPS, scheduled backups and one-click restore,
+  VMs, RAID or ZFS, network shares.
+- Beacon: UPnP, several internet connections with failover, VLANs, DNS over
+  TLS, traffic history per device, a second Wi-Fi band at once.

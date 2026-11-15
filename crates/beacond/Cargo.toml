@@ -1,0 +1,22 @@
+[package]
+name = "beacond"
+description = "Beacon: turns a Linux box into a home router you manage from a browser."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hearth-proto.workspace = true
+hearth-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
+tower-http = { version = "0.6", features = ["fs"] }
+rusqlite = { version = "0.42", features = ["bundled", "fallible_uint"] }
+ureq = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }

@@ -1,0 +1,26 @@
+# Home Assistant, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: homeassistant
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-UTC}
+    ports:
+      - "8123:8123"
+    volumes:
+      - ./data:/config
+
+x-casaos:
+  title:
+    en_us: Home Assistant
+  tagline:
+    en_us: Run your smart home from one place.
+  description:
+    en_us: >-
+      Home Assistant connects lights, sensors and other smart devices from different makers and lets you automate them.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/home-assistant.png
+  category: Home
+  port_map: "8123"

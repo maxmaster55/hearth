@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en" class="th-grape">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#6a3fc4">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto+Flex:opsz,wdth,wght@8..144,25..151,100..1000&display=swap">
+<!-- Hearth's design system, copied here by scripts/build-web.sh. -->
+<link rel="stylesheet" href="pkg/hearth.css">
+<link rel="stylesheet" href="net.css">
+</head>
+<body>
+<section class="gate" id="gate" hidden>
+  <form class="gate-card" id="gate-form" novalidate>
+    <span class="logo" aria-hidden="true"><span></span><span></span></span>
+    <h1 id="gate-title">Welcome back.</h1>
+    <p id="gate-text"></p>
+    <label class="field" id="gate-code-field" hidden>Setup code<input id="gate-code" inputmode="numeric" autocomplete="off" maxlength="6"></label>
+    <label class="field">Password<input id="gate-password" type="password" autocomplete="current-password"></label>
+    <p class="gate-error" id="gate-error" role="alert" hidden></p>
+    <button class="primary" id="gate-submit" type="submit">Log in</button>
+  </form>
+</section>
+
+<div class="shell" id="shell" hidden>
+
+<nav class="rail" aria-label="Sections">
+  <span class="logo" aria-hidden="true"><span></span><span></span></span>
+  <a class="nav on" href="#overview" data-nav="overview"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="house"></span></span>Overview</a>
+  <a class="nav" href="#devices" data-nav="devices"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="monitor-smartphone"></span></span>Devices</a>
+  <a class="nav" href="#settings/internet" data-nav="internet"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="globe"></span></span>Internet</a>
+  <a class="nav" href="#settings/wifi" data-nav="wifi"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="wifi"></span></span>Wi-Fi</a>
+  <a class="nav" href="#firewall" data-nav="firewall"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="shield"></span></span>Firewall</a>
+  <a class="nav" href="#settings/dns" data-nav="dns"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="funnel"></span></span>DNS</a>
+  <a class="nav" href="#settings/vpn" data-nav="vpn"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="lock"></span></span>VPN</a>
+  <a class="nav" href="#settings/home" data-nav="settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
+  <div class="themes" role="group" aria-label="Colour theme">
+    <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="true"><span style="background:#6a3fc4;border-radius:30%"></span></button>
+    <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span></button>
+    <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span></button>
+    <button class="theme" data-theme="th-night" aria-label="Night theme (dark)" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span></button>
+  </div>
+  <button class="nav" id="logout" type="button"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="log-out"></span></span>Log out</button>
+</nav>
+
+<main id="main">
+
+  <div class="page" data-page="overview">
+    <div class="row">
+      <section class="hero" id="hero">
+        <div class="hero-text">
+          <div class="chips">
+            <span class="chip solid"><span class="live" aria-hidden="true"></span><span id="host">Beacon</span></span>
+            <span class="chip" id="uptime" hidden></span>
+            <span class="chip" id="wan-address" hidden></span>
+            <span class="chip" id="demo" hidden>Simulated network</span>
+          </div>
+          <h1 id="headline">Waking up…</h1>
+          <p id="status">Connecting to the router.</p>
+        </div>
+        <div class="mascot-wrap">
+          <button class="mascot" id="mascot" aria-label="Poke the mascot"></button>
+          <span class="ground" aria-hidden="true"></span>
+        </div>
+      </section>
+
+      <section class="cpu" aria-label="Internet speed right now" data-enter>
+        <div class="card-head"><span>Downloading</span><span id="up-text"></span></div>
+        <div class="cpu-num"><span id="down-num">0</span><small id="down-unit">Mb/s</small></div>
+        <div class="eq" id="eq" aria-hidden="true"></div>
+      </section>
+    </div>
+
+    <section class="alerts" id="alerts" aria-label="Needs you" hidden></section>
+
+    <section class="stats" aria-label="Network">
+      <a class="stat s1" href="#devices" data-enter>
+        <div class="stat-label">Devices</div>
+        <div class="stat-num"><span id="dev-num">0</span><small id="dev-of"></small></div>
+        <div class="stat-foot" id="dev-foot"></div>
+      </a>
+      <a class="stat s2" href="#settings/dns" data-enter>
+        <div class="stat-label">Ads and trackers blocked</div>
+        <div class="stat-num"><span id="block-num">0</span><small id="block-of"></small></div>
+        <div class="meter"><div class="meter-fill" id="block-bar"></div></div>
+      </a>
+      <div class="stat s3" data-enter>
+        <div class="stat-label">Latency</div>
+        <div class="stat-num"><span id="lat-num">–</span><small id="lat-unit"></small></div>
+        <div class="stat-foot" id="lat-foot"></div>
+      </div>
+      <div class="stat s4" data-enter>
+        <div class="stat-label">Used today</div>
+        <div class="stat-num"><span id="today-num">0</span><small id="today-unit">GB</small></div>
+        <div class="stat-foot" id="today-foot"></div>
+      </div>
+    </section>
+
+    <div class="row">
+      <section class="panel grow3" aria-label="Using the most right now" data-enter>
+        <div class="panel-head"><h2>Using the most right now</h2><a class="more" href="#devices">All devices</a></div>
+        <div class="list" id="talkers"></div>
+        <p class="empty" id="talkers-empty">No device is using the internet right now.</p>
+      </section>
+      <section class="panel grow2" aria-label="Connections" data-enter>
+        <h2>Connections</h2>
+        <div class="list" id="links"></div>
+      </section>
+    </div>
+
+    <section class="panel" aria-label="History" data-enter>
+      <div class="panel-head">
+        <h2>History</h2>
+        <div class="chipsets">
+          <div class="filters" id="hist-metric" role="group" aria-label="What to chart">
+            <button class="filter" data-metric="speed" aria-pressed="true">Speed</button><button class="filter" data-metric="latency" aria-pressed="false">Latency</button><button class="filter" data-metric="devices" aria-pressed="false">Devices</button>
+          </div>
+          <div class="filters" id="hist-range" role="group" aria-label="Time span">
+            <button class="filter" data-range="hour" aria-pressed="true">1 hour</button><button class="filter" data-range="day" aria-pressed="false">24 hours</button><button class="filter" data-range="week" aria-pressed="false">7 days</button>
+          </div>
+        </div>
+      </div>
+      <div class="chart" id="hist-chart" role="img" aria-label="History chart"></div>
+      <p class="empty" id="hist-empty" hidden>History builds up while Beacon runs. Check back in a few minutes.</p>
+    </section>
+
+    <section class="panel" aria-label="Recent activity" data-enter>
+      <div class="panel-head"><h2>Recent activity</h2><a class="more" href="#activity">See all</a></div>
+      <div class="events" id="events-recent"></div>
+      <p class="empty" id="events-recent-empty">Nothing has happened yet. A device joining or a setting changing shows up here.</p>
+    </section>
+  </div>
+
+  <div class="page" data-page="devices" hidden>
+    <div class="apps-head" data-enter>
+      <h1>Devices</h1>
+      <input class="search" id="dev-search" type="search" placeholder="Name, address or maker" aria-label="Search devices">
+    </div>
+    <div class="filters" id="dev-filters" role="group" aria-label="Filter devices" data-enter></div>
+    <section class="panel tight" aria-label="Device list" data-enter>
+      <div class="list" id="dev-list"></div>
+      <p class="empty" id="dev-empty" hidden></p>
+    </section>
+  </div>
+
+  <div class="page" data-page="device" hidden>
+    <a class="back" href="#devices"><span class="icon" data-icon="arrow-left"></span>Devices</a>
+    <section class="app-hero" id="device-hero" data-enter></section>
+    <section class="stats" aria-label="Use" data-enter>
+      <div class="stat s1"><div class="stat-label">Down now</div><div class="stat-num"><span id="device-down">0</span><small id="device-down-unit">Mb/s</small></div></div>
+      <div class="stat s2"><div class="stat-label">Up now</div><div class="stat-num"><span id="device-up">0</span><small id="device-up-unit">Mb/s</small></div></div>
+      <div class="stat s3"><div class="stat-label">Today</div><div class="stat-num"><span id="device-today">0</span><small id="device-today-unit">MB</small></div></div>
+    </section>
+    <div class="row top">
+      <section class="panel grow3" aria-label="Rules for this device" data-enter>
+        <h2>Rules for this device</h2>
+        <div id="device-rules"></div>
+      </section>
+      <section class="panel grow2" aria-label="Details" data-enter>
+        <h2>Details</h2>
+        <dl class="facts" id="device-facts"></dl>
+        <div class="actions" id="device-actions"></div>
+      </section>
+    </div>
+  </div>
+
+  <div class="page" data-page="firewall" hidden>
+    <div class="apps-head" data-enter><h1>Firewall</h1></div>
+    <section class="stats" aria-label="Firewall today" data-enter>
+      <div class="stat s1 short"><div class="stat-label">Dropped from the internet today</div><div class="stat-num"><span id="fw-dropped">0</span><small>packets</small></div></div>
+      <div class="stat s2 short"><div class="stat-label">Open to the internet</div><div class="stat-num"><span id="fw-open">0</span><small id="fw-open-unit">ports</small></div></div>
+      <div class="stat s3 short"><div class="stat-label">Connections right now</div><div class="stat-num"><span id="fw-conns">0</span></div></div>
+    </section>
+    <section class="panel" aria-label="Port forwards" data-enter>
+      <div class="panel-head"><h2>Port forwards</h2><button class="primary small" type="button" data-act="add-forward"><span class="icon" data-icon="plus"></span>Add a forward</button></div>
+      <p>A forward lets the internet reach one device in your home on one port. Everything else stays closed.</p>
+      <div class="list" id="forwards"></div>
+      <p class="empty" id="forwards-empty" hidden>Nothing is forwarded. The internet cannot start a connection to any device at home.</p>
+    </section>
+    <div class="row top">
+      <section class="panel grow3" aria-label="Rules" data-enter>
+        <div class="panel-head"><h2>Rules between zones</h2><button class="more" type="button" data-act="add-rule">Add a rule</button></div>
+        <div class="list" id="rules"></div>
+      </section>
+      <section class="panel grow2" aria-label="How changes are applied" data-enter>
+        <h2>Changes cannot lock you out</h2>
+        <p>Nothing you change touches the router until you press Apply. Beacon then loads the new settings and waits a minute for you to press Keep.</p>
+        <p>If this page cannot reach the router any more, nobody presses Keep, and the earlier settings come back by themselves.</p>
+        <div class="actions"><button class="more" type="button" data-act="show-file" data-file="nftables">See the firewall file</button><a class="more" href="#settings/backup">Earlier versions</a></div>
+      </section>
+    </div>
+  </div>
+
+  <div class="page" data-page="settings" hidden>
+    <h1 data-enter>Settings</h1>
+    <div class="row top">
+      <nav class="subnav" id="subnav" aria-label="Settings sections" data-enter></nav>
+      <div class="stack" id="settings-body"></div>
+    </div>
+  </div>
+
+  <div class="page" data-page="activity" hidden>
+    <a class="back" href="#overview"><span class="icon" data-icon="arrow-left"></span>Overview</a>
+    <h1 data-enter>Activity</h1>
+    <section class="panel" aria-label="Activity" data-enter>
+      <div class="events" id="events"></div>
+      <p class="empty" id="events-empty">Nothing has happened yet. A device joining or a setting changing shows up here.</p>
+    </section>
+  </div>
+
+  <div class="apply-anchor"><div class="apply" id="apply" role="status" hidden></div></div>
+
+  <div class="jobs" id="jobs" aria-live="polite"></div>
+
+  <div class="toast-anchor" aria-live="polite">
+    <div class="toast" id="toast"><span id="toast-text"></span><button id="toast-btn">Dismiss</button></div>
+  </div>
+
+</main>
+</div>
+
+<dialog class="sheet" id="sheet">
+  <form method="dialog" id="sheet-form">
+    <h2 id="sheet-title"></h2>
+    <div id="sheet-body"></div>
+    <div class="actions end"><button class="more" value="cancel" formnovalidate>Cancel</button><button class="primary small" id="sheet-ok" value="ok"></button></div>
+  </form>
+</dialog>
+
+<dialog class="palette" id="palette" aria-label="Go to">
+  <input id="palette-input" type="text" placeholder="Go to a device or page" autocomplete="off" spellcheck="false" aria-controls="palette-list">
+  <div id="palette-list" role="listbox"></div>
+</dialog>
+
+<script type="module">
+  import init from "./pkg/beacon_web.js";
+  init().catch((error) => {
+    document.getElementById("shell").hidden = false;
+    document.getElementById("headline").textContent = "The interface did not load.";
+    document.getElementById("status").textContent = "Reload the page. If it keeps happening, rebuild the frontend with scripts/build-web.sh. (" + error + ")";
+  });
+</script>
+</body>
+</html>

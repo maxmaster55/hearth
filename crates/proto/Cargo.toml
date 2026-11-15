@@ -1,0 +1,12 @@
+[package]
+name = "hearth-proto"
+description = "Messages shared by the Hearth server and its browser frontend."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

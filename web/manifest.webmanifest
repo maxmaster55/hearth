@@ -1,0 +1,10 @@
+{
+  "name": "Hearth",
+  "short_name": "Hearth",
+  "description": "Your home server: apps, storage and health at a glance.",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#f4fafb",
+  "theme_color": "#006879",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

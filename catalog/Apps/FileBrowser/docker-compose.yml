@@ -1,0 +1,25 @@
+# File Browser, for Hearth. This is an ordinary Compose file: it works with
+# `docker compose up -d` on its own. Paths starting with ./ are folders
+# beside this file.
+name: filebrowser
+services:
+  filebrowser:
+    image: filebrowser/filebrowser:latest
+    restart: unless-stopped
+    ports:
+      - "8085:80"
+    volumes:
+      - ./files:/srv
+      - ./data:/database
+
+x-casaos:
+  title:
+    en_us: File Browser
+  tagline:
+    en_us: Reach your files from any browser.
+  description:
+    en_us: >-
+      File Browser shows a folder on your server as a web page where you can upload, download and share files. It serves the files folder beside this file.
+  icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/filebrowser.png
+  category: Cloud
+  port_map: "8085"

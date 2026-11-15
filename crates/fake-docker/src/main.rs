@@ -1,0 +1,507 @@
+//! A stand-in for the `docker` command. It answers the subcommands Hearth
+//! uses, in Docker's own output formats, and keeps its containers in
+//! `$FAKE_DOCKER_STATE/state.json`. `hearthd --demo` runs against it, so the
+//! demo and the tests exercise the same code path as a real server.
+//!
+//! An image whose name contains "fail" cannot be started, to show what a
+//! failed install looks like.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Container {
+    id: String,
+    name: String,
+    image: String,
+    running: bool,
+    exit_code: i32,
+    started_at: u64,
+    labels: BTreeMap<String, String>,
+    /// (host, container)
+    ports: Vec<(u16, u16)>,
+    env: Vec<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    containers: Vec<Container>,
+    /// Images the pretend registry has a newer build of.
+    outdated: Vec<String>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A stable 64-hex-digit string for `text`, standing in for ids and digests.
+fn hex(text: &str) -> String {
+    let mut out = String::new();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for round in 0..4u8 {
+        for byte in text.bytes().chain([round]) {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        out.push_str(&format!("{h:016x}"));
+    }
+    out
+}
+
+/// A Unix time as RFC 3339 in UTC, the way Docker prints timestamps.
+fn rfc3339(unix: u64) -> String {
+    let (days, secs) = (unix / 86_400, unix % 86_400);
+    let z = days as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000000000Z",
+        secs / 3_600,
+        secs % 3_600 / 60,
+        secs % 60
+    )
+}
+
+fn state_path() -> PathBuf {
+    let dir = std::env::var_os("FAKE_DOCKER_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("fake-docker"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("state.json")
+}
+
+fn load() -> State {
+    match std::fs::read_to_string(state_path()) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => {
+            let state = seed();
+            save(&state);
+            state
+        }
+    }
+}
+
+fn save(state: &State) {
+    let path = state_path();
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&temp, serde_json::to_vec_pretty(state).unwrap()).is_ok() {
+        let _ = std::fs::rename(temp, path);
+    }
+}
+
+fn lone(name: &str, image: &str, port: u16, running: bool) -> Container {
+    Container {
+        id: hex(name),
+        name: name.into(),
+        image: image.into(),
+        running,
+        exit_code: 0,
+        started_at: now() - 86_400,
+        labels: BTreeMap::new(),
+        ports: vec![(port, port)],
+        env: vec!["TZ=Etc/UTC".into(), "PUID=1000".into()],
+    }
+}
+
+/// What a home server might already be running when Hearth first looks.
+fn seed() -> State {
+    let mut containers = vec![
+        lone("jellyfin", "jellyfin/jellyfin:latest", 8096, true),
+        lone("nextcloud", "nextcloud:30", 8080, true),
+        lone(
+            "home-assistant",
+            "homeassistant/home-assistant:stable",
+            8123,
+            true,
+        ),
+        lone("pihole", "pihole/pihole:latest", 8053, true),
+        lone(
+            "qbittorrent",
+            "lscr.io/linuxserver/qbittorrent:latest",
+            8090,
+            false,
+        ),
+        lone("vaultwarden", "vaultwarden/server:latest", 8222, true),
+        lone("syncthing", "syncthing/syncthing:latest", 8384, true),
+    ];
+    // One Compose project with two containers, made somewhere else.
+    for (service, image, port) in [
+        (
+            "server",
+            "ghcr.io/immich-app/immich-server:release",
+            Some(2283),
+        ),
+        ("database", "postgres:16", None),
+    ] {
+        let mut c = lone(
+            &format!("immich-{service}-1"),
+            image,
+            port.unwrap_or(0),
+            true,
+        );
+        if port.is_none() {
+            c.ports.clear();
+            c.env.push("POSTGRES_PASSWORD=not-a-real-secret".into());
+        }
+        c.labels
+            .insert("com.docker.compose.project".into(), "immich".into());
+        c.labels
+            .insert("com.docker.compose.service".into(), service.into());
+        c.labels.insert(
+            "com.docker.compose.project.working_dir".into(),
+            "/opt/immich".into(),
+        );
+        containers.push(c);
+    }
+    State {
+        containers,
+        outdated: vec!["pihole/pihole:latest".into(), "nextcloud:30".into()],
+    }
+}
+
+fn inspect(c: &Container) -> Value {
+    let ports: serde_json::Map<String, Value> = c
+        .ports
+        .iter()
+        .map(|(host, inside)| {
+            (
+                format!("{inside}/tcp"),
+                json!([{ "HostIp": "0.0.0.0", "HostPort": host.to_string() }]),
+            )
+        })
+        .collect();
+    json!({
+        "Id": c.id,
+        "Name": format!("/{}", c.name),
+        "RestartCount": 0,
+        "State": {
+            "Status": if c.running { "running" } else { "exited" },
+            "Running": c.running,
+            "ExitCode": c.exit_code,
+            "StartedAt": rfc3339(c.started_at),
+        },
+        "Config": { "Image": c.image, "Labels": c.labels, "Env": c.env },
+        "HostConfig": { "RestartPolicy": { "Name": "unless-stopped" } },
+        "NetworkSettings": { "Ports": ports, "Networks": { "bridge": {} } },
+        "Mounts": [{ "Type": "bind", "Source": format!("/srv/{}", c.name), "Destination": "/config" }],
+    })
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(1);
+}
+
+fn pause(ms: u64) {
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// The value after `flag` in `args`.
+fn option<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// Arguments that are neither flags nor the value of one of `valued` flags.
+fn positional<'a>(args: &'a [String], valued: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+        } else if valued.contains(&arg.as_str()) {
+            skip = true;
+        } else if !arg.starts_with('-') {
+            out.push(arg.as_str());
+        }
+    }
+    out
+}
+
+fn find<'a>(state: &'a mut State, reference: &str) -> &'a mut Container {
+    match state
+        .containers
+        .iter_mut()
+        .find(|c| c.id == reference || c.name == reference)
+    {
+        Some(container) => container,
+        None => fail(&format!(
+            "Error response from daemon: No such container: {reference}"
+        )),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rest = args.get(1..).unwrap_or_default();
+    let mut state = load();
+    match args.first().map(String::as_str) {
+        Some("version") => println!("27.0.0-fake"),
+        Some("ps") => {
+            for c in &state.containers {
+                println!("{}", c.id);
+            }
+        }
+        Some("inspect") => {
+            let found: Vec<Value> = positional(rest, &[])
+                .iter()
+                .map(|r| inspect(find(&mut state, r)))
+                .collect();
+            println!("{}", serde_json::to_string(&found).unwrap());
+        }
+        Some(verb @ ("start" | "stop" | "restart")) => {
+            for reference in positional(rest, &[]) {
+                pause(250);
+                let c = find(&mut state, reference);
+                if verb != "start" && c.image.contains("stubborn") {
+                    fail(&format!("Error response from daemon: cannot {verb} container {reference}: permission denied"));
+                }
+                c.running = verb != "stop";
+                if c.running {
+                    c.started_at = now();
+                }
+                c.exit_code = 0;
+                println!("{reference}");
+            }
+            save(&state);
+        }
+        Some("stats") => {
+            let tick = now() / 5;
+            for c in state.containers.iter().filter(|c| c.running) {
+                // Wanders, but stays recognisably the same app.
+                let seed =
+                    u64::from_str_radix(&hex(&format!("{}{tick}", c.id))[..8], 16).unwrap_or(0);
+                let base = u64::from_str_radix(&c.id[..4], 16).unwrap_or(0);
+                let cpu = (base % 9) as f64 + (seed % 300) as f64 / 100.0;
+                let mem = 40.0 + (base % 500) as f64 + (seed % 40) as f64 / 10.0;
+                let line = json!({
+                    "ID": c.id, "Container": c.id, "Name": c.name,
+                    "CPUPerc": format!("{cpu:.2}%"), "MemUsage": format!("{mem:.1}MiB / 15.6GiB"),
+                    "MemPerc": "1.00%", "NetIO": "1.2MB / 800kB", "BlockIO": "0B / 0B", "PIDs": "12",
+                });
+                println!("{line}");
+            }
+        }
+        Some("logs") => {
+            let reference = positional(rest, &["--tail"])
+                .first()
+                .copied()
+                .unwrap_or_else(|| fail("\"docker logs\" requires exactly 1 argument."));
+            let tail: u64 = option(rest, "--tail")
+                .and_then(|t| t.parse().ok())
+                .unwrap_or(20)
+                .min(40);
+            let c = find(&mut state, reference).clone();
+            const LINES: [&str; 6] = [
+                "request handled in 12 ms",
+                "health check passed",
+                "scheduled task finished",
+                "cache refreshed",
+                "connection accepted from 192.168.1.42",
+                "configuration reloaded",
+            ];
+            let line = |i: u64, at: u64| {
+                println!("{} [{}] {}", rfc3339(at), c.name, LINES[(i % 6) as usize])
+            };
+            for i in 0..tail {
+                line(i, now() - (tail - i) * 30);
+            }
+            if !c.running {
+                println!(
+                    "{} [{}] received stop signal, shutting down",
+                    rfc3339(now()),
+                    c.name
+                );
+                return;
+            }
+            // Follow: one line every two seconds until Hearth stops listening.
+            for i in tail.. {
+                pause(2_000);
+                line(i, now());
+                if std::io::stdout().flush().is_err() {
+                    return;
+                }
+            }
+        }
+        Some("image") => {
+            let image = rest.last().map(String::as_str).unwrap_or_default();
+            let repo = image.rsplit_once(':').map_or(image, |(repo, _)| repo);
+            println!("{}", json!([format!("{repo}@sha256:{}", hex(image))]));
+        }
+        Some("buildx") => {
+            let image = positional(rest, &["--format"])
+                .get(2)
+                .copied()
+                .unwrap_or_default();
+            let seed = if state.outdated.iter().any(|i| i == image) {
+                format!("{image}-newer")
+            } else {
+                image.to_owned()
+            };
+            println!(
+                "{}",
+                json!({ "mediaType": "application/vnd.oci.image.index.v1+json", "digest": format!("sha256:{}", hex(&seed)), "size": 1609 })
+            );
+        }
+        Some("compose") => compose(rest, &mut state),
+        Some("exec") => {
+            let reference = positional(rest, &[]).first().copied().unwrap_or_default();
+            let name = find(&mut state, reference).name.clone();
+            println!("This is a simulated container ({name}). The shell below runs on the host.");
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new("sh").exec();
+            fail(&format!("cannot start a shell: {error}"));
+        }
+        other => fail(&format!("fake-docker: unsupported command {other:?}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ComposeFile {
+    #[serde(default)]
+    services: BTreeMap<String, Service>,
+}
+
+#[derive(Deserialize)]
+struct Service {
+    image: Option<String>,
+    container_name: Option<String>,
+    #[serde(default)]
+    ports: Vec<Value>,
+    #[serde(default)]
+    environment: Value,
+}
+
+/// "8096:8096", "127.0.0.1:53:53/udp" or 8096 as (host, container).
+fn port(value: &Value) -> Option<(u16, u16)> {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Object(map) => format!(
+            "{}:{}",
+            map.get("published")?.to_string().trim_matches('"'),
+            map.get("target")?
+        ),
+        _ => return None,
+    };
+    let text = text.split('/').next()?;
+    let mut parts = text.rsplit(':');
+    let inside = parts.next()?.parse().ok()?;
+    let host = parts.next().and_then(|h| h.parse().ok()).unwrap_or(inside);
+    Some((host, inside))
+}
+
+fn compose(args: &[String], state: &mut State) {
+    let project = option(args, "--project-name")
+        .unwrap_or_else(|| fail("fake-docker: compose needs --project-name"));
+    let file = option(args, "--file").unwrap_or_else(|| fail("fake-docker: compose needs --file"));
+    let verb = positional(args, &["--project-name", "--file"])
+        .first()
+        .copied()
+        .unwrap_or_default();
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| fail(&format!("open {file}: {e}")));
+    let parsed: ComposeFile =
+        serde_yaml_ng::from_str(&text).unwrap_or_else(|e| fail(&format!("yaml: {e}")));
+    let belongs = |c: &Container| {
+        c.labels
+            .get("com.docker.compose.project")
+            .map(String::as_str)
+            == Some(project)
+    };
+    match verb {
+        "pull" => {
+            for (name, service) in &parsed.services {
+                let image = service.image.clone().unwrap_or_default();
+                println!(" {name} Pulling");
+                pause(500);
+                for layer in ["a1b2c3d4e5f6", "0f9e8d7c6b5a"] {
+                    println!(" {layer} Download complete");
+                    pause(350);
+                }
+                println!(" {name} Pulled");
+                state.outdated.retain(|i| *i != image);
+            }
+        }
+        "up" => {
+            state.containers.retain(|c| !belongs(c));
+            for (name, service) in &parsed.services {
+                let image = service.image.clone().unwrap_or_else(|| {
+                    fail(&format!(
+                        "service \"{name}\" has neither an image nor a build context specified"
+                    ))
+                });
+                let container = service
+                    .container_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{project}-{name}-1"));
+                println!(" Container {container}  Creating");
+                pause(500);
+                if image.contains("fail") {
+                    save(state);
+                    fail(&format!("Error response from daemon: pull access denied for {image}, repository does not exist"));
+                }
+                let env = match &service.environment {
+                    Value::Array(list) => list
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    Value::Object(map) => map
+                        .iter()
+                        .map(|(k, v)| {
+                            format!("{k}={}", v.as_str().map_or(v.to_string(), str::to_owned))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let labels = BTreeMap::from([
+                    ("com.docker.compose.project".to_owned(), project.to_owned()),
+                    ("com.docker.compose.service".to_owned(), name.clone()),
+                    (
+                        "com.docker.compose.project.config_files".to_owned(),
+                        file.to_owned(),
+                    ),
+                ]);
+                state.containers.push(Container {
+                    id: hex(&format!("{container}{}", now())),
+                    name: container.clone(),
+                    image,
+                    running: true,
+                    exit_code: 0,
+                    started_at: now(),
+                    labels,
+                    ports: service.ports.iter().filter_map(port).collect(),
+                    env,
+                });
+                println!(" Container {container}  Started");
+            }
+        }
+        "down" => {
+            for c in state.containers.iter().filter(|c| belongs(c)) {
+                println!(" Container {}  Removed", c.name);
+                pause(300);
+            }
+            state.containers.retain(|c| !belongs(c));
+        }
+        other => fail(&format!(
+            "fake-docker: unsupported compose command {other:?}"
+        )),
+    }
+    save(state);
+}
