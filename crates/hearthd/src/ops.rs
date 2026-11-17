@@ -7,6 +7,7 @@ use hearth_proto::{App, ClientMsg, Level, PowerAction, ServerMsg};
 use tokio::process::Command;
 
 use crate::db::Store;
+use crate::docker::{self, Engine};
 use crate::{apps, notify, now, store, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
@@ -17,7 +18,38 @@ type Reply = Result<Vec<ServerMsg>, String>;
 
 /// Runs one command. Returns messages for the browser that sent it, or the
 /// error to show there.
+/// What did not happen, for a command that would have run Docker or Compose.
+fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
+    match msg {
+        ClientMsg::SetApp { running: true, .. } => Some("it was not started"),
+        ClientMsg::SetApp { running: false, .. } => Some("it was not stopped"),
+        ClientMsg::Restart { .. } => Some("it was not restarted"),
+        ClientMsg::Update { .. } | ClientMsg::UpdateAll => Some("nothing was updated"),
+        ClientMsg::CheckUpdates => Some("the registries were not checked"),
+        ClientMsg::Install { .. } => Some("nothing was installed"),
+        ClientMsg::SaveCompose { .. } => Some("nothing was saved"),
+        ClientMsg::Remove { .. } => Some("nothing was removed"),
+        ClientMsg::Backup { .. } => Some("nothing was backed up"),
+        _ => None,
+    }
+}
+
+fn refusal(err: &Engine, undone: &str) -> String {
+    match err {
+        Engine::Down(_) => format!("Docker is not answering, so {undone}."),
+        Engine::TooOld { api } => format!(
+            "Docker API {api} is too old, so {undone}. Hearth needs {} or newer.",
+            docker::MIN_API_VERSION
+        ),
+    }
+}
+
 pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
+    if let Some(undone) = docker_verb(&msg) {
+        if let Err(err) = shared.docker.api_version().await {
+            return Err(refusal(&err, undone));
+        }
+    }
     match msg {
         // Following an app is per connection; `ws.rs` handles it.
         ClientMsg::Watch { .. } => Ok(Vec::new()),
@@ -109,12 +141,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 path: path.display().to_string(),
             }])
         }
-        ClientMsg::Install { id, compose } => {
-            // Same check as the app list: a daemon that is down or too old
-            // does not get a compose file written for it.
-            shared.docker.api_version().await?;
-            install(shared, id, compose)
-        }
+        ClientMsg::Install { id, compose } => install(shared, id, compose),
         ClientMsg::SaveCompose { id, text } => save_compose(shared, id, text),
         ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
         ClientMsg::Backup { id } => backup(shared, id),
@@ -283,6 +310,11 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
 
 /// Compares each image in use with what its registry serves now.
 pub async fn check_updates(shared: &Arc<Shared>) {
+    // The scheduled pass and a click share this. A down or too-old engine
+    // is skipped; the next pass asks again.
+    if shared.docker.api_version().await.is_err() {
+        return;
+    }
     let mut images: Vec<String> = shared
         .containers
         .read()

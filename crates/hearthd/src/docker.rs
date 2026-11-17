@@ -111,24 +111,28 @@ impl Docker {
 
     /// The API version, when the engine is new enough to drive.
     ///
-    /// A failed look is not remembered, so the next call tries again. That is
-    /// how an engine that was down, or too old, starts working without a
-    /// restart of Hearth. A version that already cleared the floor is kept.
-    pub async fn api_version(&self) -> Result<String, String> {
+    /// A version that cleared the floor is kept until this process exits, so
+    /// a later downgrade of the engine is not noticed. A failed look is not
+    /// remembered: the next call tries again, which is how an engine that was
+    /// down or too old starts working without restarting Hearth.
+    pub async fn api_version(&self) -> Result<String, Engine> {
         if let Some(api) = self.ready.lock().unwrap().clone() {
             return Ok(api);
         }
         let text = self
             .run(&["version", "--format", "{{.Server.APIVersion}}"])
-            .await?;
+            .await
+            .map_err(Engine::Down)?;
         let api = text.trim();
         if api.is_empty() {
-            return Err("the engine returned an empty API version".into());
+            return Err(Engine::Down(
+                "the engine returned an empty API version".into(),
+            ));
         }
         if !api_at_least(api, MIN_API_VERSION) {
-            return Err(format!(
-                "Docker API {api} is older than {MIN_API_VERSION}; Hearth needs {MIN_API_VERSION}"
-            ));
+            return Err(Engine::TooOld {
+                api: api.to_owned(),
+            });
         }
         let api = api.to_owned();
         *self.ready.lock().unwrap() = Some(api.clone());
@@ -137,7 +141,7 @@ impl Docker {
 
     /// Every container, running or not.
     pub async fn containers(&self) -> Result<Vec<Inspected>, String> {
-        self.api_version().await?;
+        self.api_version().await.map_err(|err| err.to_string())?;
         let ids = self.run(&["ps", "--all", "--quiet", "--no-trunc"]).await?;
         let ids: Vec<&str> = ids.split_whitespace().collect();
         if ids.is_empty() {
@@ -422,6 +426,27 @@ fn convert(raw: RawContainer) -> Inspected {
 /// compose output Hearth reads settled into the shape it parses. Kiri 0.2.1
 /// answers 1.47, so it clears the floor.
 pub const MIN_API_VERSION: &str = "1.41";
+
+/// Why the engine cannot be driven right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// The daemon is not there, or did not answer. The string is its own words.
+    Down(String),
+    /// It answered, and the API is older than [`MIN_API_VERSION`].
+    TooOld { api: String },
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Engine::Down(reason) => f.write_str(reason),
+            Engine::TooOld { api } => write!(
+                f,
+                "Docker API {api} is too old; Hearth needs {MIN_API_VERSION} or newer."
+            ),
+        }
+    }
+}
 
 /// `got` is at least `min`. Both are `major.minor`, compared as numbers,
 /// so `1.100` is newer than `1.47`.

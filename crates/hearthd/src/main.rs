@@ -31,7 +31,7 @@ use tower_http::services::ServeDir;
 
 use alerts::Alerts;
 use db::{Db, Store};
-use docker::{Docker, Inspected, Usage};
+use docker::{Docker, Engine, Inspected, Usage};
 use hearth_kit::jobs::Jobs;
 pub use hearth_kit::now;
 use hearth_kit::{auth, data_dir, die, jobs, notify};
@@ -346,15 +346,27 @@ async fn main() {
             auth.setup_code()
         );
     }
-    match docker.api_version().await {
-        Ok(api) => eprintln!("hearthd: Docker API {api}."),
-        // Too old is its own sentence. Anything else is a daemon that is
-        // not there yet; the app poll keeps asking, and says this once.
-        Err(reason) if reason.starts_with("Docker API ") => eprintln!("hearthd: {reason}"),
-        Err(reason) => eprintln!(
-            "hearthd: Docker is not answering ({reason}). The app list stays empty until it does; --demo simulates it."
-        ),
-    }
+    // Said once here. The app poll retries the same check, and stays quiet
+    // until the engine has answered once, so a down start is not logged twice.
+    let engine_down = match docker.api_version().await {
+        Ok(api) => {
+            eprintln!("hearthd: Docker API {api}.");
+            false
+        }
+        Err(Engine::TooOld { api }) => {
+            eprintln!(
+                "hearthd: Docker API {api} is too old; Hearth needs {} or newer.",
+                docker::MIN_API_VERSION
+            );
+            true
+        }
+        Err(Engine::Down(reason)) => {
+            eprintln!(
+                "hearthd: Docker is not answering ({reason}). The app list stays empty until it does; --demo simulates it."
+            );
+            true
+        }
+    };
 
     let (snapshot, _) = watch::channel(Snapshot::default());
     let (wire, _) = broadcast::channel(256);
@@ -397,7 +409,7 @@ async fn main() {
     });
 
     tokio::spawn(host::sample_loop(shared.clone()));
-    tokio::spawn(app_loop(shared.clone()));
+    tokio::spawn(app_loop(shared.clone(), engine_down));
     tokio::spawn(stats_loop(shared.clone()));
     tokio::spawn(update_loop(shared.clone()));
     tokio::spawn(smart_loop(shared.clone()));
@@ -432,8 +444,7 @@ fn import_legacy_password(auth: &auth::Auth) {
 }
 
 /// Keeps the app list fresh. Commands also refresh it right away.
-async fn app_loop(shared: Arc<Shared>) {
-    let mut failing = false;
+async fn app_loop(shared: Arc<Shared>, mut failing: bool) {
     loop {
         match shared.refresh_apps().await {
             Ok(()) => failing = false,
@@ -453,8 +464,12 @@ async fn app_loop(shared: Arc<Shared>) {
 /// it runs on its own clock.
 async fn stats_loop(shared: Arc<Shared>) {
     loop {
-        if let Ok(usage) = shared.docker.stats().await {
-            *shared.usage.write().unwrap() = usage;
+        // A down or too-old engine is not asked for stats. The next pass
+        // tries the version again, because a failure is not remembered.
+        if shared.docker.api_version().await.is_ok() {
+            if let Ok(usage) = shared.docker.stats().await {
+                *shared.usage.write().unwrap() = usage;
+            }
         }
         tokio::time::sleep(STATS_POLL).await;
     }

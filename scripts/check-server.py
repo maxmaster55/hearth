@@ -207,6 +207,66 @@ def engine_down_is_reported(hearthd):
         check("a down engine is reported", "Docker is not answering" in text and "Cannot connect to the Docker daemon" in text, text[-500:])
 
 
+def engine_too_old_then_recovers(hearthd):
+    """An API below 1.41 lists nothing and refuses changes, then the poll
+    picks up a newer version without restarting hearthd."""
+    port = free_port()
+    with tempfile.TemporaryDirectory() as tmp:
+        env = os.environ.copy()
+        env["FAKE_DOCKER_API"] = "1.40"
+        data = os.path.join(tmp, "data")
+        log_path = os.path.join(tmp, "hearthd.log")
+        log = open(log_path, "w")
+        command = [hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                   "--catalog", os.path.join(ROOT, "catalog"), "--data", data]
+        server = subprocess.Popen(command, stderr=log, env=env)
+        try:
+            text = ""
+            deadline = time.time() + 8
+            while time.time() < deadline and "too old" not in text:
+                time.sleep(0.1)
+                text = open(log_path).read()
+            while time.time() < deadline:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            status, _, set_cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
+            cookie = (set_cookie or "").split(";")[0]
+            check("an old engine still accepts a login", status == 200 and cookie.startswith("hearth_session="), status)
+            ws = Socket(port, cookie)
+            ws.of("hello")
+            apps = ws.apps(lambda a: len(a) == 0, 5)
+            check("an old engine lists no apps", apps == {})
+            ws.send({"type": "install", "id": "uptimekuma", "compose": "services:\n  web:\n    image: busybox\n"})
+            error = ws.of("error")
+            check("install is refused while the engine is too old",
+                  error and "nothing was installed" in error["text"] and "1.41" in error["text"], error)
+            ws.send({"type": "save_compose", "id": "uptimekuma", "text": "services:\n  web:\n    image: busybox\n"})
+            error = ws.of("error")
+            check("saving is refused while the engine is too old",
+                  error and "nothing was saved" in error["text"] and "too old" in error["text"], error)
+            api_file = os.path.join(data, "demo", "docker", "api")
+            os.makedirs(os.path.dirname(api_file), exist_ok=True)
+            with open(api_file, "w") as handle:
+                handle.write("1.47\n")
+            recovered = ws.apps(lambda a: "jellyfin" in a, 12)
+            check("the app list recovers once the engine is new enough", recovered is not None and len(recovered) >= 8,
+                  recovered and sorted(recovered))
+            text = open(log_path).read()
+            check("an old engine is reported once", text.count("too old") == 1, text[-800:])
+            ws.sock.close()
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            log.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -216,6 +276,7 @@ def main():
         sys.exit(f"check-server: {args.hearthd} is missing; run cargo build -p hearthd -p fake-docker")
 
     engine_down_is_reported(args.hearthd)
+    engine_too_old_then_recovers(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")

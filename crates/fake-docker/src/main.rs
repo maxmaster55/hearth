@@ -219,6 +219,20 @@ fn pause(ms: u64) {
 const ENGINE_VERSION: &str = "27.2.0";
 const API_VERSION: &str = "1.47";
 
+/// `FAKE_DOCKER_API`, or the file `$FAKE_DOCKER_STATE/api` when that exists,
+/// so a test can raise the reported version while Hearth is still running.
+fn reported_api() -> String {
+    if let Some(dir) = std::env::var_os("FAKE_DOCKER_STATE") {
+        if let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join("api")) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return text.to_owned();
+            }
+        }
+    }
+    std::env::var("FAKE_DOCKER_API").unwrap_or_else(|_| API_VERSION.to_owned())
+}
+
 /// `docker version --format` / `-f`, for the few templates Hearth asks.
 ///
 /// This is not a Go template engine. It fills the fields above, prints
@@ -232,17 +246,14 @@ fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
     let trimmed = format.trim();
     if trimmed == "{{json .}}" || trimmed == "{{ json . }}" {
         return Ok(serde_json::json!({
-            "Client": {"Version": ENGINE_VERSION, "ApiVersion": API_VERSION},
-            "Server": {"Version": ENGINE_VERSION, "ApiVersion": API_VERSION},
+            "Client": {"Version": ENGINE_VERSION, "ApiVersion": reported_api()},
+            "Server": {"Version": ENGINE_VERSION, "ApiVersion": reported_api()},
         })
         .to_string());
     }
     let mut rendered = String::new();
     let mut rest = format;
     while let Some(start) = rest.find("{{") {
-        if rest[..start].contains("}}") {
-            return Err(stray_closer());
-        }
         rendered.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let Some(end) = after.find("}}") else {
@@ -252,27 +263,21 @@ fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
             ));
         };
         let field = after[..end].trim();
-        rendered.push_str(version_field(field)?);
+        // `start` is the `{{`. The field text begins at the first non-space after it.
+        let field_at = start + 2 + after.len() - after.trim_start().len();
+        rendered.push_str(&version_field(format, field, field_at)?);
         rest = &after[end + 2..];
-    }
-    if rest.contains("}}") {
-        return Err(stray_closer());
     }
     rendered.push_str(rest);
     Ok(rendered)
 }
 
-fn stray_closer() -> (i32, String) {
-    (
-        64,
-        "template parsing error: template: version:1: unexpected \"}}\" in operand".into(),
-    )
-}
-
 /// One `.Server.APIVersion`-style field. `ApiVersion` is not a field; the
-/// template name is `APIVersion`. The error names the segment that failed,
-/// so `.Server.Nope` reports `Nope`, not `Server`.
-fn version_field(field: &str) -> Result<&'static str, (i32, String)> {
+/// template name is `APIVersion`. The error names the segment that failed
+/// (`.Server.Nope` reports `Nope`) and the column of the `.` before it,
+/// which is what Docker 29 prints (`1:2` for `{{.Nope}}`, `1:9` for
+/// `{{.Server.Nope}}`).
+fn version_field(template: &str, field: &str, field_at: usize) -> Result<String, (i32, String)> {
     let segments: Vec<&str> = field
         .trim()
         .trim_start_matches('.')
@@ -280,10 +285,19 @@ fn version_field(field: &str) -> Result<&'static str, (i32, String)> {
         .filter(|part| !part.is_empty())
         .collect();
     let fail = |segment: &str, ty: &str| {
+        let column = template
+            .find(field)
+            .map(|at| {
+                field
+                    .rfind(&format!(".{segment}"))
+                    .map(|within| at + within)
+                    .unwrap_or(at)
+            })
+            .unwrap_or(field_at);
         (
             1,
             format!(
-                "template: version:1:2: executing \"version\" at <{field}>: can't evaluate field {segment} in type {ty}"
+                "template: version:1:{column}: executing \"version\" at <{field}>: can't evaluate field {segment} in type {ty}"
             ),
         )
     };
@@ -293,12 +307,13 @@ fn version_field(field: &str) -> Result<&'static str, (i32, String)> {
     };
     let parent = match root {
         "Server" => "*system.serverVersion",
-        "Client" => "*system.clientVersion",
+        // No pointer star: that is how Docker prints the client type.
+        "Client" => "system.clientVersion",
         _ => return Err(fail(root, "system.versionInfo")),
     };
     match rest {
-        ["APIVersion"] => Ok(API_VERSION),
-        ["Version"] => Ok(ENGINE_VERSION),
+        ["APIVersion"] => Ok(reported_api()),
+        ["Version"] => Ok(ENGINE_VERSION.to_owned()),
         [segment, ..] => Err(fail(segment, parent)),
         [] => Err(fail(root, "system.versionInfo")),
     }
@@ -634,19 +649,25 @@ mod tests {
         assert_eq!(json["Server"]["ApiVersion"], "1.47");
         let (code, message) = version_output(Some("{{.Nope}}")).unwrap_err();
         assert_eq!(code, 1);
+        assert!(message.contains("version:1:2:"));
         assert!(message.contains("at <.Nope>"));
         assert!(message.contains("can't evaluate field Nope"));
         assert!(message.contains("system.versionInfo"));
         let (code, message) = version_output(Some("{{.Server.ApiVersion}}")).unwrap_err();
         assert_eq!(code, 1);
+        assert!(message.contains("version:1:9:"));
         assert!(message.contains("can't evaluate field ApiVersion"));
         assert!(message.contains("*system.serverVersion"));
         assert!(!message.contains("field Server"));
+        let (code, message) = version_output(Some("{{.Client.Nope}}")).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("version:1:9:"));
+        assert!(message.contains("type system.clientVersion"));
+        assert!(!message.contains("*system.clientVersion"));
         let (code, message) = version_output(Some("{{.Server.APIVersion")).unwrap_err();
         assert_eq!(code, 64);
         assert!(message.starts_with("template parsing error"));
-        let (code, message) = version_output(Some("}}")).unwrap_err();
-        assert_eq!(code, 64);
-        assert!(message.contains("unexpected \"}}\""));
+        // Go's text/template prints a stray closer as text.
+        assert_eq!(version_output(Some("}}")).unwrap(), "}}");
     }
 }
