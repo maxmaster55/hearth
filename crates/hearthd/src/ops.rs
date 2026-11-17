@@ -366,6 +366,9 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     if !apps::valid_id(&id) || store::compose(&shared.config.catalog, &id).is_none() {
         return Err("That app is not in the catalog.".into());
     }
+    if let Some(reason) = store::unavailable(&shared.config.catalog, &id) {
+        return Err(reason);
+    }
     let dir = shared.config.stacks.join(&id);
     if apps::compose_file(&dir).is_some() {
         return Err("That app is already installed.".into());

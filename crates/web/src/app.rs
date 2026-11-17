@@ -180,10 +180,13 @@ impl Ui {
         self.anim.to(knob, if on { 1.0 } else { 0.0 });
 
         let open = dom::id("app-open");
-        match app.port.filter(|_| on) {
-            Some(port) => {
-                let host = dom::window().location().hostname().unwrap_or_default();
-                dom::attr(&open, "href", &format!("http://{host}:{port}"));
+        match app
+            .port
+            .filter(|_| on)
+            .and_then(|port| tiles::open_href(&app.scheme, port, &app.index))
+        {
+            Some(href) => {
+                dom::attr(&open, "href", &href);
                 open.set_hidden(false);
             }
             None => open.set_hidden(true),

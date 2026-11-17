@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -75,6 +75,12 @@ pub struct App {
     pub state: AppState,
     /// First published host port, if any.
     pub port: Option<u16>,
+    /// `http` or `https`. Empty means http, which is also what a file omits.
+    #[serde(default)]
+    pub scheme: String,
+    /// Path appended when opening the app, such as `/`. Empty means the port alone.
+    #[serde(default)]
+    pub index: String,
     pub containers: Vec<Container>,
     /// True for a Compose project.
     pub stack: bool,
@@ -225,14 +231,69 @@ pub struct HistoryPoint {
 /// An app that can be installed from the catalog.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoreApp {
+    /// Install id: the compose project `name` when that is a legal project
+    /// name, otherwise the catalog folder.
     pub id: String,
+    /// `x-casaos.id` when the file has one. This is the store's stable key,
+    /// not the folder the stack is written to.
+    #[serde(default)]
+    pub store_id: Option<String>,
     pub name: String,
     pub tagline: String,
     pub description: String,
     pub category: String,
     pub icon: Option<String>,
     pub port: Option<u16>,
+    /// `http` or `https`. Empty means http.
+    #[serde(default)]
+    pub scheme: String,
+    /// Path appended when opening the app. Empty means the port alone.
+    #[serde(default)]
+    pub index: String,
     pub installed: bool,
+    /// Why this app cannot be installed on this machine. Empty when it can.
+    #[serde(default)]
+    pub unavailable: String,
+    /// Guidance shown before install. Empty when the file has none.
+    #[serde(default)]
+    pub tips: String,
+}
+
+/// `http` or `https`, or nothing when `raw` is not one of those.
+pub fn open_scheme(raw: &str) -> Option<&'static str> {
+    if raw.trim().eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if raw.trim().eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+/// A path that stays on the app's own host: it starts with one `/` and
+/// carries no whitespace or backslash. Anything else is not an index.
+pub fn open_index(raw: &str) -> Option<&str> {
+    let index = raw.trim();
+    if index.len() > 512 || !index.starts_with('/') || index.starts_with("//") {
+        return None;
+    }
+    if index
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    Some(index)
+}
+
+/// The URL that opens an app's web UI: `scheme://host:port` plus `index`.
+///
+/// A missing or unknown scheme is `http`. `index` is appended only when
+/// [`open_index`] accepts it.
+pub fn open_url(scheme: &str, host: &str, port: u16, index: &str) -> String {
+    let scheme = open_scheme(scheme).unwrap_or("http");
+    let index = open_index(index).unwrap_or("");
+    format!("{scheme}://{host}:{port}{index}")
 }
 
 /// Risky features, each off unless `hearthd` was started with its flag.
@@ -368,4 +429,28 @@ pub enum ClientMsg {
         url: String,
     },
     TestNotify,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_url;
+
+    #[test]
+    fn the_open_url_is_scheme_port_and_index() {
+        assert_eq!(open_url("", "box", 8384, "/"), "http://box:8384/");
+        assert_eq!(open_url("http", "box", 3001, ""), "http://box:3001");
+        assert_eq!(
+            open_url("https", "box", 8443, "/admin"),
+            "https://box:8443/admin"
+        );
+        assert_eq!(
+            open_url("HTTPS", "box", 443, " /web "),
+            "https://box:443/web"
+        );
+        // A scheme or index that would leave this host is dropped.
+        assert_eq!(
+            open_url("javascript", "box", 80, "//evil.example"),
+            "http://box:80"
+        );
+    }
 }

@@ -188,9 +188,12 @@ PROBE = r"""
     const toast = () => $("#toast-text").textContent;
     $('.nav[href="#apps"]').click();
     await wait(500);
+    const jellyOpen = $(".tile-open", tileOf("Jellyfin"));
+    await rep("an app tile's open link uses its port", jellyOpen && !jellyOpen.hidden && jellyOpen.href === `http://${location.hostname}:8096/`, jellyOpen && jellyOpen.href);
     $(".tile-name", tileOf("Immich")).click();
     await until(() => visible($(".app-hero")) && $("#app-logs").textContent.length > 0);
     await rep("an app's name opens its page", location.hash === "#app/immich" && $("#app-name").textContent === "Immich" && /2 containers/.test($("#app-sub").textContent), $("#app-sub").textContent);
+    await rep("the app page opens on the same host and port", !$("#app-open").hidden && $("#app-open").href === `http://${location.hostname}:2283/`, $("#app-open").href);
     await rep("the app page stays under Apps in the rail", $('.nav[href="#apps"]').classList.contains("on"));
     await rep("its containers are described", $$("#app-containers .container").length === 2 && /postgres:16/.test($("#app-containers").textContent) && /2283 to 2283\/tcp/.test($("#app-containers").textContent));
     await rep("secrets are masked on the page", /POSTGRES_PASSWORD/.test($("#app-containers").textContent) && !/not-a-real-secret/.test($("#app-containers").textContent));

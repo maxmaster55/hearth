@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use hearth_proto::{App, AppDetail, AppState, Container, ContainerDetail};
+use hearth_proto::{open_index, open_scheme, App, AppDetail, AppState, Container, ContainerDetail};
 use serde::Deserialize;
 
 use crate::docker::{Inspected, Usage};
@@ -57,9 +57,67 @@ pub struct Meta {
     pub icon: Option<String>,
     pub category: Option<String>,
     pub port: Option<u16>,
+    /// `x-casaos.id`, the store's stable key. Not the install id.
+    pub store_id: Option<String>,
+    /// The service that serves the web UI.
+    pub main: Option<String>,
+    /// Path appended when opening the app. Missing means the port alone.
+    pub index: Option<String>,
+    /// `http` or `https`. Missing means http.
+    pub scheme: Option<String>,
+    /// CPU architectures the app runs on. Empty means every architecture.
+    pub architectures: Vec<String>,
+    pub version: Option<String>,
+    /// Guidance shown before install.
+    pub tips: Option<String>,
+}
+
+/// The architecture name CasaOS lists for this machine (`amd64`, `arm64`, …).
+pub fn host_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "arm" => "arm",
+        "x86" | "i686" => "386",
+        "powerpc64" => "ppc64le",
+        other => other,
+    }
+}
+
+/// The compose project `name`, when it is a legal install id.
+pub fn project_name(compose: &str) -> Option<String> {
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(compose).ok()?;
+    let name = value.get("name")?.as_str()?.trim();
+    valid_id(name).then(|| name.to_owned())
 }
 
 impl Meta {
+    /// `http` when the file does not name a scheme.
+    pub fn open_scheme(&self) -> &str {
+        self.scheme.as_deref().unwrap_or("http")
+    }
+
+    /// The path appended to the open URL, or nothing.
+    pub fn open_index(&self) -> &str {
+        self.index.as_deref().unwrap_or("")
+    }
+
+    /// Why this app cannot be installed here, when its architecture list
+    /// leaves this machine out. An empty list means it runs everywhere.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        self.reason_for(host_arch())
+    }
+
+    fn reason_for(&self, host: &str) -> Option<String> {
+        if self.architectures.is_empty() || self.architectures.iter().any(|arch| arch == host) {
+            return None;
+        }
+        Some(format!(
+            "This machine is {host}, and this app only runs on {}.",
+            english_list(&self.architectures)
+        ))
+    }
+
     pub fn parse(compose: &str) -> Meta {
         #[derive(Deserialize)]
         struct File {
@@ -74,26 +132,20 @@ impl Meta {
             icon: Option<String>,
             category: Option<String>,
             port_map: Option<serde_yaml_ng::Value>,
-        }
-        // Either one string or a map of locale to string.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Text {
-            Plain(String),
-            Localised(BTreeMap<String, String>),
-        }
-        impl Text {
-            fn english(self) -> Option<String> {
-                match self {
-                    Text::Plain(text) => Some(text),
-                    Text::Localised(map) => ["en_us", "en_US", "en_GB", "custom"]
-                        .iter()
-                        .find_map(|key| map.get(*key).cloned())
-                        .or_else(|| map.into_values().next()),
-                }
-                .map(|text| text.trim().to_owned())
-                .filter(|text| !text.is_empty())
-            }
+            #[serde(default, deserialize_with = "lossy")]
+            id: String,
+            #[serde(default, deserialize_with = "lossy")]
+            main: String,
+            #[serde(default, deserialize_with = "lossy")]
+            index: String,
+            #[serde(default, deserialize_with = "lossy")]
+            scheme: String,
+            #[serde(default, deserialize_with = "lossy")]
+            architectures: Vec<String>,
+            #[serde(default, deserialize_with = "lossy")]
+            version: String,
+            #[serde(default, deserialize_with = "lossy")]
+            tips: Option<serde_yaml_ng::Value>,
         }
         let Some(block) = serde_yaml_ng::from_str::<File>(compose)
             .ok()
@@ -115,8 +167,132 @@ impl Meta {
                 serde_yaml_ng::Value::String(s) => s.trim().parse().ok(),
                 _ => None,
             }),
+            store_id: clean_store_id(&block.id),
+            main: clean_main(&block.main),
+            index: open_index(&block.index).map(str::to_owned),
+            scheme: open_scheme(&block.scheme).map(str::to_owned),
+            architectures: canon_arches(&block.architectures),
+            version: clean_version(&block.version),
+            tips: block.tips.as_ref().and_then(tips_of),
         }
     }
+}
+
+// Either one string or a map of locale to string.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Text {
+    Plain(String),
+    Localised(BTreeMap<String, String>),
+}
+
+impl Text {
+    fn english(self) -> Option<String> {
+        match self {
+            Text::Plain(text) => Some(text),
+            Text::Localised(map) => ["en_us", "en_US", "en_GB", "custom"]
+                .iter()
+                .find_map(|key| map.get(*key).cloned())
+                .or_else(|| map.into_values().next()),
+        }
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+    }
+}
+
+/// A field of the wrong shape becomes `T`'s default, so one odd value cannot
+/// drop the rest of the block.
+fn lossy<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    Ok(serde_yaml_ng::from_value(value).unwrap_or_default())
+}
+
+fn clean_store_id(raw: &str) -> Option<String> {
+    let id = raw.trim().to_ascii_lowercase();
+    let ok = (1..=128).contains(&id.len())
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id.split('.').all(|part| !part.is_empty())
+        && id.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' || c == '-'
+        });
+    ok.then_some(id)
+}
+
+fn clean_main(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    let ok = (1..=63).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| name.to_owned())
+}
+
+fn clean_version(raw: &str) -> Option<String> {
+    let version = raw.trim();
+    let ok = (1..=64).contains(&version.len())
+        && version
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace());
+    ok.then(|| version.to_owned())
+}
+
+fn canon_arch(raw: &str) -> Option<String> {
+    let raw = raw.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(match raw.as_str() {
+        "x86_64" | "x86-64" => "amd64".into(),
+        "aarch64" => "arm64".into(),
+        "armhf" | "armv7" | "arm/v7" | "arm32" => "arm".into(),
+        "i386" | "i686" | "x86" => "386".into(),
+        "powerpc64" => "ppc64le".into(),
+        other => other.to_owned(),
+    })
+}
+
+fn canon_arches(list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for arch in list {
+        if let Some(arch) = canon_arch(arch) {
+            if !out.contains(&arch) {
+                out.push(arch);
+            }
+        }
+    }
+    out
+}
+
+fn english_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
+fn text_of(value: &serde_yaml_ng::Value) -> Option<String> {
+    serde_yaml_ng::from_value(value.clone())
+        .ok()
+        .and_then(Text::english)
+}
+
+/// `before_install` is the tip shown before install. A locale map written
+/// directly under `tips` is accepted too, which is how some files spell it.
+fn tips_of(value: &serde_yaml_ng::Value) -> Option<String> {
+    if let Some(before) = value.get("before_install") {
+        if let Some(text) = text_of(before) {
+            return Some(text);
+        }
+    }
+    text_of(value)
 }
 
 /// A folder in the stacks directory with a compose file in it.
@@ -208,6 +384,8 @@ pub fn assemble(
                         cpu: sum.cpu + u.cpu,
                         mem: sum.mem + u.mem,
                     });
+            let scheme = meta.open_scheme().to_owned();
+            let index = meta.open_index().to_owned();
             App {
                 name: meta.title.unwrap_or_else(|| display_name(&id)),
                 category: meta.category.unwrap_or_else(|| category(&hint).to_owned()),
@@ -221,6 +399,8 @@ pub fn assemble(
                 }),
                 state: state_of(&members),
                 port: meta.port.or_else(|| published.min()),
+                scheme,
+                index,
                 containers: members
                     .iter()
                     .map(|c| Container {
@@ -488,6 +668,121 @@ mod tests {
         assert_eq!(
             (meta.icon, meta.port, meta.title.as_deref()),
             (None, None, Some("Plain"))
+        );
+    }
+
+    #[test]
+    fn the_compose_name_is_used_only_when_it_is_a_legal_id() {
+        assert_eq!(
+            project_name("name: jellyfin\nservices: {}\n").as_deref(),
+            Some("jellyfin")
+        );
+        assert_eq!(project_name("name: Not Legal\nservices: {}\n"), None);
+        assert_eq!(project_name("services: {}\n"), None);
+    }
+
+    #[test]
+    fn the_official_sample_keeps_its_identity_and_open_path() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.docker-compose.yaml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let meta = Meta::parse(&text);
+        assert_eq!(project_name(&text).as_deref(), Some("syncthing"));
+        assert_eq!(meta.title.as_deref(), Some("Syncthing"));
+        assert_eq!(meta.category.as_deref(), Some("Backup"));
+        assert_eq!(meta.store_id, None);
+        assert_eq!(meta.main.as_deref(), Some("syncthing"));
+        assert_eq!(meta.index.as_deref(), Some("/"));
+        assert_eq!(meta.scheme, None);
+        assert_eq!(meta.open_scheme(), "http");
+        assert_eq!(meta.port, Some(8384));
+        assert_eq!(meta.architectures, ["amd64", "arm", "arm64"]);
+        assert_eq!(meta.version, None);
+        assert_eq!(meta.tips, None);
+        let fits = meta.architectures.iter().any(|arch| arch == host_arch());
+        assert_eq!(meta.unavailable_reason().is_none(), fits);
+    }
+
+    #[test]
+    fn store_identity_scheme_and_tips_are_read() {
+        let meta = Meta::parse(
+            "name: exampleapp\nservices:\n  web:\n    image: example/app:1\nx-casaos:\n  id: Com.Example.MyApp\n  main: web\n  index: /admin\n  port_map: \"8443\"\n  scheme: HTTPS\n  title: Example\n  version: \"1.2.3\"\n  architectures:\n    - arm64\n    - aarch64\n  tips:\n    before_install:\n      en_US: Use a strong password.\n",
+        );
+        assert_eq!(meta.store_id.as_deref(), Some("com.example.myapp"));
+        assert_eq!(meta.main.as_deref(), Some("web"));
+        assert_eq!(meta.index.as_deref(), Some("/admin"));
+        assert_eq!(meta.scheme.as_deref(), Some("https"));
+        assert_eq!(meta.port, Some(8443));
+        assert_eq!(meta.version.as_deref(), Some("1.2.3"));
+        assert_eq!(meta.tips.as_deref(), Some("Use a strong password."));
+        assert_eq!(meta.architectures, ["arm64"]);
+        assert_eq!(
+            meta.reason_for("amd64").as_deref(),
+            Some("This machine is amd64, and this app only runs on arm64.")
+        );
+        assert_eq!(meta.reason_for("arm64"), None);
+        let several = Meta {
+            architectures: vec!["amd64".into(), "arm".into(), "arm64".into()],
+            ..Meta::default()
+        };
+        assert_eq!(
+            several.reason_for("s390x").as_deref(),
+            Some("This machine is s390x, and this app only runs on amd64, arm, and arm64.")
+        );
+        assert_eq!(Meta::default().reason_for("amd64"), None);
+    }
+
+    #[test]
+    fn a_bad_open_field_does_not_drop_the_rest() {
+        let meta = Meta::parse(
+            "x-casaos:\n  title: Plain\n  id: ../x\n  scheme: javascript\n  index: //evil.example\n  port_map: \"80\"\n  architectures: nope\n  tips: {}\n  main: \"has space\"\n",
+        );
+        assert_eq!(meta.title.as_deref(), Some("Plain"));
+        assert_eq!(meta.port, Some(80));
+        assert_eq!(meta.store_id, None);
+        assert_eq!(meta.scheme, None);
+        assert_eq!(meta.index, None);
+        assert_eq!(meta.main, None);
+        assert!(meta.architectures.is_empty());
+        assert_eq!(meta.tips, None);
+    }
+
+    #[test]
+    fn an_installed_app_opens_with_its_scheme_and_index() {
+        let stack = Stack {
+            id: "exampleapp".into(),
+            file: "/stacks/exampleapp/compose.yaml".into(),
+            meta: Meta {
+                title: Some("Example".into()),
+                port: Some(8443),
+                scheme: Some("https".into()),
+                index: Some("/admin".into()),
+                ..Meta::default()
+            },
+        };
+        let apps = assemble(
+            &[],
+            &[stack],
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            (
+                apps[0].scheme.as_str(),
+                apps[0].port,
+                apps[0].index.as_str()
+            ),
+            ("https", Some(8443), "/admin")
+        );
+        assert_eq!(
+            hearth_proto::open_url(
+                &apps[0].scheme,
+                "box",
+                apps[0].port.unwrap(),
+                &apps[0].index
+            ),
+            "https://box:8443/admin"
         );
     }
 }
