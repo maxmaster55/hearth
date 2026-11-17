@@ -53,20 +53,27 @@ These are settled for the phases below. Open points are in [Open questions](#ope
 4. **The compose file stays the contract the admin confirms.** CasaOS also stores a compose file per app. Hearth already shows it before install and writes it unchanged (`crates/web/src/store.rs`, `crates/hearthd/src/ops.rs`). Structured `x-casaos` fields are for display and for opening the UI. They are not a second copy of the ports and volumes.
 5. **Official compose files are installed unchanged.** No rewriting of `/DATA` or `$AppID`. Hearth already injects `AppID`, `PUID`, `PGID`, and `TZ` into the compose environment (`crates/hearthd/src/main.rs`, `compose`).
 6. **The merged pool's default mount is `/DATA`.** That is the mount point in the LocalStorage OpenAPI examples and the bind path in `CasaOS-AppManagement` `common/fixtures/sample.docker-compose.yaml`. An official app file only works if that path exists.
-7. **Samba shares are not world-writable as root.** CasaOS writes `force user = root`, `guest ok = Yes`, and `create mask = 0777` (`CasaOS` `service/shares.go`). Hearth will not copy that. A share is writable by the Hearth service user, guest access is off unless the admin turns it on for that share, and the generated file is a drop-in included from the distro's `smb.conf`.
+7. **Samba shares are not world-writable as root.** CasaOS writes `force user = root`, `guest ok = Yes`, and `create mask = 0777` (`CasaOS` `service/shares.go`). Hearth will not copy that. A share lists `valid users` from the Hearth accounts granted that share. Guest access is off unless the admin turns it on for that share. The generated file is a drop-in included from the distro's `smb.conf`.
 8. **Store archives are unpacked in Rust, not by shelling out to `unzip`.** A zip can contain `../` paths. The `zip` crate is the one new dependency this plan adds, justified there and nowhere else until a later phase finds a real gap. HTTP downloads use `ureq`, which `crates/kit` already uses for notifications.
 9. **Accounts are additional admins, not roles.** CasaOS-UserService exposes register, login, profile, password, avatar, and delete (`route/v1.go`). It does not expose roles. Hearth grows the same shape. `crates/kit` keeps the session cookie, Argon2, and lockout, and grows a way to hash and check a password that is not the single global hash, so Beacon's one-admin login stays as it is.
-10. **Remote access stays an external reverse proxy or VPN.** CasaOS proxies ZeroTier at `/v1/zt/*` (`route/v1.go`). Embedding ZeroTier, or a ZimaClient-style tunnel, is a second product. The installer documents a reverse proxy and does not open port 80.
+10. **Remote access stays an external reverse proxy or VPN.** CasaOS proxies ZeroTier at `/v1/zt/*` (`route/v1.go`). Embedding ZeroTier, or a ZimaClient-style tunnel, is a second product. The installer documents a reverse proxy for TLS. The service itself listens on the LAN port in decision 15.
 11. **English catalog text.** `Meta::parse` already prefers `en_us`, `en_US`, `en_GB`, then `custom` (`crates/hearthd/src/apps.rs`). The UI is not translated in this plan.
 12. **The dashboard does not grow a widget editor.** CasaOS's "widgets" are the resource tiles and the app grid. Hearth's Home already shows CPU, memory, disks, network, temperature, alerts, pins, and history (`README.md`, `crates/web/src/home.rs`, `crates/web/src/lib.rs`). New facts (a USB disk, a share, an update) appear on those existing surfaces.
 13. **Destructive disk actions are their own phase and require the admin to type the device name.** Mounting an existing filesystem comes first. Creating a mergerfs pool comes next. Formatting a partition comes last, and never as part of another change.
-14. **Real Docker is a gate, not a follow-up.** Hearth has only run against `fake-docker` (`README.md` Status). Phase 0 lands a real-Docker check before any install-path change. Later phases that talk to Docker, mount, or Samba extend that check when the tool is present, and skip with an explicit message when it is not.
+14. **Real Docker is a gate, not a follow-up.** Hearth has only run against `fake-docker` (`README.md` Status). Phase 0 lands a real-Docker check before any install-path change. Later phases that talk to Docker, mount, or Samba extend that check when the tool is present, and skip with an explicit message when it is not. Where that check has to pass is the remaining open question.
+15. **The installed unit listens on port 80 when it is free, otherwise 8787.** `install.sh` probes TCP 80 the way `casaos.sh` `Check_Port` does. If nothing is listening, the unit binds `0.0.0.0:80`. If 80 is taken, it binds `0.0.0.0:8787` and the script prints which one it chose. The UI does not change the port afterward.
+16. **The first installer ships amd64 and arm64 only.** Those cover a PC, a NUC, and a 64-bit Raspberry Pi, the machines the CasaOS README marks as tested. The script still recognizes armv7 and riscv64, and exits with a clear sentence when the release tarball does not include that architecture. It does not download a missing build.
+17. **A share link works without a Hearth login.** The token is 32 bytes from the OS random source, so the URL is unguessable. Only the SHA-256 of the token is stored, the same way session cookies are stored (`crates/kit/src/auth.rs`). Every link has an expiry (default 1 day, maximum 7) and a revoke button that deletes the hash. The link is read-only unless the admin turns on write for that one link. A read-only link can download the file or the folder and cannot upload, rename, or delete.
+18. **Each Hearth user is a Samba user, and the passwords stay in step.** Setting or changing a Hearth password also sets the Samba password, in the same action. The password is passed to `smbpasswd -s` on stdin. It is never placed on the command line, written to a log, or stored in SQLite. SQLite keeps the Argon2 hash only, which cannot be turned back into a Samba password, so an account that already exists is synced the next time that person sets a password. The Unix account for that name has a locked password and `nologin` as its shell, so the Samba password does not become an SSH login. Removing a Hearth user runs `smbpasswd -x` for that name. A failed `smbpasswd` rolls back the Hearth password change, so the two cannot diverge quietly.
+19. **Cloud drives get OAuth screens in Hearth for Dropbox, Google Drive, and OneDrive.** rclone does the storage work underneath. Hearth does not add a Dropbox, Google, or Microsoft SDK. The screen redirects to the provider, receives the code at `/api/cloud/<provider>/callback`, and exchanges it with `ureq`. The refresh token is written only into an rclone config via `rclone config create`, mode `0600`, under the Hearth data directory. SQLite stores the remote's name and provider, not the token. Mounting is `rclone mount` under a systemd unit. The admin pastes a client id and secret once per provider, into that same `0600` config. rclone's own client credentials are not copied into this repo: they are rclone's quota, not ours. When `rclone` is missing, the page names the package and does not pretend the account is connected.
+20. **Scheduled backups and one-click restore are in the plan.** Phase 15. The manual archive Hearth already takes (`ops::backup`) is the operation the schedule runs. Restore is one confirmation, then a job.
+21. **Self-update reads GitHub releases of this repository and ignores pre-releases.** Drafts are ignored too. The tag is compared with `CARGO_PKG_VERSION`. Apply still checks the sha256 published beside the tarball and still refuses to swap the binary when systemd did not start the process.
 
 ## How Hearth maps onto CasaOS today
 
 Status words: **Have**, **Partial**, **Missing**.
 
-Hearth's own "Not built" list (`README.md`) is the start: several servers in one UI, more users and roles, two-factor login, a reverse proxy with HTTPS, scheduled backups and one-click restore, VMs, RAID or ZFS, network shares. Of those, this plan takes up users (without roles), network shares, and the installer/self-update work that list does not mention. The rest stay out, as [Scope](#scope) says.
+Hearth's own "Not built" list (`README.md`) is the start: several servers in one UI, more users and roles, two-factor login, a reverse proxy with HTTPS, scheduled backups and one-click restore, VMs, RAID or ZFS, network shares. Of those, this plan takes up users (without roles), network shares, scheduled backups and one-click restore, and the installer and self-update. Several servers in one UI, roles, two-factor login, a built-in TLS proxy, VMs, and RAID or ZFS stay out, as [Scope](#scope) says.
 
 ### App store and install
 
@@ -97,7 +104,7 @@ Hearth's own "Not built" list (`README.md`) is the start: several servers in one
 | CPU and memory per app | v1 `AppUsageList` | **Have.** `docker stats` polling (`crates/hearthd/src/docker.rs`) |
 | Pinned apps on the home grid | CasaOS app grid | **Have.** Pins in SQLite (`crates/hearthd/src/db.rs`) |
 | Unmanaged containers still listed | CasaOS shows containers it did not install | **Have.** `apps::assemble` lists every Compose project and lone container. Only stacks under `--stacks` are `managed` |
-| Backup of an app's folder | v1 `ArchiveContainer` | **Partial.** `Backup` tars the stack folder while the app is stopped (`ops::backup`). Restore is the manual `tar` command in the README. No schedule and no one-click restore (README "Not built") |
+| Backup of an app's folder | v1 `ArchiveContainer` | **Partial.** `Backup` tars the stack folder while the app is stopped (`ops::backup`). Restore is the manual `tar` command in the README. A schedule and one-click restore are phase 15 (decision 20) |
 | Service-level `x-casaos` ports, volumes, env descriptions | Present on current store files (the Syncthing fixture). The v2 spec says the build strips them | **Missing**, on purpose. The admin edits the compose text. See decision 4 |
 
 ### Files
@@ -115,8 +122,8 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Search | `GET /v1/other/search` | **Partial.** Ctrl+K jumps to apps and pages (`crates/web/src/palette.rs`). It does not search file names |
 | Share a folder on the LAN | Samba, below | **Missing** |
 | Peer-to-peer send (CasaConnect) | `GET /v1/file/ws`, `GET /v1/file/peers`. Changelog 0.3.0 | **Missing.** This plan uses a signed download link instead of a rendezvous protocol. See phase 7 |
-| Share link | Documented for ZimaOS (`ZimaDocs` `source/zimaos/share-via-link.md`). CasaOS's share path is Samba plus CasaConnect | **Missing** |
-| Cloud drives (Dropbox, Google Drive, OneDrive) | `GET/DELETE /v1/cloud`, `GET /v1/driver`. The wiki checklist names those three. The installer does not install rclone; CasaOS expects it for cloud mounts (Arch wiki page lists rclone as a dependency the packager added) | **Missing** |
+| Share link | Documented for ZimaOS (`ZimaDocs` `source/zimaos/share-via-link.md`). CasaOS's share path is Samba plus CasaConnect | **Missing.** Decision 17: an unguessable token, an expiry, revocation, read-only unless write is turned on for that link, no login required |
+| Cloud drives (Dropbox, Google Drive, OneDrive) | `GET/DELETE /v1/cloud`, `GET /v1/driver`. The wiki checklist names those three. The official installer does not install rclone; the Arch community instructions add it | **Missing.** Decision 19: OAuth screens in Hearth, rclone underneath |
 
 ### Storage
 
@@ -140,7 +147,7 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Samba server, one share per folder | `route/v1/samba.go`, `service/shares.go` writes `/etc/samba/smb.casa.conf` and includes it from `/etc/samba/smb.conf` | **Missing** (README "Not built": network shares) |
 | Connect to a remote SMB server | `GET/POST/DELETE /v1/samba/connections` | **Missing** |
 | NFS | No dedicated route. LocalStorage `POST /mount` takes an `fstype`, so an NFS mount is a generic mount, not a separate screen | **Missing.** Phase 8's mount call is how NFS is attached. There is no NFS server in this plan |
-| Accounts | UserService `route/v1.go`: register, login, refresh, list usernames, profile, password, avatar, per-user key/value, delete | **Partial.** One admin password, Argon2, 30-day sessions, five-failure lockout, setup code from another machine (`crates/kit/src/auth.rs`). No second user |
+| Accounts | UserService `route/v1.go`: register, login, refresh, list usernames, profile, password, avatar, per-user key/value, delete | **Partial.** One admin password, Argon2, 30-day sessions, five-failure lockout, setup code from another machine (`crates/kit/src/auth.rs`). No second user. Phase 12 adds admins and syncs each one to Samba (decision 18) |
 | Roles, two-factor | not in the UserService routes | **Missing**, and out of scope (decision 9, and the README) |
 
 ### Dashboard, settings, notifications
@@ -166,10 +173,10 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Install script | `curl -fsSL https://get.casaos.io \| sudo bash` (`get` `casaos.sh`) | **Missing** |
 | Uninstall script | `casaos-uninstall`, downloaded beside the install | **Missing** |
 | systemd unit, enabled on boot | `casaos.service`, `Type=simple`, `Restart=always`, `User=root`, `WantedBy=multi-user.target` | **Missing.** `hearthd` is a process the admin starts |
-| Architectures | Script maps `x86-64` to `amd64`, `aarch64` to `arm64`, `armv7` to `arm-7`, `riscv64` to `riscv64`. README "Hardware Compatibility" lists amd64, arm64, armv7 | **Missing** as a packaged install. The Rust workspace builds on the host's architecture |
+| Architectures | Script maps `x86-64` to `amd64`, `aarch64` to `arm64`, `armv7` to `arm-7`, `riscv64` to `riscv64`. README "Hardware Compatibility" lists amd64, arm64, armv7 | **Missing** as a packaged install. The Rust workspace builds on the host's architecture. The first release ships amd64 and arm64 only (decision 16) |
 | Distros the script accepts | Official: Debian 12, Ubuntu Server 20.04, Raspberry Pi OS (`CasaOS` `README.md`). Script's tested set is `debian`, `ubuntu`, `raspbian`. OpenWrt and Alpine abort. Anything else warns and asks. Community notes name Elementary, Armbian, Arch | **Missing** |
 | Dependencies the script installs | `curl`, `smartmontools`, `parted`, `ntfs-3g`, `net-tools`, `whiptail`, `udevil`, `samba`, `cifs-utils`, and Docker from `get.docker.com` if missing. Refuses Docker older than 20. Refuses under 400 MB RAM. Warns under 5 GB free on `/` | **Missing** |
-| Self-update of the manager | `GET /v1/sys/version/check` against `https://api.casaos.io/casaos-api/version`, `POST /v1/sys/update`, or `curl -fsSL https://get.casaos.io/update \| sudo bash` | **Missing.** Settings shows the crate version (`crates/web/src/settings.rs`). App-image updates are a different feature and already exist |
+| Self-update of the manager | `GET /v1/sys/version/check` against `https://api.casaos.io/casaos-api/version`, `POST /v1/sys/update`, or `curl -fsSL https://get.casaos.io/update \| sudo bash` | **Missing.** Settings shows the crate version (`crates/web/src/settings.rs`). Phase 13 updates from this repo's GitHub releases and skips pre-releases (decision 21). App-image updates are a different feature and already exist |
 | Version command | `casaos -v` | **Partial.** The version is shown in the UI via `CARGO_PKG_VERSION`. There is no `-v` flag |
 
 ## Catalog compatibility
@@ -412,13 +419,13 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/hearthd/src/files.rs`, `crates/web/src/files.rs`, `crates/hearthd/src/db.rs` for share tokens.
 
-**Contract.** `Action` gains `Copy { from, to }` and `Move { from, to }`. `GET/PUT /api/files/text?path=` reads and writes a file under 1 MiB. `POST /api/files/archive` with a list of paths returns a zip built with the phase 2 `zip` crate. `POST /api/files/share` returns a URL with a random token, a name, and an expiry the admin sets (1 day default, 7 days max). `GET /s/<token>` serves that one file or a zip of that one folder, without a session, and only that path. Tokens are stored hashed, the same way session tokens are (`crates/kit/src/auth.rs`).
+**Contract.** `Action` gains `Copy { from, to }` and `Move { from, to }`. `GET/PUT /api/files/text?path=` reads and writes a file under 1 MiB. `POST /api/files/archive` with a list of paths returns a zip built with the phase 2 `zip` crate. `POST /api/files/share` returns a URL whose token is 32 random bytes. The row stores SHA-256 of the token, the path, the expiry, and a write flag that defaults to false (decision 17). Expiry defaults to 1 day and cannot be set past 7. `DELETE` on the share revokes it. `GET /s/<token>` looks up the hash and, when the write flag is false, allows only download of that file or a zip of that folder. Upload, rename, and delete on a read-only link get 403. No session cookie is required. `files::resolve` runs again at request time.
 
-**Reuse.** `files::resolve` for every path, including the token's stored path, checked again at download time so a token dies if the file is gone. `zip` from phase 2.
+**Reuse.** `files::resolve` for every path. The session code's "store the hash, not the token" pattern in `crates/kit/src/auth.rs`. `zip` from phase 2.
 
-**Risks.** A token is a capability. The UI shows the expiry and a revoke button. Tokens are not created for a path outside the root, because `resolve` runs before insert. CasaConnect's peer rendezvous is not built; a link is the share this phase delivers.
+**Risks.** A token is a capability. The UI shows the expiry, the read-only state, and a revoke button. Tokens are not created for a path outside the root, because `resolve` runs before insert. CasaConnect's peer rendezvous is not built; a link is the share this phase delivers.
 
-**Tests.** `check-server.py` copies, moves, writes, zips, creates a link, downloads it without a cookie, and checks a `../` path inside the archive request is refused. `check-web.py` creates a folder, uploads, and downloads.
+**Tests.** `check-server.py` copies, moves, writes, zips, creates a link, downloads it without a cookie, checks that a POST to a read-only link is refused, checks that revoke makes the same URL 404, and checks a `../` path inside the archive request is refused. `check-web.py` creates a folder, uploads, and downloads.
 
 ### Phase 8 — Disks, mount, USB
 
@@ -444,7 +451,7 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Contract.** `ClientMsg::SetPool { members: Vec<String> }`. Members are mount points phase 8 already mounted. Hearth writes a systemd mount unit `mnt-hearth-pool.mount` (or `DATA.mount` when the point is `/DATA`) so the pool returns at boot, and runs `systemctl start` on it. Removing a member is refused while any compose file under the stacks directory binds a path on the pool; the error names the apps.
 
-**Reuse.** systemd, which phase 12 also uses for `hearthd` itself. The `mergerfs` package is a host dependency the installer (phase 12) pulls in, not a crate.
+**Reuse.** systemd, which phase 13 also uses for `hearthd` itself. The `mergerfs` package is a host dependency the installer pulls in, not a crate.
 
 **Risks.** A pool that hides the member disks. The UI keeps listing the members. Creating the pool does not move files; the first create on a non-empty `/DATA` is refused unless the directory is already a mergerfs mount (the migration case).
 
@@ -470,13 +477,13 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** New `crates/hearthd/src/shares.rs`. `files.rs` only to add a "share" action that calls it. Web files page and a short storage/shares section.
 
-**Contract.** Shares are rows in SQLite. Saving regenerates `/etc/samba/hearth.conf` and ensures `smb.conf` has `include = /etc/samba/hearth.conf`. The generated stanza sets `path`, `read only = no`, `guest ok` from the row, `valid users` to the Hearth service user, and does not set `force user`. Reloading is `smbcontrol all reload-config`. A remote share is `mount -t cifs` with credentials in a file under the Hearth data directory, mode `0600`, not in the compose file and not in the SQLite row (the row stores the path of the credentials file).
+**Contract.** Shares are rows in SQLite. Saving regenerates `/etc/samba/hearth.conf` and ensures `smb.conf` has `include = /etc/samba/hearth.conf`. The generated stanza sets `path`, `read only` from the share, `guest ok` from the share (default no), and `valid users` to the Hearth usernames granted that share. It does not set `force user`. Those usernames are Samba accounts created in phase 12 (decision 18). Reloading is `smbcontrol all reload-config`. A remote share is `mount -t cifs` with credentials in a file under the Hearth data directory, mode `0600`, not in the compose file and not in the SQLite row (the row stores the path of the credentials file).
 
 **Reuse.** The system's Samba. Hearth does not embed an SMB server. Fruit options from CasaOS's `InitSambaConfig` (`min protocol = SMB2`, the `fruit:` lines) are written once into a `[global]` snippet if the admin turns on "Mac clients", because they are part of the CasaOS-generated config, not a new protocol.
 
 **Risks.** Replacing a distro's `smb.conf`. Hearth only adds an include line, and refuses to start if `smb.conf` is not writable, telling the admin the line to add. Existing `smb.casa.conf` is left untouched until the migration import in phase 6's follow-up inside this PR: read `path =` lines, insert share rows, and stop. The include file changes only when the admin saves.
 
-**Tests.** Unit test the generated stanza against a golden string that includes `valid users` and excludes `force user`. `check-server.py` with `smbcontrol` and `mount` shimmed. When `smbd` is actually installed, `check-docker.py`'s sibling `check-samba.py` creates a share and reads it back with `smbclient`; otherwise it skips with a sentence.
+**Tests.** Unit test the generated stanza against a golden string that includes `valid users = alice` and excludes `force user`. `check-server.py` with `smbcontrol` and `mount` shimmed. When `smbd` is actually installed, `check-samba.py` creates a share and reads it back with `smbclient`; otherwise it skips with a sentence. The password-sync test lives in phase 12, with `smbpasswd` shimmed.
 
 ### Phase 12 — Accounts
 
@@ -484,13 +491,13 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/kit/src/auth.rs` (hash and check a password given a hash, so the one-global-hash Beacon path stays). `crates/hearthd/src/db.rs` table `users`. `crates/web/src/settings.rs`.
 
-**Contract.** The first password becomes the first user, as today's first-run flow. Settings can add a user with a name and a password of at least 8 characters, and can remove a user who is not the last one. Sessions stay the kit session table, with the user id stored beside the token. Samba `valid users` in phase 11 stays the service account; per-person SMB passwords are not this phase (CasaOS shares are not per-user either: `shares.go` selects `anonymous, path, id`).
+**Contract.** The first password becomes the first user, as today's first-run flow. A name matches `^[a-z][a-z0-9_-]{0,30}$`, which Samba and a Unix account both accept. Settings can add a user with a name and a password of at least 8 characters, and can remove a user who is not the last one. Sessions stay the kit session table, with the user id stored beside the token. On create, change, and delete, Hearth also updates Samba (decision 18): `useradd --system --shell /usr/sbin/nologin` if the Unix account is missing, `passwd -l` so the account cannot SSH, then `smbpasswd -a -s` with the password on stdin. Delete runs `smbpasswd -x` and `userdel`. If `smbpasswd` fails, the Hearth password is put back to the previous hash and the UI says the two were not changed. The service account that runs `hearthd` is not a share login.
 
-**Reuse.** Argon2 and the lockout in `auth.rs`. Beacon's routes keep calling the single-hash helpers, so Beacon's behavior does not change.
+**Reuse.** Argon2 and the lockout in `auth.rs`. Beacon's routes keep calling the single-hash helpers, so Beacon's behavior does not change. `smbpasswd` is the Samba tool already assumed by phase 11. No second password store.
 
-**Risks.** A kit change that breaks Beacon's login. The phase runs `check-net-server.py` and `check-net-web.py`.
+**Risks.** A kit change that breaks Beacon's login. The phase runs `check-net-server.py` and `check-net-web.py`. A password in argv would show up in `ps`; the contract forbids that, and the test reads the shim's recorded stdin against an empty argv. An existing Hearth password cannot be pushed to Samba until that person sets it again, because only the Argon2 hash is on disk. The UI says so once, on the settings page, after this phase.
 
-**Tests.** `check-server.py`: second user logs in, wrong password locks, the last user cannot be deleted. Existing first-run assertions stay.
+**Tests.** `check-server.py`: second user logs in, wrong password locks, the last user cannot be deleted, and the `smbpasswd` shim records the password on stdin and not in argv. A shim that exits non-zero leaves the old Hearth hash in place. Existing first-run assertions stay.
 
 ### Phase 13 — Installer, systemd, uninstall, self-update
 
@@ -500,33 +507,49 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Contract.**
 
-- `install.sh` checks it is Linux, maps architecture the way `casaos.sh` `Check_Arch` does, and continues without a prompt on Debian, Ubuntu, and Raspberry Pi OS. Other distros print the warning and continue only with `--yes`. OpenWrt aborts. The script installs Docker if `docker` is missing, using Docker's own install script, and refuses a Docker older than 20.
-- It creates system user `hearth`, in group `docker`, home `/var/lib/hearth`.
+- `install.sh` checks it is Linux, maps architecture the way `casaos.sh` `Check_Arch` does, and continues without a prompt on Debian, Ubuntu, and Raspberry Pi OS. Other distros print the warning and continue only with `--yes`. OpenWrt aborts. Release tarballs exist for amd64 and arm64 only (decision 16). armv7 and riscv64 get an exit message, not a download. The script installs Docker if `docker` is missing, using Docker's own install script, and refuses a Docker older than 20.
+- It creates system user `hearth`, in group `docker`, home `/var/lib/hearth`. This account runs the service. Share logins are the human users from phase 12, not this account.
 - It installs the release tarball's `hearthd` to `/usr/local/bin/hearthd` and the web assets to `/usr/local/share/hearth/web`.
-- The unit is `Type=simple`, `User=hearth`, `Restart=always`, `ExecStart=/usr/local/bin/hearthd --bind 0.0.0.0:8787 --data /var/lib/hearth --web /usr/local/share/hearth/web`. Terminal, files, power, and mount stay off. The admin turns them on by editing the unit, which the script prints.
+- The unit is `Type=simple`, `User=hearth`, `Restart=always`. `ExecStart` binds `0.0.0.0:80` when that port is free, and `0.0.0.0:8787` otherwise (decision 15), with `--data /var/lib/hearth --web /usr/local/share/hearth/web`. Terminal, files, power, and mount stay off. The admin turns them on by editing the unit, which the script prints.
 - Packages pulled in now: `smartmontools`. `samba`, `cifs-utils`, `udevil`, `mergerfs`, and `ntfs-3g` are installed when the matching phase has landed; until then the script does not install them.
 - `uninstall.sh` disables and stops the unit, removes the binary, the unit, and the web assets, and leaves `/var/lib/hearth` and `/DATA` in place. `--purge` deletes `/var/lib/hearth` and refuses to delete `/DATA`.
-- Self-update: `GET` the GitHub releases API for this repository, compare the tag with `CARGO_PKG_VERSION`, and show "update ready" in Settings. Apply downloads the tarball for the running architecture, checks a sha256 published next to it, swaps the binary and web assets into place, and restarts the unit. Apply is refused when the process was not started by systemd, because there is no unit to restart and a swapped binary would not be the one running.
+- Self-update: `GET` the GitHub releases API for this repository. Skip any release with `prerelease` or `draft` set (decision 21). Compare the newest remaining tag with `CARGO_PKG_VERSION`, and show "update ready" in Settings. Apply downloads the tarball for the running architecture (amd64 or arm64), checks a sha256 published next to it, swaps the binary and web assets into place, and restarts the unit. Apply is refused when the process was not started by systemd, because there is no unit to restart and a swapped binary would not be the one running.
 
 **Reuse.** The release tarball is the same artifact `cargo build --release` plus `scripts/build-web.sh` already produce. No new updater framework.
 
 **Risks.** A bad download replacing a good binary. The swap is write-to-temp, checksum, `rename` over the binary, and the previous binary is kept as `hearthd.prev` so the unit can be pointed back by hand. A checksum mismatch deletes the temp file and does not restart.
 
-**Tests.** `install.sh --print-unit` prints the unit and the architecture and does not touch the system; a cargo-free shell test diffs it against `scripts/hearthd.service`. `check-server.py` points self-update at a local fake release server, feeds a bad checksum and a good one, and asserts only the good one reports ready to apply. The test does not exec the restart. `check-docker.py` is unchanged.
+**Tests.** `install.sh --print-unit` prints the unit and the architecture and does not touch the system; a cargo-free shell test diffs it against `scripts/hearthd.service`. A second invocation with port 80 reported busy prints `8787`. `check-server.py` points self-update at a local fake release server that serves one pre-release and one stable release, feeds a bad checksum and a good one, and asserts the pre-release is ignored and only the good stable checksum reports ready to apply. The test does not exec the restart. `check-docker.py` is unchanged.
 
-### Phase 14 — Cloud drives through rclone
+### Phase 14 — Cloud drives
 
-**Scope.** Show remotes `rclone` already has, and mount or unmount one under `/mnt/hearth/cloud/<name>`. Last, because CasaOS's cloud UI is a thin list over an external tool and the routes are only list and unmount.
+**Scope.** Connect Dropbox, Google Drive, and OneDrive from a Hearth screen, then mount the remote into the file browser. CasaOS exposes this as list and unmount (`GET/DELETE /v1/cloud`, `GET /v1/driver`).
 
-**Files.** `crates/hearthd/src/disks.rs` or a short `cloud.rs`. Files page lists the mount next to local folders when `--files` contains it, or as a separate root the files page can switch to.
+**Files.** New `crates/hearthd/src/cloud.rs`. `crates/web/src/files.rs` and a connect sheet. `crates/hearthd/src/db.rs` for the remote row (name, provider, mount point). The installer package list gains `rclone` once this phase exists.
 
-**Contract.** `rclone listremotes` and `rclone mount` / `fusermount -u`. No OAuth UI in Hearth. Configuring a remote stays `rclone config` on the host, which is the tool CasaOS depends on. When `rclone` is absent, the page says so.
+**Contract.** Decision 19. The connect sheet is a Hearth page per provider. `hearthd` redirects the browser to the provider's authorize URL and receives the code at `/api/cloud/<provider>/callback`. The token exchange is `ureq` against that provider's token URL. The refresh token is passed to `rclone config create <name> <type> token <json>` with `--config` pointed at `<data>/rclone.conf`, created mode `0600`. The client id and secret the admin pasted live in that same file, not in SQLite and not in the repo. SQLite remembers the remote name, the provider, and the mount point `/mnt/hearth/cloud/<name>`. Mount and unmount are `rclone mount` and `fusermount -u`, supervised by a systemd unit `rclone-<name>.service` so the mount is not a child `hearthd` can lose. The file browser shows the mount as a root it can switch to. The authorize URL asks for the read/write scope rclone documents for that backend, because the mount is the admin's own drive. When `rclone` is absent the sheet says which package to install and does not start the redirect.
 
-**Reuse.** rclone. No Dropbox, Google, or OneDrive SDK.
+**How rclone fits.** rclone already speaks all three storage APIs, refreshes tokens, and mounts them as a directory. Hearth's new code is the screen, the OAuth redirect, and the config-file handoff. A Dropbox, Google, or Microsoft crate would duplicate the protocol rclone mounts with, and would leave a second token store beside `rclone.conf`.
 
-**Risks.** A FUSE mount that outlives `hearthd`. The mount is a systemd user service `rclone-<name>.service` so it is not a child process Hearth can lose track of.
+**Reuse.** `ureq`, already chosen for store downloads. `rclone` on the host. No new crate.
 
-**Tests.** Shim `rclone` that prints two remotes. `check-server.py` lists them. A real mount is manual.
+**Risks.** A token in a log line or in the WebSocket. The callback handler writes the token only into the rclone config and does not emit it. The OAuth `state` parameter is a random value stored in the session, checked on return, so another site cannot finish the redirect. A FUSE mount that outlives a crashed `hearthd` is the systemd unit's job.
+
+**Tests.** `check-server.py` uses a shim `rclone` that records `config create` and `mount` arguments, and a local HTTP stub that plays the token endpoint. The test walks the redirect, asserts the token JSON landed in the config path and not in the SQLite row, and asserts the file mode is `0600`. A real Dropbox login is a manual check. `check-web.py` opens the connect sheet and sees the three providers.
+
+### Phase 15 — Scheduled backups and one-click restore
+
+**Scope.** Decision 20. A managed app can be backed up on a schedule, and an archive can be restored from the app page in one confirmation. This is the README item "scheduled backups and one-click restore". CasaOS's routes only expose an archive action, which today's `Backup` already matches; the schedule and the restore button are Hearth's.
+
+**Files.** `crates/hearthd/src/ops.rs` (`backup`, `prune_backups`), `crates/hearthd/src/db.rs` for the schedule row, `crates/hearthd/src/main.rs` for the due-check loop, `crates/proto/src/lib.rs` (`ClientMsg::SetBackupSchedule`, `ClientMsg::Restore`), `crates/web/src/app.rs`.
+
+**Contract.** Each managed app has a schedule of `off`, `daily`, or `weekly`, stored in SQLite, default `off`. The existing one-second loops gain a check: when an app is due, Hearth runs the same stop, `tar`, start sequence as `Backup`, then `prune_backups` keeps the newest 7 archives for that app. Restore is `Restore { id, file }`. The file must be a name in the backups directory for that app; a path with a slash or `..` is refused. The UI asks once. The job stops the app, renames the stack folder to `<id>.before-restore`, extracts the archive into the stack folder, and runs `compose up -d`. If `up` fails, the job moves `<id>.before-restore` back and says so. On success it deletes the aside folder. The clock is `hearth_kit::now`, so a test inserts a due row without waiting a day.
+
+**Reuse.** `ops::backup`, `prune_backups`, the job runner, and `tar`. No cron daemon and no new crate. The schedule loop is another task next to `update_loop` and `smart_loop` in `main.rs`.
+
+**Risks.** A restore over a stack the admin edited after the archive was taken. The confirmation names the archive's time and the app. The aside folder is the rollback. A schedule that stops an app every night is visible on the app page, and the default is off, so installing Hearth does not start stopping apps.
+
+**Tests.** `check-server.py` sets a schedule, marks it due, checks a new archive appears and an eighth archive is pruned, then restores an older archive and checks the compose file matches that archive. A `..` archive name is refused and the stack folder is unchanged. `check-docker.py` restores the tiny app and checks the same container name comes back running. `check-web.py` opens the app page, sees the schedule control, and confirms a restore.
 
 ## What this plan will not regress
 
@@ -545,29 +568,22 @@ These are Hearth's, they are tested, and no phase replaces them with the CasaOS 
 | Crate or host tool | Phase | Why it is added | Why an existing piece is not enough |
 | --- | --- | --- | --- |
 | `zip` | 2, also used by 7 | Unpack a store and build a download archive, rejecting paths that escape the destination | No zip helper in the workspace. `unzip` on PATH is the path-traversal bug |
-| `ureq` | 2 | Download a store zip | Already used by `crates/kit/src/notify.rs`. Not re-exported, so `hearthd` depends on it directly rather than growing a second HTTP stack |
+| `ureq` | 2 and 14 | Download a store zip, and exchange an OAuth code | Already used by `crates/kit/src/notify.rs`. Not re-exported, so `hearthd` depends on it directly rather than growing a second HTTP stack |
 | `findmnt`, `lsblk`, `mount`, `umount` | 8 | Block devices and mounts | `sysinfo` reports usage of mounted filesystems. It does not mount them |
 | `udevil`, `devmon` | 8 | USB auto-mount | CasaOS's installer already uses them. A private udev agent is a second daemon |
 | `mergerfs` | 9 | The pool CasaOS calls merge storage | Reimplementing FUSE is the kind of new system this plan is avoiding |
 | `mkfs.ext4` | 10 | Format one empty partition | Already on the target distros |
-| `samba`, `smbcontrol`, `mount.cifs` | 11 | Shares | An embedded SMB server would be a new network service |
-| `rclone` | 14 | Cloud remotes | Three vendor SDKs, each with its own OAuth, for a list-and-mount screen |
+| `samba`, `smbcontrol`, `smbpasswd`, `mount.cifs` | 11 and 12 | Shares, and a Samba password set from stdin when a Hearth password changes | An embedded SMB server would be a new network service, and a second password database would drift from Samba's |
+| `rclone` | 14 | Mount Dropbox, Drive, and OneDrive, and refresh their tokens | Hearth owns the OAuth screen (`ureq` plus a redirect). A vendor SDK would be a second implementation of the storage API rclone already mounts |
 
 No other crate is added. In particular: no Docker SDK, no Samba library, no YAML merge library, no template engine for the systemd unit (the unit file is checked in).
 
 ## Open questions
 
-1. **Bind address of the installed unit.** The draft unit listens on `0.0.0.0:8787`, which is reachable on the LAN and is not port 80. CasaOS grabs port 80. Should the installer stay on 8787, or take 80 when it is free?
-2. **armv7 and riscv64.** CasaOS's script builds both. The first Hearth installer can ship amd64 and arm64 only, which covers the machines the CasaOS README marks as tested (PC, NUC, Pi 4 and later). Do you want armv7 and riscv64 release artifacts in phase 13, or later?
-3. **Share links without a login.** Phase 7's token URL works without a session, for one path, until it expires. Should a link instead require the recipient to have a Hearth account?
-4. **Second users and Samba.** Phase 12's extra users are admins of the UI. Samba stays the service account. Do you want each Hearth user to be a Samba user as well, in a later phase?
-5. **CI has no Docker today.** Phase 0 skips when `docker info` fails, and phases 3 and 6 are not done until someone has run `check-docker.py` on a machine where it did not skip. Is that machine this project's CI, or a manual run you accept on the pull request?
-6. **Cloud phase.** Phase 14 mounts remotes that `rclone config` already created. Do you want Hearth to grow the OAuth screens for Dropbox, Google Drive, and OneDrive, or is the host's rclone config enough?
-7. **Scheduled backups.** CasaOS's routes expose an archive action, which Hearth already matches with `Backup`. The README's "scheduled backups and one-click restore" is not a CasaOS feature I could find in the route tables. Should a later phase add a schedule, or does it stay on the "Not built" list?
-8. **Self-update channel.** Phase 13 reads GitHub releases of this repository and waits for a checksum file beside the tarball. Is GitHub the channel you want, and should pre-releases be offered or ignored?
+1. **Where `check-docker.py` has to pass.** Phase 0 skips when `docker info` fails, so a machine without Docker stays green. Phases 3, 5, 6, and 15 are not done until someone has run `check-docker.py` on a machine where it did not skip. This repo's CI has no Docker today. Is that run this project's CI, or a manual run recorded on the pull request?
 
 ## Suggested order
 
-0, 1, 2, 2b, 3, then 0's real-Docker check must be green before 4, 5, and 6. File work (7) can proceed in parallel with 4–6 because it does not share files with install except `zip`. Disks (8, 9, 10) wait until phase 3 has settled `--data-root`. Samba (11) waits on 8. Accounts (12) wait on nothing functional but should land before the installer so the unit's first-run password flow is the final one. Installer (13) is last among the core phases so it packages the flags the earlier phases added. Cloud (14) is after the installer only because it is optional.
+0, 1, 2, 2b, 3, then the real-Docker check must be green before 4, 5, 6, and 15. File work (7) can proceed in parallel with 4–6 because it does not share files with install except `zip`. Disks (8, 9, 10) wait until phase 3 has settled `--data-root`. Accounts (12) land before Samba (11), so a share's `valid users` already have Samba passwords. Cloud (14) can follow the file browser (7); it does not wait on disks. The installer (13) is last, so the unit, the port choice, the amd64 and arm64 tarballs, and the package list cover every flag the earlier phases added.
 
-The largest gaps, in the order a CasaOS user would hit them, are: Hearth has never talked to a real Docker daemon; it cannot add a store URL or install that store's compose file unchanged; it cannot mount disks, build a mergerfs pool, or share a folder; the file manager cannot copy, edit, or share; there is one user; and there is no installer, systemd unit, or self-update.
+The largest gaps, in the order a CasaOS user would hit them, are: Hearth has never talked to a real Docker daemon; it cannot add a store URL or install that store's compose file unchanged; it cannot mount disks, build a mergerfs pool, or share a folder; the file manager cannot copy, edit, or share; there is one user; backups are manual; and there is no installer, systemd unit, or self-update.
