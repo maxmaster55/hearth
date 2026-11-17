@@ -16,6 +16,7 @@ mod term;
 mod ws;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -346,8 +347,17 @@ async fn main() {
             auth.setup_code()
         );
     }
-    if !docker.available().await {
-        eprintln!("hearthd: Docker is not answering. The app list stays empty until it does; --demo simulates it.");
+    match docker.api_version().await {
+        Ok(api) => {
+            eprintln!("hearthd: Docker API {api}.");
+            let _ = std::io::stderr().flush();
+        }
+        Err(reason) => {
+            eprintln!(
+                "hearthd: Docker is not answering ({reason}). The app list stays empty until it does; --demo simulates it."
+            );
+            let _ = std::io::stderr().flush();
+        }
     }
 
     let (snapshot, _) = watch::channel(Snapshot::default());

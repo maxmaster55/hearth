@@ -120,7 +120,17 @@ class Socket:
         return self.wait(lambda m: m["type"] == kind, timeout)
 
     def apps(self, want, timeout=12.0):
-        """The app list of the first snapshot for which `want(apps by id)` is true."""
+        """The app list of the newest snapshot for which `want(apps by id)` is true.
+
+        A snapshot already read is kept when it matches. Dropping every one
+        and waiting for a later list misses a value that will not change again.
+        """
+        snaps = [m for m in self.pending if m["type"] == "snapshot"]
+        if snaps:
+            apps = {a["id"]: a for a in snaps[-1]["apps"]}
+            if want(apps):
+                self.pending = [m for m in self.pending if m["type"] != "snapshot"]
+                return apps
         self.pending = [m for m in self.pending if m["type"] != "snapshot"]
         found = self.wait(lambda m: m["type"] == "snapshot" and want({a["id"]: a for a in m["apps"]}), timeout)
         return {a["id"]: a for a in found["apps"]} if found else None
@@ -163,10 +173,35 @@ def request(port, method, path, body=None, cookie=None, headers=None):
     return response.status, parsed, response.getheader("Set-Cookie")
 
 
-def free_port():
+def free_port(host="127.0.0.1"):
+    """An unused TCP port on `host`. The HTTP checks use the loopback; a
+    published container port has to be free on every interface."""
     with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
+        s.bind((host, 0))
         return s.getsockname()[1]
+
+
+def engine_down_is_reported(hearthd):
+    """`FAKE_DOCKER_DOWN=1` is a daemon that is not there. hearthd says so."""
+    port = free_port()
+    with tempfile.TemporaryDirectory() as tmp:
+        env = os.environ.copy()
+        env["FAKE_DOCKER_DOWN"] = "1"
+        log_path = os.path.join(tmp, "hearthd.log")
+        log = open(log_path, "w")
+        command = [hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                   "--data", os.path.join(tmp, "data")]
+        server = subprocess.Popen(command, stderr=log, env=env)
+        text = ""
+        deadline = time.time() + 8
+        while time.time() < deadline and "Docker is not answering" not in text:
+            time.sleep(0.1)
+            log.flush()
+            text = open(log_path).read()
+        server.terminate()
+        server.wait(timeout=5)
+        log.close()
+        check("a down engine is reported", "Docker is not answering" in text and "Cannot connect to the Docker daemon" in text, text[-500:])
 
 
 def main():
@@ -177,6 +212,7 @@ def main():
     if not os.path.exists(args.hearthd):
         sys.exit(f"check-server: {args.hearthd} is missing; run cargo build -p hearthd -p fake-docker")
 
+    engine_down_is_reported(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")

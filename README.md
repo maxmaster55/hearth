@@ -214,7 +214,13 @@ python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
 backs up and removes a small app on a real engine (container inspect, stats,
 `logs --follow`, and a host-network app). It skips when that engine is not
 answering; `--require` makes the skip a failure. The same script with
-`--docker-host unix:///run/kiri/docker.sock` is the Kiri run.
+`--docker-host unix:///run/kiri/docker.sock` is the Kiri run. With
+`busybox:1.36` the update check only shows that a current image stays
+unmarked.
+
+A pull request that changes how Hearth talks to an engine is merged only
+with a pasted `--require` log for each engine: Docker Engine, and Kiri at
+`unix:///run/kiri/docker.sock`. A skip does not count.
 
 `check-net-rules.py` needs `nft` and `dnsmasq` but no root: it builds a
 provider, a router, a PC and a camera out of network namespaces, loads the
