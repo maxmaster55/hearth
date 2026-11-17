@@ -100,8 +100,12 @@ impl Docker {
         }
     }
 
+    /// True when an engine answers on this CLI's socket.
+    ///
+    /// The API version is the signal. Kiri's own product version is `0.x`;
+    /// that string is not what "the daemon is there" means.
     pub async fn available(&self) -> bool {
-        self.run(&["version", "--format", "{{.Server.Version}}"])
+        self.run(&["version", "--format", "{{.Server.APIVersion}}"])
             .await
             .is_ok()
     }
@@ -506,6 +510,7 @@ mod tests {
     fn sizes() {
         assert_eq!(parse_size("0B"), 0);
         assert_eq!(parse_size("812kB"), 812_000);
+        assert_eq!(parse_size("456KiB"), 456 * 1024);
         assert_eq!(parse_size(" 1.5GiB "), 1_610_612_736);
         assert_eq!(parse_size("garbage"), 0);
     }

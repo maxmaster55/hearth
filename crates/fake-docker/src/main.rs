@@ -211,6 +211,33 @@ fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// `docker version --format`. With no format, prints the engine version.
+/// A known field is filled in. An unknown template fails, as the real CLI does.
+fn version_line(format: Option<&str>) -> Option<String> {
+    let Some(format) = format else {
+        return Some("27.0.0-fake".to_owned());
+    };
+    const FIELDS: &[(&str, &str)] = &[
+        ("{{.Server.APIVersion}}", "1.47"),
+        ("{{.Server.Version}}", "27.0.0-fake"),
+        ("{{.Client.APIVersion}}", "1.47"),
+        ("{{.Client.Version}}", "27.0.0-fake"),
+    ];
+    let mut rendered = format.to_owned();
+    let mut matched = false;
+    for (pattern, value) in FIELDS {
+        if rendered.contains(pattern) {
+            rendered = rendered.replace(pattern, value);
+            matched = true;
+        }
+    }
+    if !matched || rendered.contains("{{") {
+        None
+    } else {
+        Some(rendered)
+    }
+}
+
 /// The value after `flag` in `args`.
 fn option<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
@@ -253,7 +280,10 @@ fn main() {
     let rest = args.get(1..).unwrap_or_default();
     let mut state = load();
     match args.first().map(String::as_str) {
-        Some("version") => println!("27.0.0-fake"),
+        Some("version") => match version_line(option(rest, "--format")) {
+            Some(line) => println!("{line}"),
+            None => fail("template: version:1:2: executing \"version\": can't evaluate field"),
+        },
         Some("ps") => {
             for c in &state.containers {
                 println!("{}", c.id);
@@ -504,4 +534,23 @@ fn compose(args: &[String], state: &mut State) {
         )),
     }
     save(state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_line;
+
+    #[test]
+    fn version_format_answers_the_field_it_was_asked() {
+        assert_eq!(version_line(None).as_deref(), Some("27.0.0-fake"));
+        assert_eq!(
+            version_line(Some("{{.Server.APIVersion}}")).as_deref(),
+            Some("1.47")
+        );
+        assert_eq!(
+            version_line(Some("{{.Server.Version}}")).as_deref(),
+            Some("27.0.0-fake")
+        );
+        assert!(version_line(Some("{{.Nope}}")).is_none());
+    }
 }

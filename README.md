@@ -15,13 +15,14 @@ systemd-networkd files your settings turn into.
 
 ## Status
 
-Hearth has only ever run against a simulated Docker (`fake-docker`).
-Beacon's firewall rules and DNS settings are tested with real traffic in a
-real kernel and a real dnsmasq, inside network namespaces. Nothing here has
-run on a real router or a real Docker host yet: the parts that drive
-systemd-networkd, hostapd, pppd, WireGuard and `tc` are written from their
-documentation and are untested. Expect to find problems on first contact,
-and read "Before Beacon touches a real network" below.
+Hearth's everyday checks run against a simulated Docker (`fake-docker`).
+`scripts/check-docker.py` is the run against a real engine. Beacon's
+firewall rules and DNS settings are tested with real traffic in a real
+kernel and a real dnsmasq, inside network namespaces. Nothing here has run
+on a real router yet: the parts that drive systemd-networkd, hostapd, pppd,
+WireGuard and `tc` are written from their documentation and are untested.
+Expect to find problems on first contact, and read "Before Beacon touches a
+real network" below.
 
 ## Layout
 
@@ -202,11 +203,18 @@ To reset a password, stop the server, run
 ```sh
 cargo test --workspace --exclude hearth-web --exclude beacon-web
 python3 scripts/check-server.py       # hearthd end to end, against fake-docker
+python3 scripts/check-docker.py --docker-host unix:///var/run/docker.sock
 python3 scripts/check-web.py          # Hearth's page in headless Firefox
 python3 scripts/check-net-server.py   # beacond end to end, in demo mode
 python3 scripts/check-net-web.py      # Beacon's page in headless Firefox
 python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
 ```
+
+`check-docker.py` installs, starts, stops, reads logs, checks for updates,
+backs up and removes a small app on a real engine (container inspect, stats,
+`logs --follow`, and a host-network app). It skips when that engine is not
+answering; `--require` makes the skip a failure. The same script with
+`--docker-host unix:///run/kiri/docker.sock` is the Kiri run.
 
 `check-net-rules.py` needs `nft` and `dnsmasq` but no root: it builds a
 provider, a router, a PC and a camera out of network namespaces, loads the
