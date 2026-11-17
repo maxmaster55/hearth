@@ -16,8 +16,6 @@ const KEEP_BACKUPS: usize = 5;
 
 type Reply = Result<Vec<ServerMsg>, String>;
 
-/// Runs one command. Returns messages for the browser that sent it, or the
-/// error to show there.
 /// What did not happen, for a command that would have run Docker or Compose.
 fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
     match msg {
@@ -30,7 +28,14 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         ClientMsg::SaveCompose { .. } => Some("nothing was saved"),
         ClientMsg::Remove { .. } => Some("nothing was removed"),
         ClientMsg::Backup { .. } => Some("nothing was backed up"),
-        _ => None,
+        ClientMsg::Watch { .. }
+        | ClientMsg::Pin { .. }
+        | ClientMsg::History { .. }
+        | ClientMsg::Store
+        | ClientMsg::GetCompose { .. }
+        | ClientMsg::Power { .. }
+        | ClientMsg::SetNotify { .. }
+        | ClientMsg::TestNotify => None,
     }
 }
 
@@ -44,6 +49,8 @@ fn refusal(err: &Engine, undone: &str) -> String {
     }
 }
 
+/// Runs one command. Returns messages for the browser that sent it, or the
+/// error to show there.
 pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
     if let Some(undone) = docker_verb(&msg) {
         if let Err(err) = shared.docker.api_version().await {

@@ -263,9 +263,11 @@ fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
             ));
         };
         let field = after[..end].trim();
-        // `start` is the `{{`. The field text begins at the first non-space after it.
-        let field_at = start + 2 + after.len() - after.trim_start().len();
-        rendered.push_str(&version_field(format, field, field_at)?);
+        // Column of the field in the whole template. `start` is this `{{`
+        // inside `rest`; the field text begins at the first non-space after it.
+        let field_at =
+            format.len() - rest.len() + start + 2 + after.len() - after.trim_start().len();
+        rendered.push_str(&version_field(field, field_at)?);
         rest = &after[end + 2..];
     }
     rendered.push_str(rest);
@@ -277,7 +279,7 @@ fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
 /// (`.Server.Nope` reports `Nope`) and the column of the `.` before it,
 /// which is what Docker 29 prints (`1:2` for `{{.Nope}}`, `1:9` for
 /// `{{.Server.Nope}}`).
-fn version_field(template: &str, field: &str, field_at: usize) -> Result<String, (i32, String)> {
+fn version_field(field: &str, field_at: usize) -> Result<String, (i32, String)> {
     let segments: Vec<&str> = field
         .trim()
         .trim_start_matches('.')
@@ -285,15 +287,7 @@ fn version_field(template: &str, field: &str, field_at: usize) -> Result<String,
         .filter(|part| !part.is_empty())
         .collect();
     let fail = |segment: &str, ty: &str| {
-        let column = template
-            .find(field)
-            .map(|at| {
-                field
-                    .rfind(&format!(".{segment}"))
-                    .map(|within| at + within)
-                    .unwrap_or(at)
-            })
-            .unwrap_or(field_at);
+        let column = field_at + field.rfind(&format!(".{segment}")).unwrap_or(0);
         (
             1,
             format!(

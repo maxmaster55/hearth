@@ -353,11 +353,8 @@ async fn main() {
             eprintln!("hearthd: Docker API {api}.");
             false
         }
-        Err(Engine::TooOld { api }) => {
-            eprintln!(
-                "hearthd: Docker API {api} is too old; Hearth needs {} or newer.",
-                docker::MIN_API_VERSION
-            );
+        Err(err @ Engine::TooOld { .. }) => {
+            eprintln!("hearthd: {err}");
             true
         }
         Err(Engine::Down(reason)) => {

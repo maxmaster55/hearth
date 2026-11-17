@@ -12,6 +12,7 @@ line per check and exits non-zero if any fails. Needs only python3.
 
 import argparse
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -181,22 +182,27 @@ def free_port(host="127.0.0.1"):
         return s.getsockname()[1]
 
 
-def engine_down_is_reported(hearthd):
-    """`FAKE_DOCKER_DOWN=1` is a daemon that is not there. hearthd says so."""
+@contextlib.contextmanager
+def demo_hearthd(hearthd, tmp, env, needle, catalog=False):
+    """Start `hearthd --demo`, wait until `needle` shows up in its log, and
+    stop it afterwards. Yields the port, data directory, and log path."""
     port = free_port()
-    with tempfile.TemporaryDirectory() as tmp:
-        env = os.environ.copy()
-        env["FAKE_DOCKER_DOWN"] = "1"
-        log_path = os.path.join(tmp, "hearthd.log")
-        log = open(log_path, "w")
-        command = [hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
-                   "--data", os.path.join(tmp, "data")]
-        server = subprocess.Popen(command, stderr=log, env=env)
+    data = os.path.join(tmp, "data")
+    log_path = os.path.join(tmp, "hearthd.log")
+    log = open(log_path, "w")
+    command = [hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web")]
+    if catalog:
+        command += ["--catalog", os.path.join(ROOT, "catalog")]
+    command += ["--data", data]
+    server = subprocess.Popen(command, stderr=log, env=env)
+    try:
         text = ""
         deadline = time.time() + 8
-        while time.time() < deadline and "Docker is not answering" not in text:
+        while time.time() < deadline and needle not in text:
             time.sleep(0.1)
             text = open(log_path).read()
+        yield port, data, log_path
+    finally:
         server.terminate()
         try:
             server.wait(timeout=5)
@@ -204,28 +210,28 @@ def engine_down_is_reported(hearthd):
             server.kill()
             server.wait()
         log.close()
-        check("a down engine is reported", "Docker is not answering" in text and "Cannot connect to the Docker daemon" in text, text[-500:])
+
+
+def engine_down_is_reported(hearthd):
+    """`FAKE_DOCKER_DOWN=1` is a daemon that is not there. hearthd says so."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = os.environ.copy()
+        env["FAKE_DOCKER_DOWN"] = "1"
+        with demo_hearthd(hearthd, tmp, env, "Docker is not answering") as (_, _, log_path):
+            text = open(log_path).read()
+            check("a down engine is reported",
+                  "Docker is not answering" in text and "Cannot connect to the Docker daemon" in text,
+                  text[-500:])
 
 
 def engine_too_old_then_recovers(hearthd):
     """An API below 1.41 lists nothing and refuses changes, then the poll
     picks up a newer version without restarting hearthd."""
-    port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         env = os.environ.copy()
         env["FAKE_DOCKER_API"] = "1.40"
-        data = os.path.join(tmp, "data")
-        log_path = os.path.join(tmp, "hearthd.log")
-        log = open(log_path, "w")
-        command = [hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
-                   "--catalog", os.path.join(ROOT, "catalog"), "--data", data]
-        server = subprocess.Popen(command, stderr=log, env=env)
-        try:
-            text = ""
+        with demo_hearthd(hearthd, tmp, env, "too old", catalog=True) as (port, data, log_path):
             deadline = time.time() + 8
-            while time.time() < deadline and "too old" not in text:
-                time.sleep(0.1)
-                text = open(log_path).read()
             while time.time() < deadline:
                 try:
                     socket.create_connection(("127.0.0.1", port), 0.2).close()
@@ -257,14 +263,6 @@ def engine_too_old_then_recovers(hearthd):
             text = open(log_path).read()
             check("an old engine is reported once", text.count("too old") == 1, text[-800:])
             ws.sock.close()
-        finally:
-            server.terminate()
-            try:
-                server.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
-            log.close()
 
 
 def main():

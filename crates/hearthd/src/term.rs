@@ -51,6 +51,7 @@ pub async fn upgrade(
         command
     } else {
         // Only containers Docker actually listed; the id goes on a command line.
+        // Logs and the terminal are covered because the app list stays empty while the engine is down or too old.
         let known = shared
             .containers
             .read()
