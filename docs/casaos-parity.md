@@ -326,7 +326,7 @@ The goal is that the containers keep their volumes and their names, and Hearth s
 1. Read each `apps/<name>/docker-compose.yml` (and `.yaml`).
 2. Take the stack id from the compose `name` when it is a legal id, otherwise from the directory name. Skip a name that collides with a stack Hearth already has, and say so.
 3. Copy the compose file to `<stacks>/<id>/compose.yaml` unless `--adopt-in-place` is set, in which case `--stacks` is pointed at `apps/` and the file stays where CasaOS put it. Copy is the default so a failed import does not touch CasaOS's copy.
-4. Record `x-casaos.id` or `store_app_id` when the file has one.
+4. Record `x-casaos.id` as the store id when the file has one. CasaOS's `store_app_id` is the compose project name, so it is the stack id, not the store id.
 5. Check that every bind source exists. Missing `/DATA/AppData/...` directories are created. A missing `/DATA` is a hard stop: the pool is not mounted, and inventing an empty directory would hide the data.
 6. Print the `docker compose` project name CasaOS used and the id Hearth will use. They must be the same string, or `compose up` creates a second project beside the running one. When they differ, the report says so and the import skips that app until the admin renames one of them.
 7. Register each `appstore =` URL from `/etc/casaos/app-management.conf`.
@@ -484,7 +484,7 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/hearthd/src/adopt.rs`, `main.rs` (`--import-casaos`, `--apply`, `--adopt-in-place`).
 
-**Contract.** As the migration section. Exit code 0 when the report is clean, 1 when any app was skipped. Adoption talks to the engine that already has the containers. A CasaOS install is dockerd, so `--import-casaos` uses the Docker Engine socket, not Kiri, unless the admin passes the socket those containers are actually on. Container ids and Compose project names do not exist on the other engine. Moving an adopted app onto Kiri is a separate command, not this one: it pulls the images there, runs `compose up` on Kiri, and leaves the dockerd project stopped. It is not implied by import. The report also stats `/DATA/AppData/<id>` and says when its uid is not the uid of `--data` (decision 5). It does not `chown`. CasaOS files are often owned by uid 1000 (`common/constants.go` `DefaultPUID`), which may not be the owner of Hearth's data directory.
+**Contract.** As the migration section. CasaOS's `store_app_id` is the compose project name, so it maps to the stack `id`, not to `store_id`. `store_id` stays `x-casaos.id`. Exit code 0 when the report is clean, 1 when any app was skipped. Adoption talks to the engine that already has the containers. A CasaOS install is dockerd, so `--import-casaos` uses the Docker Engine socket, not Kiri, unless the admin passes the socket those containers are actually on. Container ids and Compose project names do not exist on the other engine. Moving an adopted app onto Kiri is a separate command, not this one: it pulls the images there, runs `compose up` on Kiri, and leaves the dockerd project stopped. It is not implied by import. The report also stats `/DATA/AppData/<id>` and says when its uid is not the uid of `--data` (decision 5). It does not `chown`. CasaOS files are often owned by uid 1000 (`common/constants.go` `DefaultPUID`), which may not be the owner of Hearth's data directory.
 
 **Reuse.** `Meta::parse`, `valid_id`, phase 3's bind check.
 

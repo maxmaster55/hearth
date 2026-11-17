@@ -28,9 +28,21 @@ fn entry_id(folder: &str) -> Option<String> {
 }
 
 struct Entry {
+    /// Compose `name` when it is a legal id, otherwise the folder id.
     id: String,
-    file: PathBuf,
+    /// The folder id when an older Hearth would have installed under it
+    /// and that name differs from `id`.
+    legacy_id: Option<String>,
     meta: Meta,
+    text: String,
+}
+
+/// One catalog app, found by its install id or by the older folder id.
+pub struct CatalogEntry {
+    pub id: String,
+    pub legacy_id: Option<String>,
+    pub meta: Meta,
+    pub text: String,
 }
 
 fn entries(catalog: &Path) -> Vec<Entry> {
@@ -54,26 +66,45 @@ fn entries(catalog: &Path) -> Vec<Entry> {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         // The compose project name is the install id. The folder is only
         // the fallback, which is what a file with no legal `name` still needs.
-        let Some(id) = apps::project_name(&text).or_else(|| entry_id(&folder)) else {
+        let folder_id = entry_id(&folder);
+        let Some(id) = apps::project_name(&text).or(folder_id.clone()) else {
             continue;
         };
         if !seen.insert(id.clone()) {
             continue;
         }
+        let legacy_id = folder_id.filter(|folder| folder != &id);
         out.push(Entry {
             id,
-            file,
+            legacy_id,
             meta: Meta::parse(&text),
+            text,
         });
     }
     out
 }
 
+/// The stack this catalog row belongs to. An older install keeps its folder
+/// name, so the row points at that stack instead of offering a second one.
+fn published_id(entry: &Entry, installed: &[String]) -> String {
+    if installed.iter().any(|have| have == &entry.id) {
+        return entry.id.clone();
+    }
+    if let Some(legacy) = &entry.legacy_id {
+        if installed.iter().any(|have| have == legacy) {
+            return legacy.clone();
+        }
+    }
+    entry.id.clone()
+}
+
 fn to_store_app(entry: Entry, installed: &[String]) -> StoreApp {
-    let Entry { id, meta, .. } = entry;
+    let id = published_id(&entry, installed);
+    let installed_here = installed.iter().any(|have| have == &id);
+    let Entry { meta, .. } = entry;
     let unavailable = meta.unavailable_reason().unwrap_or_default();
-    let scheme = meta.open_scheme().to_owned();
-    let index = meta.open_index().to_owned();
+    let scheme = meta.scheme.clone().unwrap_or_else(|| "http".into());
+    let index = meta.index.clone().unwrap_or_default();
     StoreApp {
         name: meta.title.unwrap_or_else(|| apps::display_name(&id)),
         tagline: meta.tagline.unwrap_or_default(),
@@ -85,14 +116,25 @@ fn to_store_app(entry: Entry, installed: &[String]) -> StoreApp {
         port: meta.port,
         scheme,
         index,
-        // A list that leaves this machine out stays visible, and is not
-        // marked installed.
-        installed: unavailable.is_empty() && installed.contains(&id),
+        installed: installed_here,
         store_id: meta.store_id,
         unavailable,
         tips: meta.tips.unwrap_or_default(),
         id,
     }
+}
+
+/// The catalog app whose install id or older folder id is `id`.
+pub fn entry(catalog: &Path, id: &str) -> Option<CatalogEntry> {
+    entries(catalog)
+        .into_iter()
+        .find(|entry| entry.id == id || entry.legacy_id.as_deref() == Some(id))
+        .map(|entry| CatalogEntry {
+            id: entry.id,
+            legacy_id: entry.legacy_id,
+            meta: entry.meta,
+            text: entry.text,
+        })
 }
 
 pub fn list(catalog: &Path, installed: &[String]) -> Vec<StoreApp> {
@@ -104,23 +146,9 @@ pub fn list(catalog: &Path, installed: &[String]) -> Vec<StoreApp> {
     list
 }
 
-/// Why `id` cannot be installed on this machine.
-pub fn unavailable(catalog: &Path, id: &str) -> Option<String> {
-    let reason = entries(catalog)
-        .into_iter()
-        .find(|entry| entry.id == id)?
-        .meta
-        .unavailable_reason()?;
-    Some(reason)
-}
-
 /// The compose text of one catalog entry.
 pub fn compose(catalog: &Path, id: &str) -> Option<String> {
-    let file = entries(catalog)
-        .into_iter()
-        .find(|entry| entry.id == id)?
-        .file;
-    std::fs::read_to_string(file).ok()
+    entry(catalog, id).map(|found| found.text)
 }
 
 /// Checks that `text` is a compose file with at least one service, and
@@ -241,7 +269,22 @@ mod tests {
         );
         let text = compose(dir.path(), "syncthing").unwrap();
         assert!(text.contains("linuxserver/syncthing"));
-        assert!(compose(dir.path(), "notthename").is_none());
+        let legacy = entry(dir.path(), "notthename").unwrap();
+        assert_eq!(legacy.id, "syncthing");
+        assert_eq!(legacy.legacy_id.as_deref(), Some("notthename"));
+    }
+
+    #[test]
+    fn an_older_folder_install_is_the_same_app() {
+        let text = "name: syncthing\nservices:\n  web:\n    image: example/s\nx-casaos:\n  title: Syncthing\n  port_map: \"1\"\n";
+        let dir = scratch(&[("NotTheName", text)]);
+        let fresh = list(dir.path(), &[]);
+        assert_eq!(fresh[0].id, "syncthing");
+        assert!(!fresh[0].installed);
+        let kept = list(dir.path(), &["notthename".to_owned()]);
+        assert_eq!(kept[0].id, "notthename");
+        assert!(kept[0].installed);
+        assert_eq!(kept[0].name, "Syncthing");
     }
 
     #[test]
@@ -272,15 +315,27 @@ mod tests {
             "name: otherarch\nservices:\n  web:\n    image: example/other\nx-casaos:\n  id: com.example.other\n  title: Other\n  tagline: Wrong machine.\n  port_map: \"9\"\n  architectures:\n    - {other}\n"
         );
         let dir = scratch(&[("Elsewhere", &text)]);
+        let hidden = list(dir.path(), &[]);
+        assert_eq!(hidden.len(), 1);
+        assert!(!hidden[0].installed);
         let apps = list(dir.path(), &["otherarch".to_owned()]);
         assert_eq!(apps.len(), 1);
         let app = &apps[0];
-        assert!(!app.installed);
+        assert!(app.installed);
         assert_eq!(app.store_id.as_deref(), Some("com.example.other"));
-        assert!(app.unavailable.contains(host), "{}", app.unavailable);
+        assert!(
+            app.unavailable.contains(host.as_str()),
+            "{}",
+            app.unavailable
+        );
         assert!(app.unavailable.contains(other), "{}", app.unavailable);
+        assert_eq!(app.unavailable, hidden[0].unavailable);
         assert_eq!(
-            unavailable(dir.path(), "otherarch").as_deref(),
+            entry(dir.path(), "otherarch")
+                .unwrap()
+                .meta
+                .unavailable_reason()
+                .as_deref(),
             Some(app.unavailable.as_str())
         );
     }

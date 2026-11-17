@@ -97,6 +97,13 @@ light or dark setting.
 | `--files DIR` | off | File browser confined to `DIR` |
 | `--allow-power` | off | Restart and shut down from the UI |
 
+A new install uses the compose file's `name` as the stack folder, the Compose
+project name, and `AppID`. An app installed by an older Hearth used the
+catalog folder name instead. When those differ, the store still shows that
+app as installed and will not install it again, so a second copy is not
+started. The existing folder stays where it is: renaming it would change
+the Compose project.
+
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's
 whole folder, taken while it is stopped; to restore one, remove the app

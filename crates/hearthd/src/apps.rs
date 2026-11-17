@@ -56,6 +56,7 @@ pub struct Meta {
     pub description: Option<String>,
     pub icon: Option<String>,
     pub category: Option<String>,
+    /// Web UI port from `port_map`. Empty or missing hides the Open link.
     pub port: Option<u16>,
     /// `x-casaos.id`, the store's stable key. Not the install id.
     pub store_id: Option<String>,
@@ -63,25 +64,20 @@ pub struct Meta {
     pub main: Option<String>,
     /// Path appended when opening the app. Missing means the port alone.
     pub index: Option<String>,
-    /// `http` or `https`. Missing means http.
+    /// `http` or `https`. Missing means http. A `hostname` in `x-casaos` is
+    /// ignored: the link uses the machine the page was opened on.
     pub scheme: Option<String>,
-    /// CPU architectures the app runs on. Empty means every architecture.
+    /// CPU architectures the app runs on. Empty, including an explicit
+    /// `architectures: []`, means every architecture. CasaOS hides that app.
     pub architectures: Vec<String>,
     pub version: Option<String>,
-    /// Guidance shown before install.
+    /// Guidance shown before install, as plain text.
     pub tips: Option<String>,
 }
 
 /// The architecture name CasaOS lists for this machine (`amd64`, `arm64`, …).
-pub fn host_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "arm" => "arm",
-        "x86" | "i686" => "386",
-        "powerpc64" => "ppc64le",
-        other => other,
-    }
+pub fn host_arch() -> String {
+    canon_arch(std::env::consts::ARCH).unwrap_or_else(|| std::env::consts::ARCH.to_owned())
 }
 
 /// The compose project `name`, when it is a legal install id.
@@ -92,20 +88,10 @@ pub fn project_name(compose: &str) -> Option<String> {
 }
 
 impl Meta {
-    /// `http` when the file does not name a scheme.
-    pub fn open_scheme(&self) -> &str {
-        self.scheme.as_deref().unwrap_or("http")
-    }
-
-    /// The path appended to the open URL, or nothing.
-    pub fn open_index(&self) -> &str {
-        self.index.as_deref().unwrap_or("")
-    }
-
     /// Why this app cannot be installed here, when its architecture list
     /// leaves this machine out. An empty list means it runs everywhere.
     pub fn unavailable_reason(&self) -> Option<String> {
-        self.reason_for(host_arch())
+        self.reason_for(&host_arch())
     }
 
     fn reason_for(&self, host: &str) -> Option<String> {
@@ -126,11 +112,17 @@ impl Meta {
         }
         #[derive(Deserialize)]
         struct Block {
+            #[serde(default, deserialize_with = "lossy")]
             title: Option<Text>,
+            #[serde(default, deserialize_with = "lossy")]
             tagline: Option<Text>,
+            #[serde(default, deserialize_with = "lossy")]
             description: Option<Text>,
+            #[serde(default, deserialize_with = "lossy")]
             icon: Option<String>,
+            #[serde(default, deserialize_with = "lossy")]
             category: Option<String>,
+            #[serde(default)]
             port_map: Option<serde_yaml_ng::Value>,
             #[serde(default, deserialize_with = "lossy")]
             id: String,
@@ -140,11 +132,11 @@ impl Meta {
             index: String,
             #[serde(default, deserialize_with = "lossy")]
             scheme: String,
-            #[serde(default, deserialize_with = "lossy")]
-            architectures: Vec<String>,
+            #[serde(default)]
+            architectures: Option<serde_yaml_ng::Value>,
             #[serde(default, deserialize_with = "lossy")]
             version: String,
-            #[serde(default, deserialize_with = "lossy")]
+            #[serde(default)]
             tips: Option<serde_yaml_ng::Value>,
         }
         let Some(block) = serde_yaml_ng::from_str::<File>(compose)
@@ -171,7 +163,7 @@ impl Meta {
             main: clean_main(&block.main),
             index: open_index(&block.index).map(str::to_owned),
             scheme: open_scheme(&block.scheme).map(str::to_owned),
-            architectures: canon_arches(&block.architectures),
+            architectures: read_arches(block.architectures),
             version: clean_version(&block.version),
             tips: block.tips.as_ref().and_then(tips_of),
         }
@@ -252,9 +244,34 @@ fn canon_arch(raw: &str) -> Option<String> {
         "aarch64" => "arm64".into(),
         "armhf" | "armv7" | "arm/v7" | "arm32" => "arm".into(),
         "i386" | "i686" | "x86" => "386".into(),
-        "powerpc64" => "ppc64le".into(),
+        // Little-endian only. `powerpc64` is the big-endian machine.
+        "powerpc64le" => "ppc64le".into(),
         other => other.to_owned(),
     })
+}
+
+/// One architecture token. A number such as an unquoted `386` is kept.
+/// Anything that is not a string or a number is dropped.
+fn arch_token(value: &serde_yaml_ng::Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned());
+    }
+    value
+        .as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| value.as_u64().map(|n| n.to_string()))
+}
+
+/// A list, or one bare string or number. Bad entries are skipped; the rest stay.
+fn read_arches(value: Option<serde_yaml_ng::Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let raw: Vec<String> = match value.as_sequence() {
+        Some(items) => items.iter().filter_map(arch_token).collect(),
+        None => arch_token(&value).into_iter().collect(),
+    };
+    canon_arches(&raw)
 }
 
 fn canon_arches(list: &[String]) -> Vec<String> {
@@ -384,8 +401,8 @@ pub fn assemble(
                         cpu: sum.cpu + u.cpu,
                         mem: sum.mem + u.mem,
                     });
-            let scheme = meta.open_scheme().to_owned();
-            let index = meta.open_index().to_owned();
+            let scheme = meta.scheme.clone().unwrap_or_else(|| "http".into());
+            let index = meta.index.clone().unwrap_or_default();
             App {
                 name: meta.title.unwrap_or_else(|| display_name(&id)),
                 category: meta.category.unwrap_or_else(|| category(&hint).to_owned()),
@@ -694,13 +711,14 @@ mod tests {
         assert_eq!(meta.main.as_deref(), Some("syncthing"));
         assert_eq!(meta.index.as_deref(), Some("/"));
         assert_eq!(meta.scheme, None);
-        assert_eq!(meta.open_scheme(), "http");
         assert_eq!(meta.port, Some(8384));
         assert_eq!(meta.architectures, ["amd64", "arm", "arm64"]);
         assert_eq!(meta.version, None);
         assert_eq!(meta.tips, None);
-        let fits = meta.architectures.iter().any(|arch| arch == host_arch());
+        let host = host_arch();
+        let fits = meta.architectures.iter().any(|arch| arch == &host);
         assert_eq!(meta.unavailable_reason().is_none(), fits);
+        assert_eq!(host, canon_arch(std::env::consts::ARCH).unwrap());
     }
 
     #[test]
@@ -733,17 +751,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unquoted_architecture_number_stays_in_the_list() {
+        let meta =
+            Meta::parse("x-casaos:\n  architectures:\n    - arm64\n    - 386\n    - {bad: true}\n");
+        assert_eq!(meta.architectures, ["arm64", "386"]);
+        let one = Meta::parse("x-casaos:\n  architectures: arm64\n");
+        assert_eq!(one.architectures, ["arm64"]);
+        assert!(Meta::parse("x-casaos:\n  architectures: []\n")
+            .architectures
+            .is_empty());
+    }
+
+    #[test]
+    fn powerpc64_is_not_treated_as_little_endian() {
+        assert_eq!(canon_arch("powerpc64").as_deref(), Some("powerpc64"));
+        assert_eq!(canon_arch("powerpc64le").as_deref(), Some("ppc64le"));
+        assert_eq!(canon_arch("ppc64le").as_deref(), Some("ppc64le"));
+    }
+
+    #[test]
     fn a_bad_open_field_does_not_drop_the_rest() {
         let meta = Meta::parse(
-            "x-casaos:\n  title: Plain\n  id: ../x\n  scheme: javascript\n  index: //evil.example\n  port_map: \"80\"\n  architectures: nope\n  tips: {}\n  main: \"has space\"\n",
+            "x-casaos:\n  title: Plain\n  tagline: 3\n  icon: 4\n  category: []\n  id: ../x\n  scheme: javascript\n  index: //evil.example\n  port_map: \"80\"\n  architectures: nope\n  tips: {}\n  main: \"has space\"\n",
         );
         assert_eq!(meta.title.as_deref(), Some("Plain"));
+        assert_eq!(meta.tagline, None);
+        assert_eq!(meta.icon, None);
+        assert_eq!(meta.category, None);
         assert_eq!(meta.port, Some(80));
         assert_eq!(meta.store_id, None);
         assert_eq!(meta.scheme, None);
         assert_eq!(meta.index, None);
         assert_eq!(meta.main, None);
-        assert!(meta.architectures.is_empty());
+        // A bare string is one architecture, not a reason to drop the list.
+        assert_eq!(meta.architectures, ["nope"]);
         assert_eq!(meta.tips, None);
     }
 

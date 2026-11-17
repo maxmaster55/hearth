@@ -335,7 +335,7 @@ def catalog_identity(hearthd):
                 "  architectures:\n"
                 f"    - {other}\n"
             )
-        with demo_hearthd(hearthd, tmp, os.environ.copy(), "Docker API", catalog_dir=os.path.join(tmp, "catalog")) as (port, _, _):
+        with demo_hearthd(hearthd, tmp, os.environ.copy(), "Docker API", catalog_dir=os.path.join(tmp, "catalog")) as (port, data, _):
             deadline = time.time() + 8
             while time.time() < deadline:
                 try:
@@ -379,6 +379,20 @@ def catalog_identity(hearthd):
             app = installed and installed["exampleapp"]
             check("the installed app opens with its scheme and index",
                   state == "done" and app and open_url(app) == "https://box:8443/admin", app)
+            legacy = os.path.join(data, "demo", "stacks", "notthename")
+            os.makedirs(legacy, exist_ok=True)
+            with open(os.path.join(legacy, "compose.yaml"), "w") as handle:
+                handle.write("name: syncthing\nservices:\n  web:\n    image: linuxserver/syncthing:1\n")
+            ws.send({"type": "store"})
+            store = ws.of("store")
+            catalog = {a["id"]: a for a in store["apps"]} if store else {}
+            row = catalog.get("notthename") or {}
+            check("an older folder install is the same app",
+                  "syncthing" not in catalog and row.get("installed") and row.get("name") == "Syncthing", row)
+            ws.send({"type": "install", "id": "syncthing", "compose": "services:\n  web:\n    image: linuxserver/syncthing:1\n"})
+            error = ws.of("error")
+            check("installing it again under the compose name is refused",
+                  error and "notthename" in error["text"] and "second copy" in error["text"], error)
             ws.sock.close()
 
 

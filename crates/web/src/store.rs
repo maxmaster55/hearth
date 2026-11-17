@@ -63,13 +63,18 @@ impl Ui {
             if self.store.filter != "All" && app.category != self.store.filter {
                 continue;
             }
-            let action = if !app.unavailable.is_empty() {
-                format!("<p>{}</p>", dom::esc(&app.unavailable))
-            } else if app.installed {
+            let installed = if app.installed {
                 format!(
                     r##"<a class="more" href="#app/{}">Installed</a>"##,
                     dom::esc(&app.id)
                 )
+            } else {
+                String::new()
+            };
+            let action = if !app.unavailable.is_empty() {
+                format!("{installed}<p>{}</p>", dom::esc(&app.unavailable))
+            } else if app.installed {
+                installed
             } else {
                 format!(
                     r#"<button class="primary small" data-install="{}" type="button">Install</button>"#,
