@@ -196,10 +196,13 @@ def engine_down_is_reported(hearthd):
         deadline = time.time() + 8
         while time.time() < deadline and "Docker is not answering" not in text:
             time.sleep(0.1)
-            log.flush()
             text = open(log_path).read()
         server.terminate()
-        server.wait(timeout=5)
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
         log.close()
         check("a down engine is reported", "Docker is not answering" in text and "Cannot connect to the Docker daemon" in text, text[-500:])
 

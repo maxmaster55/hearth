@@ -16,7 +16,6 @@ mod term;
 mod ws;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -348,16 +347,13 @@ async fn main() {
         );
     }
     match docker.api_version().await {
-        Ok(api) => {
-            eprintln!("hearthd: Docker API {api}.");
-            let _ = std::io::stderr().flush();
-        }
-        Err(reason) => {
-            eprintln!(
-                "hearthd: Docker is not answering ({reason}). The app list stays empty until it does; --demo simulates it."
-            );
-            let _ = std::io::stderr().flush();
-        }
+        Ok(api) => eprintln!("hearthd: Docker API {api}."),
+        // Too old is its own sentence. Anything else is a daemon that is
+        // not there yet; the app poll keeps asking, and says this once.
+        Err(reason) if reason.starts_with("Docker API ") => eprintln!("hearthd: {reason}"),
+        Err(reason) => eprintln!(
+            "hearthd: Docker is not answering ({reason}). The app list stays empty until it does; --demo simulates it."
+        ),
     }
 
     let (snapshot, _) = watch::channel(Snapshot::default());

@@ -240,6 +240,9 @@ fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
     let mut rendered = String::new();
     let mut rest = format;
     while let Some(start) = rest.find("{{") {
+        if rest[..start].contains("}}") {
+            return Err(stray_closer());
+        }
         rendered.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let Some(end) = after.find("}}") else {
@@ -249,29 +252,56 @@ fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
             ));
         };
         let field = after[..end].trim();
-        let value = match field {
-            ".Server.APIVersion" | ".Server.ApiVersion" | ".Client.APIVersion"
-            | ".Client.ApiVersion" => API_VERSION,
-            ".Server.Version" | ".Client.Version" => ENGINE_VERSION,
-            other => {
-                let name = other
-                    .trim_start_matches('.')
-                    .split('.')
-                    .next()
-                    .unwrap_or(other);
-                return Err((
-                    1,
-                    format!(
-                        "template: version:1:2: executing \"version\" at <{other}>: can't evaluate field {name} in type system.versionInfo"
-                    ),
-                ));
-            }
-        };
-        rendered.push_str(value);
+        rendered.push_str(version_field(field)?);
         rest = &after[end + 2..];
+    }
+    if rest.contains("}}") {
+        return Err(stray_closer());
     }
     rendered.push_str(rest);
     Ok(rendered)
+}
+
+fn stray_closer() -> (i32, String) {
+    (
+        64,
+        "template parsing error: template: version:1: unexpected \"}}\" in operand".into(),
+    )
+}
+
+/// One `.Server.APIVersion`-style field. `ApiVersion` is not a field; the
+/// template name is `APIVersion`. The error names the segment that failed,
+/// so `.Server.Nope` reports `Nope`, not `Server`.
+fn version_field(field: &str) -> Result<&'static str, (i32, String)> {
+    let segments: Vec<&str> = field
+        .trim()
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let fail = |segment: &str, ty: &str| {
+        (
+            1,
+            format!(
+                "template: version:1:2: executing \"version\" at <{field}>: can't evaluate field {segment} in type {ty}"
+            ),
+        )
+    };
+    let (root, rest) = match segments.split_first() {
+        Some((root, rest)) => (*root, rest),
+        None => return Err(fail(field, "system.versionInfo")),
+    };
+    let parent = match root {
+        "Server" => "*system.serverVersion",
+        "Client" => "*system.clientVersion",
+        _ => return Err(fail(root, "system.versionInfo")),
+    };
+    match rest {
+        ["APIVersion"] => Ok(API_VERSION),
+        ["Version"] => Ok(ENGINE_VERSION),
+        [segment, ..] => Err(fail(segment, parent)),
+        [] => Err(fail(root, "system.versionInfo")),
+    }
 }
 
 /// The value after `flag` in `args`.
@@ -607,8 +637,16 @@ mod tests {
         assert!(message.contains("at <.Nope>"));
         assert!(message.contains("can't evaluate field Nope"));
         assert!(message.contains("system.versionInfo"));
+        let (code, message) = version_output(Some("{{.Server.ApiVersion}}")).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("can't evaluate field ApiVersion"));
+        assert!(message.contains("*system.serverVersion"));
+        assert!(!message.contains("field Server"));
         let (code, message) = version_output(Some("{{.Server.APIVersion")).unwrap_err();
         assert_eq!(code, 64);
         assert!(message.starts_with("template parsing error"));
+        let (code, message) = version_output(Some("}}")).unwrap_err();
+        assert_eq!(code, 64);
+        assert!(message.contains("unexpected \"}}\""));
     }
 }

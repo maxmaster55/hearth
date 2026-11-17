@@ -109,7 +109,12 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 path: path.display().to_string(),
             }])
         }
-        ClientMsg::Install { id, compose } => install(shared, id, compose),
+        ClientMsg::Install { id, compose } => {
+            // Same check as the app list: a daemon that is down or too old
+            // does not get a compose file written for it.
+            shared.docker.api_version().await?;
+            install(shared, id, compose)
+        }
         ClientMsg::SaveCompose { id, text } => save_compose(shared, id, text),
         ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
         ClientMsg::Backup { id } => backup(shared, id),

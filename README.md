@@ -212,8 +212,8 @@ python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
 
 `check-docker.py` installs, starts, stops, reads logs, checks for updates,
 backs up and removes a small app on a real engine (container inspect, stats,
-`logs --follow`, and a host-network app). It skips when that engine is not
-answering; `--require` makes the skip a failure. The same script with
+`logs --follow`, and a host-network app). It skips only when that engine
+is absent; `--require` makes the skip a failure. The same script with
 `--docker-host unix:///run/kiri/docker.sock` is the Kiri run. With
 `busybox:1.36` the update check only shows that a current image stays
 unmarked.

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use hearth_proto::{Mount, PortMap};
 use serde::Deserialize;
@@ -18,6 +19,10 @@ pub struct Docker {
     bin: PathBuf,
     /// Extra environment for every command; `fake-docker` finds its state here.
     env: Vec<(String, String)>,
+    /// Set once the engine has answered with a new enough API. Empty means
+    /// the last look failed, so the next call looks again: the same retry as
+    /// a daemon that is not answering yet.
+    ready: Arc<Mutex<Option<String>>>,
 }
 
 /// One container, as `docker inspect` describes it.
@@ -57,7 +62,11 @@ pub struct Usage {
 
 impl Docker {
     pub fn new(bin: PathBuf, env: Vec<(String, String)>) -> Docker {
-        Docker { bin, env }
+        Docker {
+            bin,
+            env,
+            ready: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn bin(&self) -> &Path {
@@ -100,11 +109,15 @@ impl Docker {
         }
     }
 
-    /// The API version the engine reported, when it is new enough to drive.
+    /// The API version, when the engine is new enough to drive.
     ///
-    /// `docker version` succeeding is not enough: the template has to come
-    /// back as a version, and that version has to clear [`MIN_API_VERSION`].
+    /// A failed look is not remembered, so the next call tries again. That is
+    /// how an engine that was down, or too old, starts working without a
+    /// restart of Hearth. A version that already cleared the floor is kept.
     pub async fn api_version(&self) -> Result<String, String> {
+        if let Some(api) = self.ready.lock().unwrap().clone() {
+            return Ok(api);
+        }
         let text = self
             .run(&["version", "--format", "{{.Server.APIVersion}}"])
             .await?;
@@ -113,13 +126,18 @@ impl Docker {
             return Err("the engine returned an empty API version".into());
         }
         if !api_at_least(api, MIN_API_VERSION) {
-            return Err(format!("Docker API {api} is older than {MIN_API_VERSION}"));
+            return Err(format!(
+                "Docker API {api} is older than {MIN_API_VERSION}; Hearth needs {MIN_API_VERSION}"
+            ));
         }
-        Ok(api.to_owned())
+        let api = api.to_owned();
+        *self.ready.lock().unwrap() = Some(api.clone());
+        Ok(api)
     }
 
     /// Every container, running or not.
     pub async fn containers(&self) -> Result<Vec<Inspected>, String> {
+        self.api_version().await?;
         let ids = self.run(&["ps", "--all", "--quiet", "--no-trunc"]).await?;
         let ids: Vec<&str> = ids.split_whitespace().collect();
         if ids.is_empty() {
@@ -399,14 +417,14 @@ fn convert(raw: RawContainer) -> Inspected {
 
 /// Oldest Engine API Hearth will drive (`Server.APIVersion`).
 ///
-/// Docker Engine 29.10.0 reports API 1.57 and `MinAPIVersion` 1.40, so that
-/// daemon still accepts a client speaking 1.40. Kiri 0.2.1 answers API 1.47.
-/// The floor is 1.40, the line Docker 29 draws, which both engines clear.
-/// 1.44 was only a guess made before measuring `MinAPIVersion`.
-/// `check-docker.py` reads this constant rather than keeping a second copy.
-pub const MIN_API_VERSION: &str = "1.40";
+/// Docker 20.10 is API 1.41. The installer refuses anything older (phase 13,
+/// the same line CasaOS draws), and 1.41 is where the inspect, stats, and
+/// compose output Hearth reads settled into the shape it parses. Kiri 0.2.1
+/// answers 1.47, so it clears the floor.
+pub const MIN_API_VERSION: &str = "1.41";
 
-/// `got` is at least `min`. Both are `major.minor`. `1.9` is older than `1.40`.
+/// `got` is at least `min`. Both are `major.minor`, compared as numbers,
+/// so `1.100` is newer than `1.47`.
 fn api_at_least(got: &str, min: &str) -> bool {
     fn parts(version: &str) -> Option<(u64, u64)> {
         let (major, minor) = version.split_once('.')?;
@@ -558,10 +576,11 @@ mod tests {
     #[test]
     fn api_versions_compare_numerically() {
         assert!(api_at_least("1.47", MIN_API_VERSION));
-        assert!(api_at_least("1.40", "1.40"));
+        assert!(api_at_least("1.41", "1.41"));
+        assert!(api_at_least("1.100", "1.47"));
         assert!(api_at_least("1.57", "1.47"));
-        assert!(!api_at_least("1.39", "1.40"));
-        assert!(!api_at_least("1.9", "1.40"));
-        assert!(!api_at_least("nope", "1.40"));
+        assert!(!api_at_least("1.40", MIN_API_VERSION));
+        assert!(!api_at_least("1.9", "1.41"));
+        assert!(!api_at_least("nope", "1.41"));
     }
 }

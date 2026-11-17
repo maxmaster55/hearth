@@ -48,7 +48,9 @@ _spec.loader.exec_module(base)
 IMAGE = "busybox:1.36"
 # `docker logs --timestamps` puts this in front of every line. hearthd forwards it.
 STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
-# Sampling slack. A KiB value read as decimal kB is further away than this.
+# Sampling slack between hearthd's poll and ours. It must stay below the
+# KiB-vs-kB gap (about 14 KiB at 600 KiB), or reading a binary unit as a
+# decimal one would still pass.
 MEM_SLACK = 4 * 1024
 
 
@@ -109,26 +111,6 @@ def unreachable(err):
         "network is unreachable",
         "no route to host",
     ))
-
-
-def min_api():
-    """The floor in `docker.rs`, so the script and the server share one number."""
-    path = os.path.join(ROOT, "crates/hearthd/src/docker.rs")
-    text = open(path).read()
-    found = re.search(r'pub const MIN_API_VERSION: &str = "([0-9]+\.[0-9]+)"', text)
-    if not found:
-        sys.exit(f"check-docker: {path} has no MIN_API_VERSION")
-    return found.group(1)
-
-
-def api_at_least(got, minimum):
-    try:
-        def parts(value):
-            major, minor = value.split(".", 1)
-            return int(major), int(minor)
-        return parts(got) >= parts(minimum)
-    except (ValueError, AttributeError):
-        return False
 
 
 def bridge_compose(app_id, port):
@@ -314,12 +296,11 @@ def main():
         base.check("engine answers", False, err)
         sys.exit(1)
     api, _, server = probed.stdout.strip().partition(" ")
-    minimum = min_api()
-    if not api or not api_at_least(api, minimum):
-        detail = f"API {api!r} is below {minimum}" if api else "empty API version"
-        base.check("engine answers", False, detail)
+    if not api:
+        base.check("engine answers", False, "empty API version")
         sys.exit(1)
-    base.check("engine answers", True, f"{args.docker_host} server {server or '?'} api {api} (minimum {minimum})")
+    # hearthd logs this line only after the API clears its own floor.
+    base.check("engine answers", True, f"{args.docker_host} server {server or '?'} api {api}")
 
     app_id = f"hearthcheck-{os.getpid()}"
     host_id = f"{app_id}-host"
