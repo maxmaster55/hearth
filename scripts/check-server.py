@@ -12,6 +12,7 @@ line per check and exits non-zero if any fails. Needs only python3.
 
 import argparse
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -120,7 +121,17 @@ class Socket:
         return self.wait(lambda m: m["type"] == kind, timeout)
 
     def apps(self, want, timeout=12.0):
-        """The app list of the first snapshot for which `want(apps by id)` is true."""
+        """The app list of the newest snapshot for which `want(apps by id)` is true.
+
+        A snapshot already read is kept when it matches. Dropping every one
+        and waiting for a later list misses a value that will not change again.
+        """
+        snaps = [m for m in self.pending if m["type"] == "snapshot"]
+        if snaps:
+            apps = {a["id"]: a for a in snaps[-1]["apps"]}
+            if want(apps):
+                self.pending = [m for m in self.pending if m["type"] != "snapshot"]
+                return apps
         self.pending = [m for m in self.pending if m["type"] != "snapshot"]
         found = self.wait(lambda m: m["type"] == "snapshot" and want({a["id"]: a for a in m["apps"]}), timeout)
         return {a["id"]: a for a in found["apps"]} if found else None
@@ -163,10 +174,95 @@ def request(port, method, path, body=None, cookie=None, headers=None):
     return response.status, parsed, response.getheader("Set-Cookie")
 
 
-def free_port():
+def free_port(host="127.0.0.1"):
+    """An unused TCP port on `host`. The HTTP checks use the loopback; a
+    published container port has to be free on every interface."""
     with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
+        s.bind((host, 0))
         return s.getsockname()[1]
+
+
+@contextlib.contextmanager
+def demo_hearthd(hearthd, tmp, env, needle, catalog=False):
+    """Start `hearthd --demo`, wait until `needle` shows up in its log, and
+    stop it afterwards. Yields the port, data directory, and log path."""
+    port = free_port()
+    data = os.path.join(tmp, "data")
+    log_path = os.path.join(tmp, "hearthd.log")
+    log = open(log_path, "w")
+    command = [hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web")]
+    if catalog:
+        command += ["--catalog", os.path.join(ROOT, "catalog")]
+    command += ["--data", data]
+    server = subprocess.Popen(command, stderr=log, env=env)
+    try:
+        text = ""
+        deadline = time.time() + 8
+        while time.time() < deadline and needle not in text:
+            time.sleep(0.1)
+            text = open(log_path).read()
+        yield port, data, log_path
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+        log.close()
+
+
+def engine_down_is_reported(hearthd):
+    """`FAKE_DOCKER_DOWN=1` is a daemon that is not there. hearthd says so."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = os.environ.copy()
+        env["FAKE_DOCKER_DOWN"] = "1"
+        with demo_hearthd(hearthd, tmp, env, "Docker is not answering") as (_, _, log_path):
+            text = open(log_path).read()
+            check("a down engine is reported",
+                  "Docker is not answering" in text and "Cannot connect to the Docker daemon" in text,
+                  text[-500:])
+
+
+def engine_too_old_then_recovers(hearthd):
+    """An API below 1.41 lists nothing and refuses changes, then the poll
+    picks up a newer version without restarting hearthd."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = os.environ.copy()
+        env["FAKE_DOCKER_API"] = "1.40"
+        with demo_hearthd(hearthd, tmp, env, "too old", catalog=True) as (port, data, log_path):
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            status, _, set_cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
+            cookie = (set_cookie or "").split(";")[0]
+            check("an old engine still accepts a login", status == 200 and cookie.startswith("hearth_session="), status)
+            ws = Socket(port, cookie)
+            ws.of("hello")
+            apps = ws.apps(lambda a: len(a) == 0, 5)
+            check("an old engine lists no apps", apps == {})
+            ws.send({"type": "install", "id": "uptimekuma", "compose": "services:\n  web:\n    image: busybox\n"})
+            error = ws.of("error")
+            check("install is refused while the engine is too old",
+                  error and "nothing was installed" in error["text"] and "1.41" in error["text"], error)
+            ws.send({"type": "save_compose", "id": "uptimekuma", "text": "services:\n  web:\n    image: busybox\n"})
+            error = ws.of("error")
+            check("saving is refused while the engine is too old",
+                  error and "nothing was saved" in error["text"] and "too old" in error["text"], error)
+            api_file = os.path.join(data, "demo", "docker", "api")
+            os.makedirs(os.path.dirname(api_file), exist_ok=True)
+            with open(api_file, "w") as handle:
+                handle.write("1.47\n")
+            recovered = ws.apps(lambda a: "jellyfin" in a, 12)
+            check("the app list recovers once the engine is new enough", recovered is not None and len(recovered) >= 8,
+                  recovered and sorted(recovered))
+            text = open(log_path).read()
+            check("an old engine is reported once", text.count("too old") == 1, text[-800:])
+            ws.sock.close()
 
 
 def main():
@@ -177,6 +273,8 @@ def main():
     if not os.path.exists(args.hearthd):
         sys.exit(f"check-server: {args.hearthd} is missing; run cargo build -p hearthd -p fake-docker")
 
+    engine_down_is_reported(args.hearthd)
+    engine_too_old_then_recovers(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")

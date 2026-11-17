@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use hearth_proto::{Mount, PortMap};
 use serde::Deserialize;
@@ -18,6 +19,10 @@ pub struct Docker {
     bin: PathBuf,
     /// Extra environment for every command; `fake-docker` finds its state here.
     env: Vec<(String, String)>,
+    /// Set once the engine has answered with a new enough API. Empty means
+    /// the last look failed, so the next call looks again: the same retry as
+    /// a daemon that is not answering yet.
+    ready: Arc<Mutex<Option<String>>>,
 }
 
 /// One container, as `docker inspect` describes it.
@@ -57,7 +62,11 @@ pub struct Usage {
 
 impl Docker {
     pub fn new(bin: PathBuf, env: Vec<(String, String)>) -> Docker {
-        Docker { bin, env }
+        Docker {
+            bin,
+            env,
+            ready: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn bin(&self) -> &Path {
@@ -100,14 +109,39 @@ impl Docker {
         }
     }
 
-    pub async fn available(&self) -> bool {
-        self.run(&["version", "--format", "{{.Server.Version}}"])
+    /// The API version, when the engine is new enough to drive.
+    ///
+    /// A version that cleared the floor is kept until this process exits, so
+    /// a later downgrade of the engine is not noticed. A failed look is not
+    /// remembered: the next call tries again, which is how an engine that was
+    /// down or too old starts working without restarting Hearth.
+    pub async fn api_version(&self) -> Result<String, Engine> {
+        if let Some(api) = self.ready.lock().unwrap().clone() {
+            return Ok(api);
+        }
+        let text = self
+            .run(&["version", "--format", "{{.Server.APIVersion}}"])
             .await
-            .is_ok()
+            .map_err(Engine::Down)?;
+        let api = text.trim();
+        if api.is_empty() {
+            return Err(Engine::Down(
+                "the engine returned an empty API version".into(),
+            ));
+        }
+        if !api_at_least(api, MIN_API_VERSION) {
+            return Err(Engine::TooOld {
+                api: api.to_owned(),
+            });
+        }
+        let api = api.to_owned();
+        *self.ready.lock().unwrap() = Some(api.clone());
+        Ok(api)
     }
 
     /// Every container, running or not.
     pub async fn containers(&self) -> Result<Vec<Inspected>, String> {
+        self.api_version().await.map_err(|err| err.to_string())?;
         let ids = self.run(&["ps", "--all", "--quiet", "--no-trunc"]).await?;
         let ids: Vec<&str> = ids.split_whitespace().collect();
         if ids.is_empty() {
@@ -385,6 +419,48 @@ fn convert(raw: RawContainer) -> Inspected {
     }
 }
 
+/// Oldest Engine API Hearth will drive (`Server.APIVersion`).
+///
+/// Docker 20.10 is API 1.41. The installer refuses anything older (phase 13,
+/// the same line CasaOS draws), and 1.41 is where the inspect, stats, and
+/// compose output Hearth reads settled into the shape it parses. Kiri 0.2.1
+/// answers 1.47, so it clears the floor.
+pub const MIN_API_VERSION: &str = "1.41";
+
+/// Why the engine cannot be driven right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// The daemon is not there, or did not answer. The string is its own words.
+    Down(String),
+    /// It answered, and the API is older than [`MIN_API_VERSION`].
+    TooOld { api: String },
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Engine::Down(reason) => f.write_str(reason),
+            Engine::TooOld { api } => write!(
+                f,
+                "Docker API {api} is too old; Hearth needs {MIN_API_VERSION} or newer."
+            ),
+        }
+    }
+}
+
+/// `got` is at least `min`. Both are `major.minor`, compared as numbers,
+/// so `1.100` is newer than `1.47`.
+fn api_at_least(got: &str, min: &str) -> bool {
+    fn parts(version: &str) -> Option<(u64, u64)> {
+        let (major, minor) = version.split_once('.')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    }
+    match (parts(got), parts(min)) {
+        (Some(got), Some(min)) => got >= min,
+        _ => false,
+    }
+}
+
 /// One line of `docker stats --format '{{json .}}'`.
 fn parse_stats_line(line: &str) -> Option<(String, Usage)> {
     #[derive(Deserialize)]
@@ -399,19 +475,26 @@ fn parse_stats_line(line: &str) -> Option<(String, Usage)> {
     let raw: Raw = serde_json::from_str(line).ok()?;
     let cpu = raw.cpu.trim_end_matches('%').trim().parse().unwrap_or(0.0);
     // "50.3MiB / 15.6GiB": the part before the slash is what is in use.
-    let mem = parse_size(raw.mem.split('/').next().unwrap_or(""));
+    // Memory is binary (KiB). An unknown unit, or "--", is not zero.
+    let mem = parse_size(raw.mem.split('/').next().unwrap_or(""))?;
     Some((raw.id, Usage { cpu, mem }))
 }
 
 /// "50.3MiB", "1.2GiB", "812kB" or "0B" as bytes.
-fn parse_size(text: &str) -> u64 {
+///
+/// `KiB`/`MiB`/`GiB` are binary and `kB`/`MB`/`GB` are decimal, which is how
+/// `docker stats` prints memory versus network and block IO. A unit this
+/// does not know, including `--`, is [`None`] so a container is left out of
+/// the sample instead of recorded as a made-up size.
+fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();
-    let split = text
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(text.len());
-    let number: f64 = text[..split].parse().unwrap_or(0.0);
+    let split = text.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+    if split == 0 {
+        return None;
+    }
+    let number: f64 = text[..split].parse().ok()?;
     let factor = match text[split..].trim() {
-        "B" | "" => 1.0,
+        "B" => 1.0,
         "kB" | "KB" => 1e3,
         "MB" => 1e6,
         "GB" => 1e9,
@@ -420,9 +503,9 @@ fn parse_size(text: &str) -> u64 {
         "MiB" => 1024.0 * 1024.0,
         "GiB" => 1024.0 * 1024.0 * 1024.0,
         "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        _ => 1.0,
+        _ => return None,
     };
-    (number * factor) as u64
+    Some((number * factor) as u64)
 }
 
 #[cfg(test)]
@@ -500,13 +583,29 @@ mod tests {
         assert_eq!(usage.cpu, 12.5);
         assert_eq!(usage.mem, (50.5 * 1024.0 * 1024.0) as u64);
         assert!(parse_stats_line("not json").is_none());
+        assert!(parse_stats_line(r#"{"ID":"x","CPUPerc":"0%","MemUsage":"-- / --"}"#).is_none());
     }
 
     #[test]
     fn sizes() {
-        assert_eq!(parse_size("0B"), 0);
-        assert_eq!(parse_size("812kB"), 812_000);
-        assert_eq!(parse_size(" 1.5GiB "), 1_610_612_736);
-        assert_eq!(parse_size("garbage"), 0);
+        assert_eq!(parse_size("0B"), Some(0));
+        assert_eq!(parse_size("812kB"), Some(812_000));
+        assert_eq!(parse_size("456KiB"), Some(456 * 1024));
+        assert_eq!(parse_size(" 1.5GiB "), Some(1_610_612_736));
+        assert_eq!(parse_size("garbage"), None);
+        assert_eq!(parse_size("--"), None);
+        assert_eq!(parse_size("1.5XB"), None);
+        assert_eq!(parse_size("12"), None);
+    }
+
+    #[test]
+    fn api_versions_compare_numerically() {
+        assert!(api_at_least("1.47", MIN_API_VERSION));
+        assert!(api_at_least("1.41", "1.41"));
+        assert!(api_at_least("1.100", "1.47"));
+        assert!(api_at_least("1.57", "1.47"));
+        assert!(!api_at_least("1.40", MIN_API_VERSION));
+        assert!(!api_at_least("1.9", "1.41"));
+        assert!(!api_at_least("nope", "1.41"));
     }
 }

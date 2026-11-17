@@ -55,6 +55,7 @@ impl Watch {
         let mut readers = JoinSet::new();
         let several = detail.containers.len() > 1;
         for container in &detail.containers {
+            // Logs and the terminal are covered because the app list stays empty while the engine is down or too old.
             let Ok(mut child) = shared.docker.follow_logs(&container.id, LOG_TAIL) else {
                 continue;
             };

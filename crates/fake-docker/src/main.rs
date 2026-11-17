@@ -202,13 +202,115 @@ fn inspect(c: &Container) -> Value {
 }
 
 fn fail(message: &str) -> ! {
+    fail_code(1, message)
+}
+
+fn fail_code(code: i32, message: &str) -> ! {
     eprintln!("{message}");
-    std::process::exit(1);
+    std::process::exit(code);
 }
 
 fn pause(ms: u64) {
     let _ = std::io::stdout().flush();
     std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Docker 27.2 speaks API 1.47. 27.0.0 would be 1.46, so the two stay paired.
+const ENGINE_VERSION: &str = "27.2.0";
+const API_VERSION: &str = "1.47";
+
+/// `FAKE_DOCKER_API`, or the file `$FAKE_DOCKER_STATE/api` when that exists,
+/// so a test can raise the reported version while Hearth is still running.
+fn reported_api() -> String {
+    if let Some(dir) = std::env::var_os("FAKE_DOCKER_STATE") {
+        if let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join("api")) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return text.to_owned();
+            }
+        }
+    }
+    std::env::var("FAKE_DOCKER_API").unwrap_or_else(|_| API_VERSION.to_owned())
+}
+
+/// `docker version --format` / `-f`, for the few templates Hearth asks.
+///
+/// This is not a Go template engine. It fills the fields above, prints
+/// `{{json .}}` as one object, and otherwise copies the failures Docker 29
+/// prints: an unclosed `{{` exits 64, and an unknown field exits 1 with
+/// `can't evaluate field … in type system.versionInfo`.
+fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
+    let Some(format) = format else {
+        return Ok(ENGINE_VERSION.to_owned());
+    };
+    let trimmed = format.trim();
+    if trimmed == "{{json .}}" || trimmed == "{{ json . }}" {
+        return Ok(serde_json::json!({
+            "Client": {"Version": ENGINE_VERSION, "ApiVersion": reported_api()},
+            "Server": {"Version": ENGINE_VERSION, "ApiVersion": reported_api()},
+        })
+        .to_string());
+    }
+    let mut rendered = String::new();
+    let mut rest = format;
+    while let Some(start) = rest.find("{{") {
+        rendered.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err((
+                64,
+                "template parsing error: template: version:1: unclosed action".into(),
+            ));
+        };
+        let field = after[..end].trim();
+        // Column of the field in the whole template. `start` is this `{{`
+        // inside `rest`; the field text begins at the first non-space after it.
+        let field_at =
+            format.len() - rest.len() + start + 2 + after.len() - after.trim_start().len();
+        rendered.push_str(&version_field(field, field_at)?);
+        rest = &after[end + 2..];
+    }
+    rendered.push_str(rest);
+    Ok(rendered)
+}
+
+/// One `.Server.APIVersion`-style field. `ApiVersion` is not a field; the
+/// template name is `APIVersion`. The error names the segment that failed
+/// (`.Server.Nope` reports `Nope`) and the column of the `.` before it,
+/// which is what Docker 29 prints (`1:2` for `{{.Nope}}`, `1:9` for
+/// `{{.Server.Nope}}`).
+fn version_field(field: &str, field_at: usize) -> Result<String, (i32, String)> {
+    let segments: Vec<&str> = field
+        .trim()
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let fail = |segment: &str, ty: &str| {
+        let column = field_at + field.rfind(&format!(".{segment}")).unwrap_or(0);
+        (
+            1,
+            format!(
+                "template: version:1:{column}: executing \"version\" at <{field}>: can't evaluate field {segment} in type {ty}"
+            ),
+        )
+    };
+    let (root, rest) = match segments.split_first() {
+        Some((root, rest)) => (*root, rest),
+        None => return Err(fail(field, "system.versionInfo")),
+    };
+    let parent = match root {
+        "Server" => "*system.serverVersion",
+        // No pointer star: that is how Docker prints the client type.
+        "Client" => "system.clientVersion",
+        _ => return Err(fail(root, "system.versionInfo")),
+    };
+    match rest {
+        ["APIVersion"] => Ok(reported_api()),
+        ["Version"] => Ok(ENGINE_VERSION.to_owned()),
+        [segment, ..] => Err(fail(segment, parent)),
+        [] => Err(fail(root, "system.versionInfo")),
+    }
 }
 
 /// The value after `flag` in `args`.
@@ -249,11 +351,21 @@ fn find<'a>(state: &'a mut State, reference: &str) -> &'a mut Container {
 }
 
 fn main() {
+    // A daemon that is not there fails every subcommand the same way.
+    if std::env::var("FAKE_DOCKER_DOWN").ok().as_deref() == Some("1") {
+        fail("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or_default();
     let mut state = load();
     match args.first().map(String::as_str) {
-        Some("version") => println!("27.0.0-fake"),
+        Some("version") => {
+            let format = option(rest, "--format").or_else(|| option(rest, "-f"));
+            match version_output(format) {
+                Ok(line) => println!("{line}"),
+                Err((code, message)) => fail_code(code, &message),
+            }
+        }
         Some("ps") => {
             for c in &state.containers {
                 println!("{}", c.id);
@@ -504,4 +616,52 @@ fn compose(args: &[String], state: &mut State) {
         )),
     }
     save(state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_output;
+
+    #[test]
+    fn version_format_matches_the_cli() {
+        assert_eq!(version_output(None).unwrap(), "27.2.0");
+        assert_eq!(
+            version_output(Some("{{.Server.APIVersion}}")).unwrap(),
+            "1.47"
+        );
+        assert_eq!(
+            version_output(Some("{{ .Server.APIVersion }}")).unwrap(),
+            "1.47"
+        );
+        assert_eq!(
+            version_output(Some("{{.Server.Version}}")).unwrap(),
+            "27.2.0"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&version_output(Some("{{json .}}")).unwrap()).unwrap();
+        assert_eq!(json["Server"]["Version"], "27.2.0");
+        assert_eq!(json["Server"]["ApiVersion"], "1.47");
+        let (code, message) = version_output(Some("{{.Nope}}")).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("version:1:2:"));
+        assert!(message.contains("at <.Nope>"));
+        assert!(message.contains("can't evaluate field Nope"));
+        assert!(message.contains("system.versionInfo"));
+        let (code, message) = version_output(Some("{{.Server.ApiVersion}}")).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("version:1:9:"));
+        assert!(message.contains("can't evaluate field ApiVersion"));
+        assert!(message.contains("*system.serverVersion"));
+        assert!(!message.contains("field Server"));
+        let (code, message) = version_output(Some("{{.Client.Nope}}")).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("version:1:9:"));
+        assert!(message.contains("type system.clientVersion"));
+        assert!(!message.contains("*system.clientVersion"));
+        let (code, message) = version_output(Some("{{.Server.APIVersion")).unwrap_err();
+        assert_eq!(code, 64);
+        assert!(message.starts_with("template parsing error"));
+        // Go's text/template prints a stray closer as text.
+        assert_eq!(version_output(Some("}}")).unwrap(), "}}");
+    }
 }
