@@ -52,7 +52,7 @@ These are settled for the phases below. Open points are in [Open questions](#ope
 2. **One process.** No Gateway and no MessageBus. Live updates stay on the WebSocket `hearthd` already broadcasts (`crates/hearthd/src/ws.rs`, `crates/proto/src/lib.rs`).
 3. **One `docker` CLI, pointed at a socket.** Hearth already shells out to the binary named by `--docker` (`crates/hearthd/src/docker.rs`). That stays the only client. The engine behind it is chosen by `DOCKER_HOST` on that one process, which is how the Docker CLI and Kiri's CLI already select an engine. There is no engine trait, no plugin interface, and no Docker HTTP library. `fake-docker` keeps substituting the binary in tests. A second client would bypass `fake-docker` and fork every call.
 4. **The compose file stays the contract the admin confirms.** CasaOS also stores a compose file per app. Hearth already shows it before install and writes it unchanged (`crates/web/src/store.rs`, `crates/hearthd/src/ops.rs`). Structured `x-casaos` fields are for display and for opening the UI. They are not a second copy of the ports and volumes.
-5. **Official compose files are installed unchanged.** No rewriting of `/DATA` or `$AppID`. Hearth already injects `AppID`, `PUID`, `PGID`, and `TZ` into the compose environment (`crates/hearthd/src/main.rs`, `compose`).
+5. **Official compose files are installed unchanged.** No rewriting of `/DATA` or `$AppID`. Hearth injects `AppID`, `PUID`, `PGID`, and `TZ` into the compose environment (`crates/hearthd/src/main.rs`, `compose`). `PUID` and `PGID` are the uid and gid of the `--data` directory, read from its metadata, and `1000:1000` when that read fails or the build is not Unix. That is the code today, not a hardcoded service-account id.
 6. **The merged pool's default mount is `/DATA`.** That is the mount point in the LocalStorage OpenAPI examples and the bind path in `CasaOS-AppManagement` `common/fixtures/sample.docker-compose.yaml`. An official app file only works if that path exists.
 7. **Samba shares are not world-writable as root.** CasaOS writes `force user = root`, `guest ok = Yes`, and `create mask = 0777` (`CasaOS` `service/shares.go`). Hearth will not copy that. A share lists `valid users` from the Hearth accounts granted that share. Guest access is off unless the admin turns it on for that share. The generated file is a drop-in included from the distro's `smb.conf`.
 8. **Store archives are unpacked in Rust, not by shelling out to `unzip`.** A zip can contain `../` paths. The `zip` crate is the one new dependency this plan adds, justified there and nowhere else until a later phase finds a real gap. HTTP downloads use `ureq`, which `crates/kit` already uses for notifications.
@@ -61,7 +61,7 @@ These are settled for the phases below. Open points are in [Open questions](#ope
 11. **English catalog text.** `Meta::parse` already prefers `en_us`, `en_US`, `en_GB`, then `custom` (`crates/hearthd/src/apps.rs`). The UI is not translated in this plan.
 12. **The dashboard does not grow a widget editor.** CasaOS's "widgets" are the resource tiles and the app grid. Hearth's Home already shows CPU, memory, disks, network, temperature, alerts, pins, and history (`README.md`, `crates/web/src/home.rs`, `crates/web/src/lib.rs`). New facts (a USB disk, a share, an update) appear on those existing surfaces.
 13. **Destructive disk actions are their own phase and require the admin to type the device name.** Mounting an existing filesystem comes first. Creating a mergerfs pool comes next. Formatting a partition comes last, and never as part of another change.
-14. **A real engine is a gate, not a follow-up.** Hearth has only run against `fake-docker` (`README.md` Status). Phase 0 runs the current install path against Kiri first and Docker Engine second, before any install-path change. Later phases that start containers extend that check when the engine is present, and skip with an explicit sentence when it is not. Where that check has to pass is the remaining open question.
+14. **A real engine is a gate, and it is phase 0's own pull request.** Hearth has only run against `fake-docker` (`README.md` Status). The phase 0 pull request includes a non-skipped run of `scripts/check-docker.py` against Docker Engine and a non-skipped run with `DOCKER_HOST=unix:///run/kiri/docker.sock`. A skip does not count. Phases 1, 1b, 2, 2b, and 3 do not start until that pull request has those two runs. Later phases that start containers extend the same script; they do not reopen the gate.
 15. **The installed unit listens on port 80 when it is free, otherwise 8787.** `install.sh` probes TCP 80 the way `casaos.sh` `Check_Port` does. If nothing is listening, the unit binds `0.0.0.0:80`. If 80 is taken, it binds `0.0.0.0:8787` and the script prints which one it chose. The UI does not change the port afterward.
 16. **The first installer ships amd64 and arm64 only.** Those cover a PC, a NUC, and a 64-bit Raspberry Pi, the machines the CasaOS README marks as tested. The script still recognizes armv7 and riscv64, and exits with a clear sentence when the release tarball does not include that architecture. It does not download a missing build.
 17. **A share link works without a Hearth login.** The token is 32 bytes from the OS random source, so the URL is unguessable. Only the SHA-256 of the token is stored, the same way session cookies are stored (`crates/kit/src/auth.rs`). Every link has an expiry (default 1 day, maximum 7) and a revoke button that deletes the hash. The link is read-only unless the admin turns on write for that one link. A read-only link can download the file or the folder and cannot upload, rename, or delete.
@@ -87,6 +87,8 @@ These are settled for the phases below. Open points are in [Open questions](#ope
 
     The `kiri` group is root-equivalent: a member can run containers as root and mount any path ([Kiri on Linux](https://docs.runkiri.com/linux/)). The installer says that in the same sentence it uses for the `docker` group. The service user joins `kiri`. It joins `docker` only when Docker Engine is installed.
 
+    **Linux packages, as the docs stand on 17 November 2026** ([Kiri on Linux](https://docs.runkiri.com/linux/)). Kiri is beta. The install script is `curl -fsSL https://runkiri.com/install.sh | bash`. Its printed example downloads `kiri_0.2.1_amd64.deb`, checks `SHA256SUMS-linux`, and needs systemd. Two packages exist, as `.deb` and `.rpm`, for x86-64 and arm64, and they conflict: `kiri` (engine, plus `docker`, Compose, and buildx) and `kiri-lite` (engine only). The full package's CLI is at `/usr/libexec/kiri/docker` when `/usr/bin/docker` already belongs to someone else. `kiri-lite` has no buildx. The socket is `/run/kiri/docker.sock`, group `kiri`, mode `0660`. The page's 0.1.14 note says installing the package does not start `kiri.service` until `sudo kiri host-access $USER` (or the window). The install script's success text says the service is already running. There is no apt or dnf repository yet, so `apt upgrade` does not see new versions; upgrades re-run the script or install a new package. Signed apt and dnf repositories are described as not ready ("will serve"). x86-64 packages are tested in Kiri's own CI on Ubuntu 24.04 and Fedora 44. `kiri import` is listed under Mac only. Whether this is stable enough to be Hearth's default at launch is an open question, not a decision.
+
 ## How Hearth maps onto CasaOS today
 
 Status words: **Have**, **Partial**, **Missing**.
@@ -109,10 +111,10 @@ Hearth's own "Not built" list (`README.md`) is the start: several servers in one
 | Custom install from `docker run` or a legacy app file | UI parses `docker run` (`CasaOS-UI` v0.4.17, `AppSection.vue`). `POST /convert?type=appfile` turns a legacy app file into compose (`route/v2/convert.go`) | **Missing** |
 | Install progress and failure that keeps the file | Changelog 0.4.1; Hearth already keeps the file on failure | **Have.** Jobs stream command output (`crates/kit/src/jobs.rs`, `crates/web/src/jobs.rs`). A failed install leaves the compose file so it can be fixed |
 | Start, stop, restart | `setComposeAppStatus` | **Have.** `SetApp`, `Restart` |
-| Uninstall, with or without data | `uninstallComposeApp`. Data lives in the binds, often `/DATA/AppData/$AppID` | **Partial.** `Remove` runs `compose down` and can delete the stack folder. It does not know about data that the compose file bound outside that folder |
+| Uninstall, with or without data | `uninstallComposeApp`. Data lives in the binds, often `/DATA/AppData/$AppID` | **Partial.** `Remove` runs `compose down` and can delete the stack folder. It does not delete a bind under `--data-root`, such as `/DATA/AppData/$AppID`. Phase 3 extends `delete_data` to those binds |
 | Update from the store | `updateComposeApp` replaces the running app with the store's compose. `upgradableAppList` compares tags. `:latest` also checks the registry digest (`common/constants.go` `NeedCheckDigestTags`) | **Partial.** `CheckUpdates` compares local and registry digests (`ops::check_updates`, `docker::remote_digest`) and `Update` runs `compose pull` then `compose up -d`. It does not notice a store that changed the compose file, the tag, or the volume list |
-| Health check after install | `checkComposeAppHealthByID` | **Missing** |
-| Clone an installed app | Changelog 0.4.1 | **Missing** |
+| Health check after install | `checkComposeAppHealthByID` | **Missing.** Phase 3 waits on the container health the inspect record already carries (`State` in `docker inspect`, read by `docker.rs`) and reports it on the job |
+| Clone an installed app | Changelog 0.4.1 | **Missing.** Phase 4 copies a managed compose file to a new id and installs that copy |
 | Logs, per container | `composeAppLogs`; UI log view | **Have.** `Watch` streams logs (`crates/hearthd/src/ws.rs`) |
 | Container terminal | v1 `DockerTerminal` | **Have**, off unless `--allow-terminal` (`crates/hearthd/src/term.rs`) |
 | Host shell | v1 `/sys/wsssh` and `/sys/ssh-login` | **Have**, same flag, same opt-in warning in the README |
@@ -142,12 +144,12 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Feature | CasaOS | Hearth |
 | --- | --- | --- |
 | List, download, upload, mkdir, rename, delete | `route/v1.go` groups `/folder`, `/file`, `/batch` | **Have**, inside the root. Upload limit is 2 GiB (`MAX_UPLOAD` in `crates/hearthd/src/main.rs`). Upload will not overwrite |
-| Copy, move, multi-select | `POST /v1/batch/task` | **Missing** |
+| Copy, move, multi-select | `POST /v1/batch/task` | **Partial.** `Action::Rename` already moves inside the root with `std::fs::rename` (`crates/hearthd/src/files.rs`). A cross-device rename fails. Phase 7 extends that action: copy, copy-then-delete when `rename` returns `EXDEV`, and the same ops on a list of paths. No second Move action |
 | Create and edit a text file | `POST /v1/file`, `GET /v1/file/content`, `PUT /v1/file` | **Missing** |
 | Download several files as one archive | `GET /v1/batch` and `route/v2.go` `InitDir` | **Missing** |
-| Image preview | `GET /v1/image` | **Missing.** A browser can show an image it downloaded; there is no preview route |
-| Folder size | `GET /v1/folder/size` | **Missing** |
-| Search | `GET /v1/other/search` | **Partial.** Ctrl+K jumps to apps and pages (`crates/web/src/palette.rs`). It does not search file names |
+| Image preview | `GET /v1/image` | **Missing.** Phase 7 serves an image under the root with an image content type so the page can show it. No extra preview pipeline |
+| Folder size | `GET /v1/folder/size` | **Missing.** Phase 7 adds the size of one folder, depth-capped, on the same listing call |
+| Search | `GET /v1/other/search` | **Partial.** Ctrl+K jumps to apps and pages (`crates/web/src/palette.rs`). It does not search file names. Phase 7 adds a file-name search under `--files`, depth-capped |
 | Share a folder on the LAN | Samba, below | **Missing** |
 | Peer-to-peer send (CasaConnect) | `GET /v1/file/ws`, `GET /v1/file/peers`. Changelog 0.3.0 | **Missing.** This plan uses a signed download link instead of a rendezvous protocol. See phase 7 |
 | Share link | Documented for ZimaOS (`ZimaDocs` `source/zimaos/share-via-link.md`). CasaOS's share path is Samba plus CasaConnect | **Missing.** Decision 17: an unguessable token, an expiry, revocation, read-only unless write is turned on for that link, no login required |
@@ -186,10 +188,10 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | App grid with status | app list | **Have.** `crates/web/src/tiles.rs` |
 | Activity list | notify log (`route/v1/notify.go`) | **Have.** `Event` log, kept across restarts |
 | Push notifications | in-UI log | **Have**, ntfy or any URL that accepts the ntfy headers. CasaOS does not speak ntfy; this stays |
-| External links on the dashboard | `GetSystemEntry` in `route/v1/system.go` | **Missing** |
-| Change the manager's port from the UI | Gateway `PUT /v1/gateway/port`. The v1 handler `PutCasaOSPort` exists but the route is commented out in `route/v1.go` | **Missing.** The bind address is a flag. The installed unit sets it; the UI does not |
+| External links on the dashboard | `GetSystemEntry` in `route/v1/system.go` | **Deferred.** Pins and Ctrl+K already jump to apps and pages. A free-form link list is not a phase |
+| Change the manager's port from the UI | Gateway `PUT /v1/gateway/port`. The v1 handler `PutCasaOSPort` exists but the route is commented out in `route/v1.go` | **Deferred.** Decision 15: the installer picks 80 or 8787. The UI does not change it |
 | Restart and shut down the machine | `PUT /v1/sys/state/:state` | **Have**, off unless `--allow-power` |
-| Restart the manager | `POST /v1/sys/stop` exits the process and systemd restarts it | **Missing** |
+| Restart the manager | `POST /v1/sys/stop` exits the process and systemd restarts it | **Missing.** Phase 13 restarts the Hearth unit. It uses the same privilege path as power, which the open question below has to settle first |
 | Search engine and wallpaper settings | Changelog 0.4.1 (startpage.com), UI wallpaper path | **Missing**, on purpose (decision 12) |
 | Themes | CasaOS light/dark snapshots | **Have.** Four themes (`README.md`) |
 | Command palette | CasaOS search | **Have** for apps and pages |
@@ -307,7 +309,7 @@ After the admin reviews the report, a second invocation with `--apply` runs `com
 
 - Notification URL, pins, and the activity log are Hearth's. They start empty.
 - The file browser root should be `/DATA` once the admin passes `--files /DATA`. It stays off until then.
-- Samba shares keep being served by the existing `smbd` until phase 10 imports `smb.casa.conf` into Hearth's share list. The import reads the `path` lines and creates Hearth share records. It does not change the on-disk Samba files until the admin saves a share from the UI, and the first save switches the include to Hearth's file in one write.
+- Samba shares keep being served by the existing `smbd` until phase 11 imports `smb.casa.conf`. That import is part of phase 11, not of phase 6. It reads the `path` lines and creates Hearth share records. It does not change the on-disk Samba files until the admin saves a share from the UI, and the first save switches the include to Hearth's file in one write.
 
 ## Phases
 
@@ -323,26 +325,28 @@ python3 scripts/check-server.py
 python3 scripts/check-web.py
 ```
 
-`check-server.py` drives `hearthd` against `fake-docker`. `check-web.py` drives the page in headless Firefox. New behavior extends those scripts rather than adding a third harness, except the real-engine script in phase 0, which `fake-docker` cannot stand in for.
+`check-server.py` drives `hearthd` against `fake-docker`. `check-web.py` drives the page in headless Firefox. New behavior extends those scripts rather than adding a third harness, except `scripts/check-docker.py` in phase 0, which `fake-docker` cannot stand in for.
 
-### Phase 0 — Real engines, Kiri first, then Docker
+### Phase 0 — Real engines, before any later phase
 
-**Scope.** Prove the current install, start, stop, logs, update check, backup, and remove against a real engine. Kiri first, Docker Engine second. No new product behavior. The compose file is one published TCP port and one bind under a temp directory, which is inside what Kiri accepts (decision 22).
+**Scope.** Prove the current install, start, stop, logs, update check, backup, and remove against a real engine. No new product behavior. This pull request is the gate: it contains a non-skipped run against Docker Engine and a non-skipped run with `DOCKER_HOST=unix:///run/kiri/docker.sock` (decision 14). Phases 1, 1b, 2, 2b, and 3 wait for that. A skip is not a pass.
 
-**Files.** `scripts/check-engine.py`. A short note in `README.md` under "Check it". This replaces the earlier name `check-docker.py`.
+**Files.** `scripts/check-docker.py`. A short note in `README.md` under "Check it". `crates/hearthd/src/docker.rs` `available` reads `{{.Server.APIVersion}}` instead of `{{.Server.Version}}`. Kiri's own version string is `0.x` ([Kiri on Linux](https://docs.runkiri.com/linux/) shows `0.2.1`); the API version is what "Docker is answering" means. The function today only checks that `version --format {{.Server.Version}}` succeeds (`docker.rs`), so the change is which field it asks for, not a new client.
 
-**Contract.** The script builds `hearthd` if needed. It runs the same scenario twice, passing `--docker` and a `DOCKER_HOST` into that `hearthd`:
+**Contract.** The script takes the engine on the command line (`--docker-host URI`). The phase 0 pull request runs it twice: once for dockerd's socket, once for `unix:///run/kiri/docker.sock`. Each run installs a tiny compose file through the WebSocket, the same `ClientMsg` values `check-server.py` already sends, then checks, against that same socket:
 
-1. `unix:///run/kiri/docker.sock`. Skip with the sentence "kiri not available" when `docker info` against that socket fails.
-2. `unix:///var/run/docker.sock`, and only when `docker info` there is Docker Engine and not Kiri's symlink. Skip with "docker engine not available" otherwise.
+- `docker inspect` fields `parse_inspect` already reads: id, name, image, state, ports, mounts, env, networks (`crates/hearthd/src/docker.rs` `convert`).
+- `docker stats` (the `stats` poll).
+- `docker logs --follow` ( `follow_logs` ).
+- A second app with `network_mode: host`, which Kiri's migration guide lists as supported.
 
-Each half that runs installs the tiny file through the WebSocket, the same `ClientMsg` values `check-server.py` already sends, then checks the container with `docker ps` against that same socket, reads a log line, stops the app, and removes it. It does not pull the whole catalog. Exit 0 when every present engine passes and every absent engine prints its skip sentence. Exit non-zero when a present engine fails the scenario.
+It then reads a log line, stops the app, and removes it. The file is one published TCP port and one bind under a temp directory, plus the host-network app. No GPU, no macvlan, no mount type other than bind. Exit non-zero on failure. Exit non-zero on a skip when `--require` is set, which is how the phase 0 pull request runs it. Everyday CI without the engines may still skip, and that skip does not satisfy the gate.
 
 **Reuse.** The existing client messages, `--docker`, and `DOCKER_HOST`. No new crate. `fake-docker` stays the everyday stand-in.
 
-**Risks.** Kiri is beta, and a laptop or a CI image often has neither engine. The skip sentences keep that case green. A pull from a registry can fail offline; the update-check assertion allows "registry unreachable" as a recorded skip of that one assertion, and still fails if `compose up` itself fails. The tiny file must not grow a GPU, a macvlan, or a non-bind mount, or the Kiri half fails for a reason that is Kiri's refusal rather than a Hearth bug.
+**Risks.** Kiri is beta. The host-network app must publish nothing that assumes a bridge address. A pull from a registry can fail offline; the update-check assertion allows "registry unreachable" as a recorded skip of that one assertion, and still fails if `compose up` itself fails. The two runs are recorded in the pull request (the command and the pass), not described as "ran somewhere".
 
-**Tests.** `python3 scripts/check-engine.py` on a machine with Kiri, and again on one with Docker Engine. `check-server.py` stays the everyday check and must still pass.
+**Tests.** `python3 scripts/check-docker.py --require --docker-host unix:///var/run/docker.sock` and the same with `unix:///run/kiri/docker.sock`, both green, on the phase 0 pull request. `check-server.py` stays the everyday check and must still pass.
 
 ### Phase 1 — Identity and the `x-casaos` fields install needs
 
@@ -368,9 +372,9 @@ Each half that runs installs the tiny file through the WebSocket, the same `Clie
 
 **Reuse.** `serde_yaml_ng` to read the compose file, the same parser `check_compose` uses. `Docker::command` already builds the process; it gains an environment variable. `fake-docker` grows an `info` answer and, when `FAKE_DOCKER_ENGINE=kiri`, an error `Kiri does not support … yet` for a GPU reservation, so the detector tests do not need a real engine.
 
-**Risks.** Kiri's beta list will move. The table cites the doc URLs and the date it was checked, and a refusal is a row in that table, not a string scraped out of a failed `compose up`. `/var/run/docker.sock` may be Kiri's symlink; the fallback is used only after `docker info` says the socket is Docker Engine. Two engines keep separate images, and `kiri import` is documented as Mac-only ([Kiri on Linux](https://docs.runkiri.com/linux/), "Commands on Linux"), so an app sent to Docker is pulled there, not copied. A compose file that bind-mounts `/var/run/docker.sock` is left unchanged (decision 5); on a machine where Docker owns that path, the container's socket is Docker's even when Hearth started the container on Kiri. The warning says so when the file contains that bind. The `kiri` group can mount any host path; the installer states that.
+**Risks.** Kiri's beta list will move. The table cites the doc URLs and the date it was checked, and a refusal is a row in that table, not a string scraped out of a failed `compose up`. `/var/run/docker.sock` may be Kiri's symlink; the fallback is used only after `docker info` says the socket is Docker Engine. Two engines keep separate images, and `kiri import` is documented as Mac-only ([Kiri on Linux](https://docs.runkiri.com/linux/), "Commands on Linux"), so an app sent to Docker is pulled there, not copied. A compose file that bind-mounts `/var/run/docker.sock` is refused on Kiri by phase 3, with the reason, rather than started against whichever engine owns that path. The `kiri` group can mount any host path; the installer states that.
 
-**Tests.** Cargo tests on compose fixtures: a bridge with `enable_ipv6` is allowed, a `macvlan` network warns, a GPU reservation warns, a `tmpfs` mount does not, a volume driver other than `local` warns. `check-server.py` with `FAKE_DOCKER_ENGINE=kiri` installs a plain file on the default socket and refuses a GPU file when the fallback info is not Docker. `check-web.py` opens the store and sees the warning on the GPU fixture. `check-engine.py` gains a second file, the GPU one, and runs it only against the Docker half; the Kiri half must not be asked to create it.
+**Tests.** Cargo tests on compose fixtures: a bridge with `enable_ipv6` is allowed, a `macvlan` network warns, a GPU reservation warns, a `tmpfs` mount does not, a volume driver other than `local` warns. `check-server.py` with `FAKE_DOCKER_ENGINE=kiri` installs a plain file on the default socket and refuses a GPU file when the fallback info is not Docker. `check-web.py` opens the store and sees the warning on the GPU fixture. `check-docker.py` gains a second file, the GPU one, and runs it only against the Docker half; the Kiri half must not be asked to create it.
 
 ### Phase 2 — Store sources
 
@@ -384,7 +388,7 @@ Each half that runs installs the tiny file through the WebSocket, the same `Clie
 
 **Risks.** A large store makes the first refresh slow. The job runner already streams long work; refresh is a job. A zip that is a GitHub archive has a top-level folder; `StoreRoot`'s walk ("find a directory named `Apps`") is the rule, reimplemented in `sources.rs` and tested on a zip with a prefix.
 
-**Tests.** `check-server.py` serves a small zip on 127.0.0.1 over HTTPS with a generated certificate, or plain HTTP allowed only for loopback in tests. Assert the app appears, a path-traversal zip is refused, and a second source with the same `name` does not duplicate the row. Cargo tests cover `StoreRoot` and the size cap without the network.
+**Tests.** Cargo tests cover `StoreRoot`, the size cap, and a path-traversal zip with no network. A local directory source in `check-server.py` asserts the app appears and a second source with the same `name` does not duplicate the row. An HTTPS fixture, if used, trusts a test CA generated in the test. Production code does not special-case loopback HTTP.
 
 v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to install the official `main.zip`. The official sample URL is a v1 zip, so v2 is the next pull request, not this one.
 
@@ -408,17 +412,17 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/hearthd/src/ops.rs` (`install`), `store.rs` (`check_compose` grows a bind check), `crates/hearthd/src/main.rs` only if the data root needs a flag.
 
-**Contract.** `ClientMsg::Install` accepts an id that any source can resolve. New flag `--data-root` defaults to `/DATA` when that directory exists, and to `<data>/DATA` otherwise, so a laptop run without a pool still works. Hearth creates missing parents only inside an existing `--data-root` or inside the stack folder. It does not create `--data-root`. A bind of `/DATA` when `/DATA` is missing is an error, matching the migration rule. Any other bind source that does not already exist is an error naming the path. A source that exists is left as the file wrote it. A port collision returns a `ServerMsg::Error` before any container is created.
+**Contract.** `ClientMsg::Install` accepts an id that any source can resolve. New flag `--data-root` defaults to `/DATA` when that directory exists, and to `<data>/DATA` otherwise, so a laptop run without a pool still works. Hearth creates missing parents only inside an existing `--data-root` or inside the stack folder. It does not create `--data-root`. A bind of `/DATA` when `/DATA` is missing is an error, matching the migration rule. Any other bind source that does not already exist is an error naming the path. A source that exists is left as the file wrote it, except a bind of `/var/run/docker.sock` when the app's engine is Kiri: that install fails before `compose up`, and the error says the socket is the engine's root API and on a Kiri host that path is either missing, a symlink to `/run/kiri/docker.sock`, or Docker's own socket ([Kiri on Linux](https://docs.runkiri.com/linux/), "Where docker finds Kiri"). The admin can edit the file or send the app to Docker Engine. A port collision returns a `ServerMsg::Error` before any container is created. `Remove` with `delete_data` also deletes bind sources that sit under `--data-root` (the `/DATA/AppData/$AppID` case) and still never deletes `--data-root` itself. After `compose up`, the job reads the health state `docker inspect` already returns and fails the job when a container stays unhealthy.
 
 **Reuse.** `compose()` already sets the variables. `check_compose` already parses YAML.
 
 **Risks.** Creating directories the admin did not expect. The prefix rule is the mitigation: Hearth creates children of an existing `--data-root` and of the stack folder, and nothing else. A missing path outside those two is reported and not created. An existing socket such as `/var/run/docker.sock` is mounted only when the confirmed file says so.
 
-**Tests.** Extend `check-server.py` with a source whose compose binds `$AppID` under the temp data root, and with a compose that binds a path that does not exist outside that root, which must be refused and not written. `check-engine.py` installs that same file on Kiri and checks the bind directory was created and the container is running. This is the first phase whose merge requires a machine where the Kiri half of `check-engine.py` does not skip.
+**Tests.** Extend `check-server.py` with a source whose compose binds `$AppID` under the temp data root, and with a compose that binds a path that does not exist outside that root, which must be refused and not written. A compose that binds `/var/run/docker.sock` is refused when the fake engine is Kiri, and the error names the socket. `check-docker.py` installs the data-root file on Kiri and checks the bind directory was created and the container is running. Phase 0's non-skipped runs are already on record before this phase starts.
 
 ### Phase 4 — Custom install
 
-**Scope.** Paste a compose file, or paste a `docker run` command, and install it as a managed stack. This is the CasaOS "custom install" path.
+**Scope.** Paste a compose file, or paste a `docker run` command, and install it as a managed stack. This is the CasaOS "custom install" path. Clone copies one managed app's compose file to a new id and installs that copy, which is the changelog 0.4.1 action. The clone does not copy container state off the engine; it copies the file and runs `compose up` on the same engine.
 
 **Files.** `crates/hearthd/src/runline.rs` (new, the `docker run` parser), `ops.rs`, `crates/proto/src/lib.rs` (`ClientMsg::InstallCustom`), `crates/web/src/store.rs`.
 
@@ -438,13 +442,13 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/hearthd/src/ops.rs`, `docker.rs` only if the digest helper needs a tag split, `crates/proto/src/lib.rs` (`App.update` stays a bool; the event text says whether the store file or the registry changed).
 
-**Contract.** `Update` for a store app writes the store's compose file the same way `SaveCompose` writes an edit, then `compose pull` and `compose up -d`. A digest-only update does not replace the compose file. `UpdateAll` does both kinds.
+**Contract.** `Update` for a store app writes the store's compose file the same way `SaveCompose` writes an edit, then `compose pull` and `compose up -d`. A digest-only update does not replace the compose file. `UpdateAll` does both kinds. `remote_digest` today runs `docker buildx imagetools inspect` (`crates/hearthd/src/docker.rs`). The full `kiri` package ships buildx; `kiri-lite` does not ([Kiri on Linux](https://docs.runkiri.com/linux/)). The installer requires the full package, so buildx is on the CLI Hearth calls. A missing buildx plugin is an error that names it, not a silent "no update". No second registry client.
 
 **Reuse.** `SaveCompose` and `check_updates`.
 
 **Risks.** Replacing a compose file the admin edited. If the installed file's hash differs from the hash recorded at install, the update stops and the error tells the admin to open the file. Hearth does not merge YAML.
 
-**Tests.** `check-server.py` with two copies of a tiny store, the second changing the image tag. `fake-docker` already tracks outdated images; the store-file case does not need it. `check-engine.py` updates the tiny file's tag against a local image on Kiri, so it does not depend on Docker Hub.
+**Tests.** `check-server.py` with two copies of a tiny store, the second changing the image tag. `fake-docker` already tracks outdated images; the store-file case does not need it. `check-docker.py` updates the tiny file's tag against a local image on Kiri, so it does not depend on Docker Hub. A test with `buildx` removed from `PATH` asserts the error names the plugin.
 
 ### Phase 6 — Adopt a CasaOS app directory
 
@@ -452,43 +456,67 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/hearthd/src/adopt.rs`, `main.rs` (`--import-casaos`, `--apply`, `--adopt-in-place`).
 
-**Contract.** As the migration section. Exit code 0 when the report is clean, 1 when any app was skipped.
+**Contract.** As the migration section. Exit code 0 when the report is clean, 1 when any app was skipped. Adoption talks to the engine that already has the containers. A CasaOS install is dockerd, so `--import-casaos` uses the Docker Engine socket, not Kiri, unless the admin passes the socket those containers are actually on. Container ids and Compose project names do not exist on the other engine. Moving an adopted app onto Kiri is a separate command, not this one: it pulls the images there, runs `compose up` on Kiri, and leaves the dockerd project stopped. It is not implied by import. The report also stats `/DATA/AppData/<id>` and says when its uid is not the uid of `--data` (decision 5). It does not `chown`. CasaOS files are often owned by uid 1000 (`common/constants.go` `DefaultPUID`), which may not be the owner of Hearth's data directory.
 
 **Reuse.** `Meta::parse`, `valid_id`, phase 3's bind check.
 
 **Risks.** Adopting a running project's files and then changing them. `--apply` is a separate invocation so a dry run cannot start containers. The command refuses to run when `--demo` is set.
 
-**Tests.** A fixture tree shaped like `/var/lib/casaos/apps` plus an `app-management.conf`. Cargo test runs the dry run. `check-engine.py` adopts a stack that is already `compose up`'d on Kiri under the same project name and checks Hearth lists it as managed without recreating the container (the container id stays the same). An adopted file that asks for macvlan is recorded as a Docker app and is not started on Kiri.
+**Tests.** A fixture tree shaped like `/var/lib/casaos/apps` plus an `app-management.conf`. Cargo test runs the dry run, including an AppData directory owned by a different uid, which is reported and not chowned. `check-docker.py` adopts a stack that is already `compose up`'d on dockerd under the same project name and checks Hearth lists it as managed without recreating the container (the container id stays the same). The same id is absent on Kiri. An adopted file that asks for macvlan stays on dockerd.
 
 ### Phase 7 — File manager gaps
 
-**Scope.** Copy, move, write a text file, download a selection as a zip, and a signed download link. Still confined to `--files`.
+**Scope.** Extend the file actions that already exist. `Action::Rename` moves inside the root via `std::fs::rename` (`crates/hearthd/src/files.rs`). This phase adds copy, a copy-then-delete fallback when `rename` fails with `EXDEV`, and the same operations on a list of paths. It also writes a text file, downloads a selection as a zip, shows an image, reports one folder's size, searches file names, and creates a share link. Still confined to `--files`. There is no parallel Move action.
 
 **Files.** `crates/hearthd/src/files.rs`, `crates/web/src/files.rs`, `crates/hearthd/src/db.rs` for share tokens.
 
-**Contract.** `Action` gains `Copy { from, to }` and `Move { from, to }`. `GET/PUT /api/files/text?path=` reads and writes a file under 1 MiB. `POST /api/files/archive` with a list of paths returns a zip built with the phase 2 `zip` crate. `POST /api/files/share` returns a URL whose token is 32 random bytes. The row stores SHA-256 of the token, the path, the expiry, and a write flag that defaults to false (decision 17). Expiry defaults to 1 day and cannot be set past 7. `DELETE` on the share revokes it. `GET /s/<token>` looks up the hash and, when the write flag is false, allows only download of that file or a zip of that folder. Upload, rename, and delete on a read-only link get 403. No session cookie is required. `files::resolve` runs again at request time.
+**Contract.** `Action::Rename` stays the move. It falls back to copy-then-delete on `EXDEV`. `Action` gains `Copy { from, to }` and a `paths` list so one request covers a multi-select. `GET/PUT /api/files/text?path=` reads and writes a file under 1 MiB. `GET /api/files/raw` for an image sets an image content type. Listing a folder can include its size, with a depth cap, and `GET /api/files/search?q=` returns names under the root, same cap. `POST /api/files/archive` with a list of paths returns a zip built with the `zip` crate. `POST /api/files/share` returns a URL whose token is 32 random bytes. The row stores the SHA-256 from `sha2`, the same crate `crates/kit/src/auth.rs` uses (`hash_token` is private today; phase 7 exports that helper rather than hashing a second way). The row also stores the path, the expiry, and a write flag that defaults to false (decision 17). Expiry defaults to 1 day and cannot be set past 7. `DELETE` on the share revokes it. `GET /s/<token>` looks up the hash and, when the write flag is false, allows only download of that file or a zip of that folder. Upload, rename, and delete on a read-only link get 403. No session cookie is required. `files::resolve` runs again at request time.
 
 **Reuse.** `files::resolve` for every path. The session code's "store the hash, not the token" pattern in `crates/kit/src/auth.rs`. `zip` from phase 2.
 
 **Risks.** A token is a capability. The UI shows the expiry, the read-only state, and a revoke button. Tokens are not created for a path outside the root, because `resolve` runs before insert. CasaConnect's peer rendezvous is not built; a link is the share this phase delivers.
 
-**Tests.** `check-server.py` copies, moves, writes, zips, creates a link, downloads it without a cookie, checks that a POST to a read-only link is refused, checks that revoke makes the same URL 404, and checks a `../` path inside the archive request is refused. `check-web.py` creates a folder, uploads, and downloads.
+**Tests.** `check-server.py` copies, moves across a rename that returns `EXDEV` by using the fallback, writes, zips, searches a name, creates a link, downloads it without a cookie, checks that a POST to a read-only link is refused, checks that revoke makes the same URL 404, and checks a `../` path inside the archive request is refused. `check-web.py` creates a folder, uploads, and downloads.
+
+### Phase 7b — Host helpers move into kit
+
+**Scope.** Disks, shares, cloud mounts, and self-update call the same process and file helpers Beacon already has, and mount, pool, and Samba changes use the same apply-then-confirm-then-roll-back shape. This phase only moves code. Behavior of Beacon stays the same.
+
+**Files.** New modules under `crates/kit` (names follow what is there: a `host` module and a `stage` module). `crates/beacond/src/system.rs` and `crates/beacond/src/stage.rs` call them. Hearth does not gain features in this phase.
+
+**Contract.** What moves, verified in the current files:
+
+- `find` searches `PATH`, then `/usr/sbin` and `/sbin` (`system.rs`).
+- `output` runs a program and returns stdout, or stderr when the status is not success.
+- `is_root` is true when `/proc/self` is uid 0.
+- `write` writes a file and sets mode `0o640` when the file is a secret, otherwise `0o644`.
+- `sync_units` writes a list of unit files into a directory and deletes files with Beacon's prefix that the new list does not name. The prefix stays Beacon's argument; Hearth will pass its own.
+- `TOOLS` stays in `beacond`. It is Beacon's list (`networkctl`, `nft`, `dnsmasq`, `hostapd`, `iw`, `wg`, `tc`). The lookup uses `find`.
+- `stage.rs` applies a draft, and on failure applies the previous settings again (`apply` puts the earlier config back when `system.apply` fails). A kept change waits out a countdown (`confirm_time`, default 60 seconds) unless someone presses Keep; otherwise the previous settings are applied again.
+
+Hearth's mount, pool, and Samba edits use that confirm window. A file rename does not. The open question on who the process runs as is answered before phase 8, because `is_root` is how Beacon decides it may change the machine, and `--allow-power` needs the same answer.
+
+**Reuse.** The functions above. They are private in `beacond` today, which is why Hearth cannot call them yet.
+
+**Risks.** A kit change that breaks Beacon. This phase runs `check-net-server.py`, `check-net-rules.py`, and `check-net-web.py`.
+
+**Tests.** Beacon's existing tests, plus a kit unit test that `find` sees a program under `/usr/sbin` and that a failed apply restores the previous text. No new Hearth behavior.
 
 ### Phase 8 — Disks, mount, USB
 
-**Scope.** List free disks. Mount and unmount a filesystem that already has a type. Toggle USB auto-mount. No formatting and no mergerfs yet.
+**Scope.** List free disks. Mount and unmount a filesystem that already has a type. Toggle USB auto-mount. No formatting and no mergerfs yet. This phase does not start until the open question on root versus a privileged helper is answered. `--allow-power` uses that same answer: power is not a second privilege model.
 
 **Files.** New `crates/hearthd/src/disks.rs`. `crates/hearthd/src/host.rs` keeps the usage numbers. `crates/proto/src/lib.rs` gains `BlockDev`. `crates/web/src/lib.rs` storage section. `main.rs` flags `--allow-mount`.
 
 **Contract.** `--allow-mount` is off by default, same pattern as `--allow-power`. When on, `hearthd` may run `findmnt --json`, `lsblk --json`, `mount`, and `umount`. Mount sources must be a `/dev/` node `lsblk` reported. Mount points must be empty directories under `/mnt/hearth` or the existing `/DATA` children. USB auto-mount shells out to `udevil` and `devmon` when they exist, because that is what CasaOS's installer configures, and writes a systemd drop-in only to enable `devmon@<hearth user>`. When `udevil` is absent the toggle returns a clear error naming the package, and does not grow a udev daemon.
 
-**Reuse.** `sysinfo` for the live usage tiles. `findmnt` and `lsblk` are util-linux, already on the distros CasaOS supports. No new crate.
+**Reuse.** `sysinfo` for the live usage tiles. `findmnt` and `lsblk` are util-linux, already on the distros CasaOS supports. Calls go through kit's `find` and `output` (phase 7b). A mount or unmount is a staged change: apply, confirm, or roll back, the same shape as `crates/beacond/src/stage.rs`. No new crate.
 
 **Why not a Rust mount library.** The kernel mount API needs `CAP_SYS_ADMIN` and a careful flag set. The `mount` binary is what the host's fstab and CasaOS already use (`CasaOS-LocalStorage` talks about mount records; the installer uses udevil). Hearth stays a caller.
 
 **Risks.** Unmounting `/` or `/DATA` while apps are running. The unmount call refuses the mount point `/`, the stacks directory, and `--data-root` while any managed app is running. A PATH shim in tests replaces `lsblk`, `findmnt`, `mount`, and `umount` so `check-server.py` never touches the developer's disks.
 
-**Tests.** Unit tests parse recorded `lsblk --json` and `findmnt --json` fixtures. `check-server.py` runs with the shim and checks a fake USB disk appears and that unmount of `/` is refused. `check-engine.py` is unchanged. A note in the phase PR says a real USB stick is a manual check, not CI.
+**Tests.** Unit tests parse recorded `lsblk --json` and `findmnt --json` fixtures. `check-server.py` runs with the shim and checks a fake USB disk appears and that unmount of `/` is refused. `check-docker.py` is unchanged. A note in the phase PR says a real USB stick is a manual check, not CI.
 
 ### Phase 9 — Mergerfs pool
 
@@ -496,9 +524,9 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/hearthd/src/disks.rs`, the storage section of `crates/web/src/lib.rs`.
 
-**Contract.** `ClientMsg::SetPool { members: Vec<String> }`. Members are mount points phase 8 already mounted. Hearth writes a systemd mount unit `mnt-hearth-pool.mount` (or `DATA.mount` when the point is `/DATA`) so the pool returns at boot, and runs `systemctl start` on it. Removing a member is refused while any compose file under the stacks directory binds a path on the pool; the error names the apps.
+**Contract.** `ClientMsg::SetPool { members: Vec<String> }`. Members are mount points phase 8 already mounted. Hearth writes a systemd mount unit whose name comes from `systemd-escape --path` on `--data-root` (so `/DATA` becomes `DATA.mount`, not a hand-built `mnt-hearth-pool.mount`). It also writes `RequiresMountsFor=<data-root>` drop-ins for the engine unit in use (`kiri.service` or `docker.service`) and for `hearthd.service`, so neither starts its containers until the pool is mounted. Removing a member is refused while any compose file under the stacks directory binds a path on the pool; the error names the apps. Creating or shrinking the pool is a staged change (phase 7b): confirm, or the previous unit text is written back.
 
-**Reuse.** systemd, which phase 13 also uses for `hearthd` itself. The `mergerfs` package is a host dependency the installer pulls in, not a crate.
+**Reuse.** systemd, which phase 13 also uses for `hearthd` itself. `systemd-escape` is from the same systemd. The `mergerfs` package is a host dependency phase 13's installer pulls in, not a crate. Unit files are written with kit's `write` and `sync_units`.
 
 **Risks.** A pool that hides the member disks. The UI keeps listing the members. Creating the pool does not move files; the first create on a non-empty `/DATA` is refused unless the directory is already a mergerfs mount (the migration case).
 
@@ -524,13 +552,13 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** New `crates/hearthd/src/shares.rs`. `files.rs` only to add a "share" action that calls it. Web files page and a short storage/shares section.
 
-**Contract.** Shares are rows in SQLite. Saving regenerates `/etc/samba/hearth.conf` and ensures `smb.conf` has `include = /etc/samba/hearth.conf`. The generated stanza sets `path`, `read only` from the share, `guest ok` from the share (default no), and `valid users` to the Hearth usernames granted that share. It does not set `force user`. Those usernames are Samba accounts created in phase 12 (decision 18). Reloading is `smbcontrol all reload-config`. A remote share is `mount -t cifs` with credentials in a file under the Hearth data directory, mode `0600`, not in the compose file and not in the SQLite row (the row stores the path of the credentials file).
+**Contract.** Shares are rows in SQLite. Saving regenerates `/etc/samba/hearth.conf` and ensures `smb.conf` has `include = /etc/samba/hearth.conf`. The generated stanza sets `path`, `read only` from the share, `guest ok` from the share (default no), and `valid users` to the Hearth usernames granted that share. It does not set `force user`. Saving a share sets each granted user's Samba password with `smbpasswd -a -s`, password on stdin (decision 18). The only password Hearth can send is one the person just typed: the Argon2 hash cannot be reversed, so the first save asks the admin to type their password again when no Samba account exists yet. Phase 12 calls this same function when a user is created or a password changes, so the two phases do not grow two password paths. Reloading is `smbcontrol all reload-config`. A remote share is `mount -t cifs` with credentials in a file under the Hearth data directory, mode `0600`, not in the compose file and not in the SQLite row (the row stores the path of the credentials file). Writing the include and reloading are a staged change.
 
 **Reuse.** The system's Samba. Hearth does not embed an SMB server. Fruit options from CasaOS's `InitSambaConfig` (`min protocol = SMB2`, the `fruit:` lines) are written once into a `[global]` snippet if the admin turns on "Mac clients", because they are part of the CasaOS-generated config, not a new protocol.
 
-**Risks.** Replacing a distro's `smb.conf`. Hearth only adds an include line, and refuses to start if `smb.conf` is not writable, telling the admin the line to add. Existing `smb.casa.conf` is left untouched until the migration import in phase 6's follow-up inside this PR: read `path =` lines, insert share rows, and stop. The include file changes only when the admin saves.
+**Risks.** Replacing a distro's `smb.conf`. Hearth only adds an include line, and refuses to start if `smb.conf` is not writable, telling the admin the line to add. Importing CasaOS shares is this phase: read `path =` lines from `/etc/samba/smb.casa.conf` (`CasaOS` `service/shares.go` writes that file), insert share rows, and stop. The include file changes only when the admin saves. A password on the command line would show up in `ps`; the test below checks stdin and an empty argument list.
 
-**Tests.** Unit test the generated stanza against a golden string that includes `valid users = alice` and excludes `force user`. `check-server.py` with `smbcontrol` and `mount` shimmed. When `smbd` is actually installed, `check-samba.py` creates a share and reads it back with `smbclient`; otherwise it skips with a sentence. The password-sync test lives in phase 12, with `smbpasswd` shimmed.
+**Tests.** Unit test the generated stanza against a golden string that includes `valid users = alice` and excludes `force user`. `check-server.py` with `smbcontrol`, `mount`, and `smbpasswd` shimmed: the shim records the password on stdin and not in argv, and a non-zero exit leaves the share unsaved. When `smbd` is actually installed, `check-samba.py` creates a share and reads it back with `smbclient`; otherwise it skips with a sentence.
 
 ### Phase 12 — Accounts
 
@@ -538,7 +566,9 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** `crates/kit/src/auth.rs` (hash and check a password given a hash, so the one-global-hash Beacon path stays). `crates/hearthd/src/db.rs` table `users`. `crates/web/src/settings.rs`.
 
-**Contract.** The first password becomes the first user, as today's first-run flow. A name matches `^[a-z][a-z0-9_-]{0,30}$`, which Samba and a Unix account both accept. Settings can add a user with a name and a password of at least 8 characters, and can remove a user who is not the last one. Sessions stay the kit session table, with the user id stored beside the token. On create, change, and delete, Hearth also updates Samba (decision 18): `useradd --system --shell /usr/sbin/nologin` if the Unix account is missing, `passwd -l` so the account cannot SSH, then `smbpasswd -a -s` with the password on stdin. Delete runs `smbpasswd -x` and `userdel`. If `smbpasswd` fails, the Hearth password is put back to the previous hash and the UI says the two were not changed. The service account that runs `hearthd` is not a share login.
+**Contract.** The first password becomes the first user, as today's first-run flow. A name matches `^[a-z][a-z0-9_-]{0,30}$`, which Samba and a Unix account both accept. Settings can add a user with a name and a password of at least 8 characters, and can remove a user who is not the last one. On create, change, and delete, Hearth calls the Samba helper from phase 11 (decision 18): `useradd --system --shell /usr/sbin/nologin` if the Unix account is missing, `passwd -l` so the account cannot SSH, then `smbpasswd -a -s` with the password on stdin. Delete runs `smbpasswd -x` and `userdel`. If `smbpasswd` fails, the Hearth password is put back to the previous hash and the UI says the two were not changed. The service account that runs `hearthd` is not a share login.
+
+Sessions stay the table kit already queries. The `sessions` rows are created by each app's migrations, not by kit running SQL: Hearth's first entry in `crates/hearthd/src/db.rs` `MIGRATIONS` is a literal that includes `sessions (token_hash, expires)`, and the comment says that literal has shipped and must not be edited. Beacon's `crates/beacond/src/db.rs` `MIGRATIONS` starts with `hearth_kit::base_schema!()`, which is the same two columns. Kit's `add_session` inserts `(token_hash, expires)` and `session_is_live` selects those columns (`crates/kit/src/db.rs`). Phase 12 appends a new Hearth migration that creates `users`. If a session must name its user, that migration adds a nullable column; it does not rewrite `base_schema!` or kit's statements. Beacon's database never runs Hearth's new migration, so Beacon's schema stays as it is and `check-net-server.py` still logs in.
 
 **Reuse.** Argon2 and the lockout in `auth.rs`. Beacon's routes keep calling the single-hash helpers, so Beacon's behavior does not change. `smbpasswd` is the Samba tool already assumed by phase 11. No second password store.
 
@@ -558,7 +588,8 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 - The engine it installs by default is Kiri, via `https://runkiri.com/install.sh`, unless `kiri.service` is already running. `--with-docker` also installs Docker Engine from `get.docker.com` and refuses a Docker older than 20. Without that flag, Docker is left untouched.
 - It creates system user `hearth`, in group `kiri`, home `/var/lib/hearth`. The script prints that the `kiri` group can run containers as root, the same warning Kiri's own installer prints. With `--with-docker` it also adds `hearth` to the `docker` group. This account runs the service. Share logins are the human users from phase 12, not this account.
 - It installs the release tarball's `hearthd` to `/usr/local/bin/hearthd` and the web assets to `/usr/local/share/hearth/web`.
-- The unit is `Type=simple`, `User=hearth`, `Restart=always`, and `After=kiri.service`. `ExecStart` binds `0.0.0.0:80` when that port is free, and `0.0.0.0:8787` otherwise (decision 15), with `--data /var/lib/hearth --web /usr/local/share/hearth/web --docker-host unix:///run/kiri/docker.sock`. `--docker-fallback-host` is set only when `--with-docker` was used. Terminal, files, power, and mount stay off. The admin turns them on by editing the unit, which the script prints. Hearth's own calls set `DOCKER_HOST`, so they do not follow whoever currently owns `/var/run/docker.sock`.
+- The unit is `Type=simple`, `Restart=always`. `User=` and the supplementary group follow the open question on privilege: the group is `kiri` when Kiri is the engine in use, and `docker` when Docker Engine is. `After=` and `Requires=` name that same engine (`kiri.service` or `docker.service`), not both. `ExecStart` binds `0.0.0.0:80` when that port is free, and `0.0.0.0:8787` otherwise (decision 15), with `--data /var/lib/hearth --web /usr/local/share/hearth/web` and `--docker-host` set to that engine's socket. `--docker-fallback-host` is set only when both engines are installed. Terminal, files, power, and mount stay off. The admin turns them on by editing the unit, which the script prints. Hearth's own calls set `DOCKER_HOST`, so they do not follow whoever currently owns `/var/run/docker.sock`.
+- The installer accepts an engine the way `docker.rs` `available` will: `docker version --format '{{.Server.APIVersion}}'` succeeds. It does not compare `Server.Version` to 20. Kiri reports a `0.x` server version (`0.2.1` in the current install-script example) and would fail that comparison. A Docker Engine whose API version is missing still fails `available`.
 - Packages pulled in now: `smartmontools`. `samba`, `cifs-utils`, `udevil`, `mergerfs`, and `ntfs-3g` are installed when the matching phase has landed; until then the script does not install them.
 - `uninstall.sh` disables and stops the unit, removes the binary, the unit, and the web assets, and leaves `/var/lib/hearth` and `/DATA` in place. `--purge` deletes `/var/lib/hearth` and refuses to delete `/DATA`.
 - Self-update: `GET` the GitHub releases API for this repository. Skip any release with `prerelease` or `draft` set (decision 21). Compare the newest remaining tag with `CARGO_PKG_VERSION`, and show "update ready" in Settings. Apply downloads the tarball for the running architecture (amd64 or arm64), checks a sha256 published next to it, swaps the binary and web assets into place, and restarts the unit. Apply is refused when the process was not started by systemd, because there is no unit to restart and a swapped binary would not be the one running.
@@ -567,7 +598,7 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Risks.** A bad download replacing a good binary. The swap is write-to-temp, checksum, `rename` over the binary, and the previous binary is kept as `hearthd.prev` so the unit can be pointed back by hand. A checksum mismatch deletes the temp file and does not restart.
 
-**Tests.** `install.sh --print-unit` prints the unit and the architecture and does not touch the system; a cargo-free shell test diffs it against `scripts/hearthd.service`. The printed unit contains `--docker-host unix:///run/kiri/docker.sock` and does not contain a fallback host. `install.sh --print-unit --with-docker` adds the fallback socket. A second invocation with port 80 reported busy prints `8787`. `check-server.py` points self-update at a local fake release server that serves one pre-release and one stable release, feeds a bad checksum and a good one, and asserts the pre-release is ignored and only the good stable checksum reports ready to apply. The test does not exec the restart. `check-engine.py` is unchanged.
+**Tests.** `install.sh --print-unit` prints the unit and the architecture and does not touch the system; a cargo-free shell test diffs it against `scripts/hearthd.service`. The printed unit's `After=` matches the engine it selected, and `ExecStart` passes that engine's socket. A Kiri-shaped `docker version` fixture whose `Server.Version` is `0.2.1` and whose `Server.APIVersion` is present is accepted. A second invocation with port 80 reported busy prints `8787`. `check-server.py` points self-update at a local fake release server that serves one pre-release and one stable release, feeds a bad checksum and a good one, and asserts the pre-release is ignored and only the good stable checksum reports ready to apply. The checksum is verified with `sha2`, the crate kit already uses. The test does not exec the restart. `check-docker.py` is unchanged.
 
 ### Phase 14 — Cloud drives
 
@@ -575,13 +606,13 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Files.** New `crates/hearthd/src/cloud.rs`. `crates/web/src/files.rs` and a connect sheet. `crates/hearthd/src/db.rs` for the remote row (name, provider, mount point). The installer package list gains `rclone` once this phase exists.
 
-**Contract.** Decision 19. The connect sheet is a Hearth page per provider. `hearthd` redirects the browser to the provider's authorize URL and receives the code at `/api/cloud/<provider>/callback`. The token exchange is `ureq` against that provider's token URL. The refresh token is passed to `rclone config create <name> <type> token <json>` with `--config` pointed at `<data>/rclone.conf`, created mode `0600`. The client id and secret the admin pasted live in that same file, not in SQLite and not in the repo. SQLite remembers the remote name, the provider, and the mount point `/mnt/hearth/cloud/<name>`. Mount and unmount are `rclone mount` and `fusermount -u`, supervised by a systemd unit `rclone-<name>.service` so the mount is not a child `hearthd` can lose. The file browser shows the mount as a root it can switch to. The authorize URL asks for the read/write scope rclone documents for that backend, because the mount is the admin's own drive. When `rclone` is absent the sheet says which package to install and does not start the redirect.
+**Contract.** Decision 19. The connect sheet is a Hearth page per provider. `hearthd` redirects the browser to the provider's authorize URL and receives the code at `/api/cloud/<provider>/callback`. The token exchange is `ureq` against that provider's token URL. The refresh token is passed to `rclone config create <name> <type> token <json>` with `--config` pointed at `<data>/rclone.conf`, created mode `0600`. The client id and secret the admin pasted live in that same file, not in SQLite and not in the repo. SQLite remembers the remote name, the provider, and the mount point `/mnt/hearth/cloud/<name>`. Mount and unmount are `rclone mount` and `fusermount -u`, supervised by a system template unit `rclone@.service` (one instance per remote, `systemctl start rclone@name`). It is not a systemd user service: the mount has to outlive a login and be visible to the file browser's root. `rclone mount` needs `user_allow_other` in `/etc/fuse.conf` so a process that is not the mounting user can read the mount; the phase writes that line if it is absent, and says so. The file browser shows the mount as a root it can switch to. The authorize URL asks for the read/write scope rclone documents for that backend, because the mount is the admin's own drive. When `rclone` is absent the sheet says which package to install and does not start the redirect.
 
 **How rclone fits.** rclone already speaks all three storage APIs, refreshes tokens, and mounts them as a directory. Hearth's new code is the screen, the OAuth redirect, and the config-file handoff. A Dropbox, Google, or Microsoft crate would duplicate the protocol rclone mounts with, and would leave a second token store beside `rclone.conf`.
 
 **Reuse.** `ureq`, already chosen for store downloads. `rclone` on the host. No new crate.
 
-**Risks.** A token in a log line or in the WebSocket. The callback handler writes the token only into the rclone config and does not emit it. The OAuth `state` parameter is a random value stored in the session, checked on return, so another site cannot finish the redirect. A FUSE mount that outlives a crashed `hearthd` is the systemd unit's job.
+**Risks.** A token in a log line or in the WebSocket. The callback handler writes the token only into the rclone config and does not emit it. The OAuth `state` parameter is a random value stored in the session, checked on return, so another site cannot finish the redirect. A FUSE mount that outlives a crashed `hearthd` is `rclone@.service`. Without `user_allow_other`, the file browser sees an empty directory; the phase checks the mount as the Hearth user after starting the unit.
 
 **Tests.** `check-server.py` uses a shim `rclone` that records `config create` and `mount` arguments, and a local HTTP stub that plays the token endpoint. The test walks the redirect, asserts the token JSON landed in the config path and not in the SQLite row, and asserts the file mode is `0600`. A real Dropbox login is a manual check. `check-web.py` opens the connect sheet and sees the three providers.
 
@@ -597,7 +628,7 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Risks.** A restore over a stack the admin edited after the archive was taken. The confirmation names the archive's time and the app. The aside folder is the rollback. A schedule that stops an app every night is visible on the app page, and the default is off, so installing Hearth does not start stopping apps.
 
-**Tests.** `check-server.py` sets a schedule, marks it due, checks a new archive appears and an eighth archive is pruned, then restores an older archive and checks the compose file matches that archive. A `..` archive name is refused and the stack folder is unchanged. `check-engine.py` restores the tiny app on Kiri and checks the same container name comes back running. `check-web.py` opens the app page, sees the schedule control, and confirms a restore.
+**Tests.** `check-server.py` sets a schedule, marks it due, checks a new archive appears and an eighth archive is pruned, then restores an older archive and checks the compose file matches that archive. A `..` archive name is refused and the stack folder is unchanged. `check-docker.py` restores the tiny app on Kiri and checks the same container name comes back running. `check-web.py` opens the app page, sees the schedule control, and confirms a restore.
 
 ## What this plan will not regress
 
@@ -617,8 +648,9 @@ These are Hearth's, they are tested, and no phase replaces them with the CasaOS 
 | --- | --- | --- | --- |
 | Kiri (`kiri.service`, `/run/kiri/docker.sock`) | 0 and 13 | The default engine | It speaks the Docker Engine API, so the existing CLI reaches it. A private runtime would throw away `--docker` and `fake-docker` |
 | Docker Engine | 0 and 13, optional | Fallback for the rows in decision 22 | Kiri refuses those rows today. Hearth does not reimplement GPUs or macvlan |
-| `zip` | 2, also used by 7 | Unpack a store and build a download archive, rejecting paths that escape the destination | No zip helper in the workspace. `unzip` on PATH is the path-traversal bug |
-| `ureq` | 2 and 14 | Download a store zip, and exchange an OAuth code | Already used by `crates/kit/src/notify.rs`. Not re-exported, so `hearthd` depends on it directly rather than growing a second HTTP stack |
+| `ureq` | 2 and 14 | Download a store zip, and exchange an OAuth code | Already a dependency of `crates/kit` (`ureq` 3 in `crates/kit/Cargo.toml`). It moves to `[workspace.dependencies]` so `hearthd` and kit share one copy. Not a second HTTP stack |
+| `zip` | 2, also used by 7 | Unpack a store and build a download archive, rejecting paths that escape the destination | No zip helper in the workspace. `unzip` on PATH is the path-traversal bug. The crate is declared in `[workspace.dependencies]`, next to `ureq` |
+| `sha2` | 7 and 13 | Hash share tokens and check a release checksum | Already what `crates/kit/src/auth.rs` uses (`sha2` 0.10, `Sha256`). It moves to `[workspace.dependencies]`. Phase 7 exports kit's private `hash_token` instead of hashing beside it |
 | `findmnt`, `lsblk`, `mount`, `umount` | 8 | Block devices and mounts | `sysinfo` reports usage of mounted filesystems. It does not mount them |
 | `udevil`, `devmon` | 8 | USB auto-mount | CasaOS's installer already uses them. A private udev agent is a second daemon |
 | `mergerfs` | 9 | The pool CasaOS calls merge storage | Reimplementing FUSE is the kind of new system this plan is avoiding |
@@ -630,10 +662,11 @@ No other crate is added. In particular: no Docker SDK and no Kiri SDK, no Samba 
 
 ## Open questions
 
-1. **Where `check-engine.py` has to pass.** Phase 0 skips an engine that is not installed, so a machine with neither Kiri nor Docker stays green. Phases 3, 5, 6, and 15 are not done until the Kiri half has run without skipping. Phase 1b's fallback path is not done until the Docker Engine half has run without skipping. This repo's CI has neither engine today. Is each of those runs this project's CI, or a manual run recorded on the pull request?
+1. **What the Hearth process runs as.** A root unit can mount, write Samba's files, and restart the machine. An unprivileged unit plus a privileged helper needs a polkit rule whose command list is fixed (mount, umount, smbpasswd, systemctl restart of Hearth's own units, power). Beacon answers this for itself with `is_root` in `crates/beacond/src/system.rs`: without root it shows the network and applies nothing. Hearth has not chosen. Phase 8 does not start until this is answered, and `--allow-power` uses the same answer rather than a second path.
+2. **Whether Kiri is the default engine at launch.** Decision 22 is the target: Kiri first, Docker Engine as the fallback. Kiri's Linux packages exist and are beta, with no apt or dnf repository yet (the packaging note under decision 22). The other choice is dockerd as the primary engine until those packages are stable, with Kiri selectable. Phase 13's unit follows whichever answer this gets.
 
 ## Suggested order
 
-0 (Kiri, then Docker Engine), 1, 1b, 2, 2b, 3, then the Kiri half of the real-engine check must be green before 4, 5, 6, and 15. The Docker half must be green before 1b's fallback is called done. File work (7) can proceed in parallel with 4–6 because it does not share files with install except `zip`. Disks (8, 9, 10) wait until phase 3 has settled `--data-root`. Accounts (12) land before Samba (11), so a share's `valid users` already have Samba passwords. Cloud (14) can follow the file browser (7); it does not wait on disks. The installer (13) is last, so the unit, the port choice, the Kiri package, the optional Docker package, the amd64 and arm64 tarballs, and the package list cover every flag the earlier phases added.
+Phase 0 is the gate. Its pull request records a non-skipped `check-docker.py` run on dockerd and one with `DOCKER_HOST=unix:///run/kiri/docker.sock`. Phases 1, 1b, 2, 2b, and 3 start after that, in that order. Then 4, 5, and 6. File work (7) can proceed beside 4–6 because it does not share the install path except the `zip` crate. Phase 7b (kit helpers) lands before 8, and 8 waits on the privilege question. Disks continue 9, 10. Accounts (12) land before Samba (11) so a share's users exist; phase 11 is what runs `smbpasswd -a`. Cloud (14) can follow the file browser. The installer (13) is last, so the unit, the port, the engine group, `After=`, and the package list match the phases above. Scheduled backups (15) follow phase 5's update path and the phase 0 gate.
 
-The largest gaps, in the order a CasaOS user would hit them, are: Hearth has never talked to a real engine, Kiri or Docker; it cannot add a store URL or install that store's compose file unchanged, and it cannot tell that Kiri would refuse the file; it cannot mount disks, build a mergerfs pool, or share a folder; the file manager cannot copy, edit, or share; there is one user; backups are manual; and there is no installer, systemd unit, or self-update.
+The largest gaps, in the order a CasaOS user would hit them, are: Hearth has never talked to a real engine, Kiri or Docker; it cannot add a store URL or install that store's compose file unchanged, and it cannot tell that Kiri would refuse the file; it cannot mount disks, build a mergerfs pool, or share a folder; the file browser cannot copy or search names, though rename already moves inside the root; there is one user; backups are manual; and there is no installer, systemd unit, or self-update.
