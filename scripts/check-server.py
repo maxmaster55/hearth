@@ -922,7 +922,15 @@ def pool(hearthd):
                 f.write("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(listing) + "\nEOF\n")
             os.chmod(os.path.join(shims, name), 0o755)
         path = os.path.join(tmp, "priv.sock")
-        seen, listener = helper_stand_in(path, lambda seen: {"ok": True, "done": ["write pool units"]})
+        def answer(seen):
+            text = json.dumps(seen[-1])
+            if "refused" in text:
+                return {"error": "the stand-in refuses", "done": []}
+            if "halfway" in text:
+                return {"error": "the stand-in stopped halfway", "done": ["run systemctl daemon-reload"]}
+            return {"ok": True, "done": ["write pool units"]}
+
+        seen, listener = helper_stand_in(path, answer)
         port = free_port()
         env = os.environ.copy()
         env.update(PATH=shims + os.pathsep + env.get("PATH", ""), HEARTH_PRIV_SOCKET=path,
@@ -945,6 +953,16 @@ def pool(hearthd):
             ws.send({"type": "set_pool", "members": [disks["a"]]})
             error = ws.of("error")
             check("a pool of one disk is refused", error and "at least two" in error["text"], error)
+            current = {"op": "write_mount", "pools": [{"mount_point": root, "members": [disks["a"], disks["b"]]}]}
+            ws.send({"type": "set_pool", "members": [disks["a"], disks["b"], "/refused"]})
+            error = ws.of("error")
+            check("a refused pool change is not undone, since nothing changed",
+                  error and "refuses" in error["text"] and len(seen) == 1, (error, seen))
+            ws.send({"type": "set_pool", "members": [disks["a"], disks["b"], "/halfway"]})
+            error = ws.of("error")
+            check("a pool change that failed halfway goes back to the pool before",
+                  error and "halfway" in error["text"] and len(seen) == 3 and seen[2] == current, (error, seen))
+            del seen[:]
             ws.send({"type": "set_pool", "members": [disks["a"], disks["b"], disks["c"]]})
             staged = ws.wait(lambda m: m["type"] in ("storage", "error") and (m["type"] == "error" or m["change"]))
             check("growing the pool asks the helper and waits for Keep", staged and staged["type"] == "storage"

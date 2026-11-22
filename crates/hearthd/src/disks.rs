@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use hearth_kit::host::output;
 use hearth_kit::places::{self, LOCAL_FS, MOUNT_BASE, UNIT_DIR};
-use hearth_kit::stage::{apply_or_restore, confirm_time, Staged};
+use hearth_kit::stage::{confirm_time, Staged};
 use hearth_proto::{AppState, BlockDev, MountPoint, ServerMsg, Storage, StorageChange};
 use serde_json::{json, Value};
 
-use crate::privileged::ask;
+use crate::privileged::{ask, ask_how_far};
 use crate::{apps, preflight, Shared};
 
 /// Seconds a change waits for Keep; tests shorten it.
@@ -189,6 +189,16 @@ async fn go(shared: &Shared, from: &Touched, to: &Touched) -> Result<(), String>
         ask(request).await?;
     }
     Ok(())
+}
+
+/// Everything mounted now, from `findmnt --json --list`.
+async fn findmnt() -> Result<Value, String> {
+    let list = output(
+        "findmnt",
+        &["--json", "--list", "--output", "TARGET,SOURCE,FSTYPE"],
+    )
+    .await?;
+    serde_json::from_str(&list).map_err(|e| format!("findmnt's list was not understood: {e}"))
 }
 
 async fn devices(data_root: &Path) -> Result<Vec<BlockDev>, String> {
@@ -375,13 +385,12 @@ pub async fn unmount(shared: &Arc<Shared>, target: String) -> Reply {
             "Hearth unmounts only folders in {MOUNT_BASE} or directly in the data root."
         ));
     }
-    let list = output(
-        "findmnt",
-        &["--json", "--list", "--output", "TARGET,SOURCE,FSTYPE"],
-    )
-    .await?;
-    let list: Value = serde_json::from_str(&list)
-        .map_err(|e| format!("findmnt's list was not understood: {e}"))?;
+    if pool_members(&shared.config.data_root).contains(&target) {
+        return Err(format!(
+            "{target} is in the pool. Take it out of the pool first."
+        ));
+    }
+    let list = findmnt().await?;
     let (source, fstype) =
         mounted_at(&list, &target).ok_or_else(|| format!("Nothing is mounted at {target}."))?;
     // `/dev/sda1[/home]`: a subvolume or a bind mount, which a plain mount
@@ -443,9 +452,11 @@ pub async fn keep(shared: &Arc<Shared>, keep: bool) -> Reply {
 }
 
 /// The managed apps that keep files on one of `members`: a bind source
-/// under the data root that exists on that member's disk.
+/// under the data root that exists on that member's disk. An app whose
+/// file cannot be read is counted, since it might.
 fn apps_on(shared: &Shared, members: &[String]) -> Vec<String> {
     let root = &shared.config.data_root;
+    let real_root = real(root);
     apps::scan_stacks(&shared.config.stacks)
         .into_iter()
         .filter(|stack| {
@@ -456,11 +467,19 @@ fn apps_on(shared: &Shared, members: &[String]) -> Vec<String> {
                 kiri: false,
                 taken: Vec::new(),
             };
-            let text = std::fs::read_to_string(&stack.file).unwrap_or_default();
-            preflight::bind_sources(&text, &host)
-                .unwrap_or_default()
+            let sources = std::fs::read_to_string(&stack.file)
+                .map_err(|e| e.to_string())
+                .and_then(|text| preflight::bind_sources(&text, &host));
+            let Ok(sources) = sources else {
+                return true;
+            };
+            sources
                 .iter()
-                .filter_map(|source| source.strip_prefix(root).ok())
+                .filter_map(|s| {
+                    s.strip_prefix(root)
+                        .or_else(|_| s.strip_prefix(&real_root))
+                        .ok()
+                })
                 .any(|rel| members.iter().any(|m| Path::new(m).join(rel).exists()))
         })
         .map(|stack| stack.id)
@@ -508,12 +527,35 @@ pub async fn set_pool(shared: &Arc<Shared>, members: Vec<String>) -> Reply {
             removed.join(", ")
         ));
     }
-    // A pool that fails to come up goes back to the one before at once.
-    apply_or_restore(ask(pool_request(&root, &wanted)), || {
-        ask(pool_request(&root, &current))
-    })
-    .await
-    .map_err(|e| format!("The pool was not changed: {e}"))?;
+    // Another program's mergerfs pool at the data root, such as CasaOS's:
+    // the helper takes it over, and there is no going back to it.
+    let list = findmnt().await?;
+    let take_over = current.is_empty()
+        && mounted_at(&list, &root.display().to_string())
+            .is_some_and(|(_, fstype)| fstype == "fuse.mergerfs");
+    if let Err((e, changed)) = ask_how_far(pool_request(&root, &wanted)).await {
+        // Half done goes back to the pool before at once; a refusal
+        // changed nothing and is left alone.
+        if changed && !take_over {
+            let _ = ask(pool_request(&root, &current)).await;
+        }
+        drop(staged);
+        broadcast(shared).await;
+        return Err(format!("The pool was not changed: {e}"));
+    }
+    if take_over {
+        drop(staged);
+        shared.emit(
+            None,
+            format!(
+                "Hearth now runs the pool at {}, joining {}. The pool it replaced cannot be put back from here.",
+                root.display(),
+                wanted.join(", ")
+            ),
+        );
+        broadcast(shared).await;
+        return Ok(Vec::new());
+    }
     let note = if wanted.is_empty() {
         format!("the pool at {} removed", root.display())
     } else {

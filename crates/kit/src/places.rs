@@ -43,19 +43,36 @@ pub fn unit_name(path: &Path) -> String {
 }
 
 /// The mount unit of a pool: mergerfs joining `members` at `mount_point`.
+/// It needs its members mounted first: without them mergerfs would join
+/// empty folders on the system disk, and apps would write there.
 pub fn render_pool(mount_point: &Path, members: &[PathBuf]) -> String {
     let what: Vec<String> = members.iter().map(|m| m.display().to_string()).collect();
     format!(
-        "{UNIT_MARK}\n[Unit]\nDescription=Hearth pool at {where_}\n\n[Mount]\nWhat={what}\nWhere={where_}\nType=fuse.mergerfs\nOptions={POOL_OPTIONS}\n\n[Install]\nWantedBy=multi-user.target\n",
+        "{UNIT_MARK}\n[Unit]\nDescription=Hearth pool at {where_}\nRequiresMountsFor={needs}\n\n[Mount]\nWhat={what}\nWhere={where_}\nType=fuse.mergerfs\nOptions={POOL_OPTIONS}\n\n[Install]\nWantedBy=multi-user.target\n",
         where_ = mount_point.display(),
+        needs = what.join(" "),
         what = what.join(":"),
     )
+}
+
+/// The mount unit that brings a pool's member disk back at boot, by the
+/// file system's UUID, which survives a disk changing its `/dev` name.
+pub fn render_member(mount_point: &Path, uuid: &str, fstype: &str) -> String {
+    format!(
+        "{UNIT_MARK}\n[Unit]\nDescription=Hearth pool disk at {where_}\n\n[Mount]\nWhat=/dev/disk/by-uuid/{uuid}\nWhere={where_}\nType={fstype}\nOptions=nosuid,nodev\n\n[Install]\nWantedBy=multi-user.target\n",
+        where_ = mount_point.display(),
+    )
+}
+
+/// Whether a unit [`render_pool`] wrote, rather than a member's.
+pub fn is_pool_unit(text: &str) -> bool {
+    text.lines().next() == Some(UNIT_MARK) && text.lines().any(|l| l == "Type=fuse.mergerfs")
 }
 
 /// The members of a pool, from the unit [`render_pool`] wrote; empty when
 /// `text` is not such a unit.
 pub fn pool_members(text: &str) -> Vec<String> {
-    if text.lines().next() != Some(UNIT_MARK) {
+    if !is_pool_unit(text) {
         return Vec::new();
     }
     text.lines()
@@ -132,6 +149,10 @@ mod tests {
         ];
         let text = render_pool(Path::new("/DATA"), &members);
         assert_eq!(pool_members(&text), ["/mnt/hearth/a", "/mnt/hearth/b"]);
+        assert!(text.contains("RequiresMountsFor=/mnt/hearth/a /mnt/hearth/b\n"));
+        let member = render_member(&members[0], "1234-ABCD", "exfat");
+        assert!(!is_pool_unit(&member) && pool_members(&member).is_empty());
+        assert!(member.contains("What=/dev/disk/by-uuid/1234-ABCD\n"));
         assert!(pool_members("[Mount]\nWhat=/x:/y\n").is_empty(), "not ours");
         // LocalStorage's OpenAPI `Merge` example, all of it.
         let options = text

@@ -54,7 +54,8 @@ fn device_row(device: &BlockDev, pool: &[String]) -> String {
         if pool.contains(&point.path) {
             about.push("in the pool".into());
         }
-        if point.hearth {
+        // A pool member leaves the pool before it is unmounted.
+        if point.hearth && !pool.contains(&point.path) {
             buttons.push_str(&format!(
                 r#"<button class="more" data-unmount="{}" type="button">Unmount</button>"#,
                 dom::esc(&point.path)
