@@ -104,18 +104,17 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
             for app in &waiting {
                 match update(shared, app) {
                     Ok(()) => started += 1,
-                    Err(_) => skipped.push(app.name.clone()),
+                    Err(reason) => skipped.push(reason),
                 }
             }
-            let text = match (started, skipped.is_empty()) {
+            let mut text = match (started, skipped.is_empty()) {
                 (0, true) => "Everything is up to date.".to_owned(),
-                (_, true) => format!("Updating {started} {}.", plural(started, "app")),
-                (_, false) => format!(
-                    "Updating {started} {}. Skipped {}: not created with Compose, so Hearth cannot recreate them.",
-                    plural(started, "app"),
-                    skipped.join(", ")
-                ),
+                _ => format!("Updating {started} {}.", plural(started, "app")),
             };
+            for reason in skipped {
+                text.push(' ');
+                text.push_str(&reason);
+            }
             Ok(vec![ServerMsg::Notice { text }])
         }
         ClientMsg::CheckUpdates => {
@@ -329,6 +328,9 @@ pub fn refresh_sources(shared: &Arc<Shared>) -> Result<(), String> {
             // No receivers just means no browser is open.
             let _ = shared.wire.send(reply);
         }
+        let checked = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || note_store_updates(&checked)).await;
+        let _ = shared.refresh_apps().await;
     });
     Ok(())
 }
@@ -400,6 +402,12 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     let file = apps::compose_path(&app.id, &shared.containers.read().unwrap(), &shared.config.stacks).ok_or_else(|| {
         format!("{} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.", app.name)
     })?;
+    let from_store = shared.store_updates.read().unwrap().contains(&app.id);
+    if from_store {
+        // Busy now means busy later too; refuse before the file changes.
+        drop(shared.jobs.claim(&app.id)?);
+        take_store_file(shared, app, &file)?;
+    }
     let steps = vec![
         shared.compose(&app.id, &file, &["pull"]),
         shared.compose(&app.id, &file, &["up", "--detach", "--remove-orphans"]),
@@ -417,7 +425,12 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
                 for image in &images {
                     updatable.remove(image);
                 }
-                shared.emit(Some(&name), format!("{name} updated"));
+                let how = if from_store {
+                    " to its store's new compose file"
+                } else {
+                    ""
+                };
+                shared.emit(Some(&name), format!("{name} updated{how}"));
             } else {
                 shared.emit(Some(&name), format!("Updating {name} failed"));
             }
@@ -425,11 +438,92 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     )
 }
 
+/// Writes the store's newer compose file over a managed app's, the way an
+/// edit is saved, unless the admin changed the file since Hearth wrote it.
+fn take_store_file(shared: &Arc<Shared>, app: &App, file: &Path) -> Result<(), String> {
+    let new = store::entry(&shared.catalogs(), &app.id)
+        .map(|entry| entry.text)
+        .ok_or_else(|| format!("{} is no longer in any store.", app.name))?;
+    let current = std::fs::read_to_string(file)
+        .map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+    if shared.db.installed_file(&app.id).as_deref() != Some(current.as_str()) {
+        return Err(format!(
+            "{}'s compose file was changed after it was installed, so Hearth does not write the store's new file over it. Open the file to compare it with the store's, or remove the app and install it again.",
+            app.name
+        ));
+    }
+    store::check_compose(&new)?;
+    fits_engine(shared, &app.id, &new)?;
+    let dir = file.parent().unwrap_or(file);
+    let plan = preflight::check(&new, &host(shared, &app.id, dir, shared.side_for(&app.id)))?;
+    make_folders(&plan)?;
+    write_compose(file, &new)?;
+    shared.db.set_installed_file(&app.id, Some(&new));
+    shared.store_updates.write().unwrap().remove(&app.id);
+    Ok(())
+}
+
+/// Finds the managed apps whose store now has a different compose file
+/// than the one Hearth installed, and tells the admin about new ones. An
+/// app installed before Hearth kept the installed file takes the store's
+/// current file as its baseline when the two still match.
+pub fn note_store_updates(shared: &Arc<Shared>) {
+    let files = store::files(&shared.catalogs());
+    let managed: Vec<String> = shared
+        .snapshot
+        .borrow()
+        .apps
+        .iter()
+        .filter(|a| a.managed)
+        .map(|a| a.id.clone())
+        .collect();
+    let mut found = std::collections::HashSet::new();
+    for id in managed {
+        let Some(store_text) = files.get(&id) else {
+            continue;
+        };
+        let installed = match shared.db.installed_file(&id) {
+            Some(text) => text,
+            None => {
+                let current = apps::compose_file(&shared.config.stacks.join(&id))
+                    .and_then(|file| std::fs::read_to_string(file).ok());
+                if current.as_deref() == Some(store_text.as_str()) {
+                    shared.db.set_installed_file(&id, Some(store_text));
+                }
+                continue;
+            }
+        };
+        if &installed != store_text {
+            found.insert(id);
+        }
+    }
+    let news = {
+        let mut known = shared.store_updates.write().unwrap();
+        let news = found.difference(&known).count();
+        *known = found;
+        news
+    };
+    if news > 0 {
+        shared.emit(
+            None,
+            format!(
+                "The stores have a new compose file for {news} {}",
+                plural(news, "app")
+            ),
+        );
+    }
+}
+
 /// Compares each image in use with what its registry serves now.
 pub async fn check_updates(shared: &Arc<Shared>) {
+    {
+        let shared = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || note_store_updates(&shared)).await;
+    }
     // The scheduled pass and a click share this. A down or too-old engine
     // is skipped; the next pass asks again.
     if shared.docker().api_version().await.is_err() {
+        let _ = shared.refresh_apps().await;
         return;
     }
     // Each image is read from the engine that runs it: Kiri and Docker
@@ -450,10 +544,20 @@ pub async fn check_updates(shared: &Arc<Shared>) {
         if local.is_empty() {
             continue;
         }
-        if let Ok(remote) = shared.docker().remote_digest(&image).await {
-            if !local.contains(&remote) {
+        match shared.docker().remote_digest(&image).await {
+            Ok(remote) if !local.contains(&remote) => {
                 found.insert(image);
             }
+            Ok(_) => {}
+            // Without the plugin no image can be checked: say so once.
+            Err(e) if docker::missing_buildx(&e) => {
+                shared.emit(
+                    None,
+                    "Hearth cannot check images for updates: the docker CLI has no buildx plugin. Install docker-buildx (Kiri's full package includes it).",
+                );
+                break;
+            }
+            Err(_) => {}
         }
     }
     let news = {
@@ -578,14 +682,14 @@ fn install_file(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     let plan = preflight::check(&compose, &host(shared, &id, &dir, placement.side))?;
     // Folders first: if one cannot be made, no compose file is left behind
     // to mark the app as installed.
-    for folder in &plan.create {
-        std::fs::create_dir_all(folder)
-            .map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
-    }
+    make_folders(&plan)?;
     let file = dir.join(apps::COMPOSE_NAMES[0]);
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(&file, &compose))
         .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
+    // What the store's later files are compared against, and what tells an
+    // admin's edit apart from the file as installed.
+    shared.db.set_installed_file(&id, Some(&compose));
     // Recorded before anything starts, so every later command for this app,
     // including a retry after a failed install, goes to the same engine.
     shared
@@ -628,19 +732,8 @@ fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     store::check_compose(&text)?;
     // An app stays on the engine it was installed on; it is never moved, so
     // it can never be running on both.
-    let state = shared.engines.state();
-    if shared.side_for(&id) == Side::Main && state.main == engine::Kind::Kiri {
-        if let Some(reason) = engine::kiri_refusal(&text) {
-            return Err(format!(
-                "{reason} This app runs on Kiri. To run it on Docker Engine, remove it and install it again."
-            ));
-        }
-    }
-    // Write beside the file and rename, so a crash never leaves half of it.
-    let temp = file.with_extension("tmp");
-    std::fs::write(&temp, &text)
-        .and_then(|()| std::fs::rename(&temp, &file))
-        .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
+    fits_engine(shared, &id, &text)?;
+    write_compose(&file, &text)?;
     let name = find(shared, &id)
         .map(|a| a.name)
         .unwrap_or_else(|_| apps::display_name(&id));
@@ -665,6 +758,37 @@ fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     }])
 }
 
+/// Refuses a file the engine a managed app already runs on would refuse.
+/// An app is never moved, so it can never be running on both.
+fn fits_engine(shared: &Shared, id: &str, text: &str) -> Result<(), String> {
+    let state = shared.engines.state();
+    if shared.side_for(id) == Side::Main && state.main == engine::Kind::Kiri {
+        if let Some(reason) = engine::kiri_refusal(text) {
+            return Err(format!(
+                "{reason} This app runs on Kiri. To run it on Docker Engine, remove it and install it again."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes beside the file and renames, so a crash never leaves half of it.
+fn write_compose(file: &Path, text: &str) -> Result<(), String> {
+    let temp = file.with_extension("tmp");
+    std::fs::write(&temp, text)
+        .and_then(|()| std::fs::rename(&temp, file))
+        .map_err(|e| format!("Cannot write {}: {e}", file.display()))
+}
+
+/// Creates the bind folders a preflight plan allows.
+fn make_folders(plan: &preflight::Plan) -> Result<(), String> {
+    for folder in &plan.create {
+        std::fs::create_dir_all(folder)
+            .map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
+    }
+    Ok(())
+}
+
 /// What `preflight` checks app `id` against, for a stack in `dir` on `side`.
 fn host(shared: &Shared, id: &str, dir: &Path, side: Side) -> preflight::Host {
     let taken = shared
@@ -672,6 +796,8 @@ fn host(shared: &Shared, id: &str, dir: &Path, side: Side) -> preflight::Host {
         .read()
         .unwrap()
         .iter()
+        // The app's own ports are not in the way of a new file for it.
+        .filter(|c| apps::app_id(c) != id)
         .flat_map(|c| &c.ports)
         .map(|p| (p.host, p.proto.clone()))
         .collect();
@@ -726,6 +852,7 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
             };
             shared.db.set_pin(&app_id, false);
             shared.db.set_app_engine(&app_id, None);
+            shared.db.set_installed_file(&app_id, None);
             match (deleted, delete_data) {
                 (Ok(()), true) => {
                     shared.emit(Some(&title), format!("{title} and its data were removed"))

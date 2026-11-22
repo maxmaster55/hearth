@@ -300,6 +300,18 @@ fn to_store_app(entry: Entry, installed: &[String], engines: engine::State) -> S
     }
 }
 
+/// Every store's compose text by install id, and by older folder id too.
+pub fn files(catalogs: &[Catalog]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for entry in entries(catalogs) {
+        if let Some(legacy) = entry.legacy_id {
+            out.entry(legacy).or_insert_with(|| entry.text.clone());
+        }
+        out.entry(entry.id).or_insert(entry.text);
+    }
+    out
+}
+
 /// The catalog app whose install id or older folder id is `id`.
 pub fn entry(catalogs: &[Catalog], id: &str) -> Option<CatalogEntry> {
     entries(catalogs)

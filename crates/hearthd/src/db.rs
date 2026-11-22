@@ -44,6 +44,9 @@ pub const MIGRATIONS: &[&str] = &[
         error TEXT
     );
 ",
+    "
+    CREATE TABLE installed (app TEXT PRIMARY KEY, text TEXT NOT NULL) WITHOUT ROWID;
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -72,6 +75,11 @@ pub trait Store {
     fn app_engine(&self, app: &str) -> Option<String>;
     /// Records the engine, or forgets it with `None`.
     fn set_app_engine(&self, app: &str, engine: Option<&str>);
+    /// The compose file Hearth last wrote for a managed app, to tell an
+    /// admin's edit from the file as installed.
+    fn installed_file(&self, app: &str) -> Option<String>;
+    /// Records the file written, or forgets it with `None`.
+    fn set_installed_file(&self, app: &str, text: Option<&str>);
 }
 
 impl Store for Db {
@@ -162,6 +170,26 @@ impl Store for Db {
                 [app, engine],
             ),
             None => c.execute("DELETE FROM engines WHERE app = ?1", [app]),
+        });
+    }
+
+    fn installed_file(&self, app: &str) -> Option<String> {
+        self.run("read installed file", |c| {
+            c.query_row("SELECT text FROM installed WHERE app = ?1", [app], |row| {
+                row.get(0)
+            })
+            .optional()
+        })
+        .flatten()
+    }
+
+    fn set_installed_file(&self, app: &str, text: Option<&str>) {
+        self.run("write installed file", |c| match text {
+            Some(text) => c.execute(
+                "INSERT OR REPLACE INTO installed (app, text) VALUES (?1, ?2)",
+                [app, text],
+            ),
+            None => c.execute("DELETE FROM installed WHERE app = ?1", [app]),
         });
     }
 }

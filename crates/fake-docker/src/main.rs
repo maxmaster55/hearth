@@ -464,6 +464,10 @@ fn main() {
             let repo = image.rsplit_once(':').map_or(image, |(repo, _)| repo);
             println!("{}", json!([format!("{repo}@sha256:{}", hex(image))]));
         }
+        // `FAKE_DOCKER_NO_BUILDX=1` acts out a CLI without the plugin.
+        Some("buildx") if std::env::var_os("FAKE_DOCKER_NO_BUILDX").is_some() => {
+            fail("docker: 'buildx' is not a docker command.\nSee 'docker --help'")
+        }
         Some("buildx") => {
             let image = positional(rest, &["--format"])
                 .get(2)
