@@ -121,11 +121,11 @@ pub fn v2_store_id(root: &Path) -> Option<String> {
     }
     let text = std::fs::read_to_string(root.join("store.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // The same rule as an app's `x-casaos` id: short, lowercase, no
+    // markup or control characters to show as a store's name.
     json["store_id"]
         .as_str()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+        .and_then(crate::apps::clean_store_id)
 }
 
 /// The compose text with a v2 `meta.json` folded into its `x-casaos` block,
@@ -134,14 +134,30 @@ pub fn v2_store_id(root: &Path) -> Option<String> {
 /// the compose file into `meta.json`; a field the compose file still has
 /// wins. What gets installed is the store's file, never this.
 fn with_meta(compose: &str, meta: &Path) -> String {
-    let Ok(meta) = std::fs::read_to_string(meta) else {
+    let Ok(text) = std::fs::read_to_string(meta) else {
         return compose.to_owned();
     };
-    // JSON is YAML, so one parser reads both.
-    let (Ok(mut doc), Ok(serde_yaml_ng::Value::Mapping(meta))) = (
-        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(compose),
-        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&meta),
-    ) else {
+    let parsed = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| e.to_string())
+        .and_then(|json| serde_yaml_ng::to_value(json).map_err(|e| e.to_string()));
+    let fields = match parsed {
+        Ok(serde_yaml_ng::Value::Mapping(fields)) => fields,
+        Ok(_) => {
+            eprintln!(
+                "hearthd: {} is not a JSON object; ignoring it.",
+                meta.display()
+            );
+            return compose.to_owned();
+        }
+        Err(e) => {
+            eprintln!(
+                "hearthd: {} is not valid JSON ({e}); ignoring it.",
+                meta.display()
+            );
+            return compose.to_owned();
+        }
+    };
+    let Ok(mut doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(compose) else {
         return compose.to_owned();
     };
     let Some(root) = doc.as_mapping_mut() else {
@@ -149,9 +165,13 @@ fn with_meta(compose: &str, meta: &Path) -> String {
     };
     let block = root
         .entry("x-casaos".into())
-        .or_insert_with(|| serde_yaml_ng::Value::Mapping(Default::default()));
+        .or_insert(serde_yaml_ng::Value::Null);
+    // `x-casaos:` with nothing after it is null, not a mapping.
+    if block.is_null() {
+        *block = serde_yaml_ng::Value::Mapping(Default::default());
+    }
     if let Some(block) = block.as_mapping_mut() {
-        for (key, value) in meta {
+        for (key, value) in fields {
             block.entry(key).or_insert(value);
         }
     }
@@ -464,6 +484,32 @@ mod tests {
             compose(&one(&root), "demoapp"),
             std::fs::read_to_string(file).ok()
         );
+    }
+
+    #[test]
+    fn meta_json_fills_an_empty_block_and_a_bad_one_is_skipped() {
+        let dir = scratch(&[]);
+        let root = dir.path();
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join("store.json"),
+            "{\"store_id\": \"Bad\\nName <b>\"}",
+        )
+        .unwrap();
+        for (app, meta) in [("one", "{\"tagline\": \"Filled\"}"), ("two", "not json")] {
+            let folder = root.join("apps").join(app);
+            std::fs::create_dir_all(&folder).unwrap();
+            let compose =
+                format!("name: {app}\nservices:\n  web:\n    image: example/{app}\nx-casaos:\n");
+            std::fs::write(folder.join("docker-compose.yml"), compose).unwrap();
+            std::fs::write(folder.join("meta.json"), meta).unwrap();
+        }
+        // A store_id that is not a clean id is not used as a name.
+        assert_eq!(v2_store_id(root), None);
+        let apps = list(&one(root), &[], engine::State::default());
+        let by_id = |id: &str| apps.iter().find(|a| a.id == id).unwrap();
+        assert_eq!(by_id("one").tagline, "Filled");
+        assert_eq!(by_id("two").tagline, "");
     }
 
     #[test]

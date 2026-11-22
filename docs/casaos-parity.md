@@ -428,7 +428,7 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Contract.** `meta.json` fills the fields the v2 build removed from the compose file (`docs/specs/compose-and-x-casaos.md`, the "moves to meta.json" list). The bytes written to the stack folder are the store's `docker-compose.yml`, not a file Hearth assembled. `store.json`'s `store_id` is the source name.
 
-**Reuse.** The phase 2 source table. `kind` gains `v2`.
+**Reuse.** The phase 2 source table. Its `kind` stays the transport (folder or zip); v1 or v2 is read from the layout each time, since a source can change layout between refreshes.
 
 **Risks.** A store that publishes both `Apps/` and `dist/` must be detected as v2 when `store.json` exists, so Hearth does not list every app twice.
 

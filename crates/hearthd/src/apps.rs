@@ -203,7 +203,7 @@ where
     Ok(serde_yaml_ng::from_value(value).unwrap_or_default())
 }
 
-fn clean_store_id(raw: &str) -> Option<String> {
+pub(crate) fn clean_store_id(raw: &str) -> Option<String> {
     let id = raw.trim().to_ascii_lowercase();
     let ok = (1..=128).contains(&id.len())
         && !id.starts_with('.')
