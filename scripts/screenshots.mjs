@@ -11,7 +11,7 @@
 // `npx playwright install chromium`, or a machine that already has them).
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,8 +23,15 @@ const { chromium } = require("playwright");
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outFlag = process.argv.indexOf("--out");
+if (outFlag > 0 && !process.argv[outFlag + 1]) {
+  console.error("screenshots: --out needs a folder");
+  process.exit(2);
+}
 const out = outFlag > 0 ? resolve(process.argv[outFlag + 1]) : join(root, "docs", "screenshots");
 const PASSWORD = "screenshots-only";
+// How long each demo server runs before the first picture, so the live
+// charts have some samples worth a look.
+const SETTLE_MS = 20000;
 
 // Each server, and the pages to capture: [file name, hash, what to wait for].
 const SERVERS = [
@@ -33,7 +40,7 @@ const SERVERS = [
     bin: "hearthd",
     web: "web",
     pages: [
-      ["home", "#home", "#grid .tile"],
+      ["home", "#home", "#cpu-num"],
       ["apps", "#apps", "#apps-grid .tile, #grid .tile"],
       ["app", "#app/jellyfin", "#app-name"],
       ["store", "#store", "#store-grid .tile"],
@@ -86,22 +93,31 @@ async function waitFor(url, ms = 15000) {
 
 async function capture(browser, server) {
   const port = await freePort();
+  const bin = join(root, "target", "release", server.bin);
+  if (!existsSync(bin)) {
+    throw new Error(`${bin} is missing; run cargo build --release -p ${server.bin} first`);
+  }
   const data = mkdtempSync(join(tmpdir(), `${server.name}-shots-`));
   const child = spawn(
-    join(root, "target", "release", server.bin),
+    bin,
     ["--demo", "--bind", `127.0.0.1:${port}`, "--web", join(root, server.web), "--data", data],
     { stdio: ["ignore", "ignore", "inherit"] },
   );
+  const exited = new Promise((_, fail) => {
+    child.on("error", fail);
+    child.on("exit", (code) => fail(new Error(`${server.bin} exited early (${code})`)));
+  });
+  exited.catch(() => {});
   const base = `http://127.0.0.1:${port}`;
   try {
-    await waitFor(base);
-    // Let the demo settle: some samples make the live charts worth a look.
-    await new Promise((r) => setTimeout(r, 20000));
+    await Promise.race([waitFor(base), exited]);
+    await Promise.race([new Promise((r) => setTimeout(r, SETTLE_MS)), exited]);
     for (const run of RUNS) {
       const context = await browser.newContext(run.options);
       const setup = await context.request.post(`${base}/api/setup`, { data: { password: PASSWORD } });
       if (!setup.ok()) {
-        await context.request.post(`${base}/api/login`, { data: { password: PASSWORD } });
+        const login = await context.request.post(`${base}/api/login`, { data: { password: PASSWORD } });
+        if (!login.ok()) throw new Error(`${server.name}: sign-in failed (${login.status()})`);
       }
       const page = await context.newPage();
       for (const [file, hash, ready] of run.all ? server.pages : server.pages.slice(0, 1)) {
