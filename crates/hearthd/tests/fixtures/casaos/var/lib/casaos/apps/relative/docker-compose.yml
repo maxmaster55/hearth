@@ -1,0 +1,5 @@
+services:
+  web:
+    image: example/relative:1
+    volumes:
+      - ./data:/data

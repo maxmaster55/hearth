@@ -1,0 +1,3 @@
+services:
+  web:
+    image: example/taken:1

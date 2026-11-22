@@ -1,0 +1,8 @@
+services:
+  syncthing:
+    image: syncthing/syncthing:1
+    volumes:
+      - /DATA/AppData/syncthing/config:/var/syncthing
+x-casaos:
+  title:
+    en_us: Syncthing

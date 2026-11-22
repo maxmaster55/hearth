@@ -343,7 +343,45 @@ def main():
             if base.failed:
                 print("--- hearthd output ---")
                 print(open(log_path).read()[-4000:])
+    adopt_running(args, docker, env)
     sys.exit(1 if base.failed else 0)
+
+
+def adopt_running(args, docker, env):
+    """A stack CasaOS-style already `compose up`'d is adopted by
+    `--import-casaos --apply` without recreating its container."""
+    project = f"hearthadopt-{os.getpid()}"
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = os.path.join(tmp, "casaos", "apps", project)
+        os.makedirs(folder)
+        file = os.path.join(folder, "docker-compose.yml")
+        with open(file, "w") as handle:
+            handle.write(f"name: {project}\nservices:\n  web:\n    image: {IMAGE}\n"
+                         "    command: [\"sh\", \"-c\", \"sleep 3600\"]\n")
+        try:
+            up = subprocess.run([docker, "compose", "--project-name", project, "--file", file, "up", "--detach"],
+                                cwd=folder, capture_output=True, text=True, env=env, timeout=180)
+            base.check("a CasaOS-style stack is running", up.returncode == 0, last_line(up.stderr))
+            if up.returncode != 0:
+                return
+            ids = lambda: run_docker(docker, env, ["ps", "--quiet", "--no-trunc", "--filter",
+                                                   f"label=com.docker.compose.project={project}"]).stdout.split()
+            before = ids()
+            command = [args.hearthd, "--import-casaos", os.path.join(tmp, "casaos"),
+                       "--casaos-conf", os.path.join(tmp, "none.conf"), "--data", os.path.join(tmp, "data"),
+                       "--data-root", tmp, "--web", os.path.join(ROOT, "web"),
+                       "--docker", docker, "--docker-host", args.docker_host]
+            dry = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            base.check("the dry run lists the app and changes nothing",
+                       dry.returncode == 0 and f"adopt  {project}" in dry.stdout
+                       and not os.path.exists(os.path.join(tmp, "data", "stacks", project)), dry.stdout + dry.stderr)
+            applied = subprocess.run(command + ["--apply"], capture_output=True, text=True, timeout=180)
+            base.check("--apply adopts it", applied.returncode == 0 and f"ok     {project}" in applied.stdout,
+                       applied.stdout[-400:] + applied.stderr[-400:])
+            after = ids()
+            base.check("the running container was adopted, not recreated", before and before == after, (before, after))
+        finally:
+            compose_down(docker, env, project, file)
 
 
 def drive(args, docker, env, port, published, catalog, data, files, log, log_path, procs, api, app_id, host_id):

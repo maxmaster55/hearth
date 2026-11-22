@@ -18,6 +18,7 @@ const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
 const CASAOS_ROOT: &str = "/DATA";
 
 /// What one install is checked against.
+#[derive(Clone)]
 pub struct Host {
     /// The app's stack folder, which may not exist yet.
     pub stack: PathBuf,
@@ -40,6 +41,27 @@ pub struct Plan {
 
 /// Checks `text` against the host, and returns what to create.
 pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
+    let plan = check_binds(text, host)?;
+    let doc = parse(text)?;
+    let lookup = |name: &str| lookup(&host.vars, name);
+    for Port { port, proto, ip } in ports(&doc, &lookup)? {
+        let listed = host
+            .taken
+            .iter()
+            .any(|(p, other)| *p == port && other.eq_ignore_ascii_case(&proto));
+        if listed || bound(port, &proto, ip.as_deref()) {
+            return Err(format!(
+                "Port {port}/{proto} is already in use on this server. Stop what uses it, \
+                 or change the port in the file."
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+/// The bind half of `check`: for a file whose containers may already be
+/// running, so their own ports are not in the way.
+pub fn check_binds(text: &str, host: &Host) -> Result<Plan, String> {
     let doc = parse(text)?;
     let lookup = |name: &str| lookup(&host.vars, name);
     let mut plan = Plan::default();
@@ -76,19 +98,17 @@ pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
             ));
         }
     }
-    for Port { port, proto, ip } in ports(&doc, &lookup)? {
-        let listed = host
-            .taken
-            .iter()
-            .any(|(p, other)| *p == port && other.eq_ignore_ascii_case(&proto));
-        if listed || bound(port, &proto, ip.as_deref()) {
-            return Err(format!(
-                "Port {port}/{proto} is already in use on this server. Stop what uses it, \
-                 or change the port in the file."
-            ));
-        }
-    }
     Ok(plan)
+}
+
+/// Every bind source in the file, absolute, as `check` sees them.
+pub fn bind_sources(text: &str, host: &Host) -> Result<Vec<PathBuf>, String> {
+    let doc = parse(text)?;
+    let lookup = |name: &str| lookup(&host.vars, name);
+    Ok(binds(&doc, &lookup, &host.stack)?
+        .into_iter()
+        .map(|bind| bind.source)
+        .collect())
 }
 
 /// The app's own folder under the data root, `<data root>/AppData/<id>`,
