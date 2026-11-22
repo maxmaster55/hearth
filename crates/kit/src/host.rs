@@ -65,15 +65,18 @@ pub fn write(path: &Path, text: &str, secret: bool) -> Result<(), String> {
 /// Makes `dir` hold exactly `units` among the files whose names start with
 /// `prefix`: writes each `(name, text)` and deletes the caller's files the
 /// list no longer names. Files without the prefix belong to someone else
-/// and are left alone. `secret` says which names get the secret mode.
-/// Returns what was done, line by line.
+/// and are left alone. `secret` says which names get the secret mode, and
+/// `secret_group`, if given, is the group each secret file is handed to as
+/// soon as it is written, so the service that reads it can. What was done
+/// goes into `log` line by line, also when a later write fails.
 pub fn sync_units(
     dir: &Path,
     prefix: &str,
     units: &[(String, String)],
     secret: impl Fn(&str) -> bool,
-) -> Result<Vec<String>, String> {
-    let mut log = Vec::new();
+    secret_group: Option<&str>,
+    log: &mut Vec<String>,
+) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -86,10 +89,17 @@ pub fn sync_units(
         }
     }
     for (name, text) in units {
-        write(&dir.join(name), text, secret(name))?;
+        let path = dir.join(name);
+        let secret = secret(name);
+        write(&path, text, secret)?;
+        if let (true, Some(group)) = (secret, secret_group) {
+            let _ = std::process::Command::new(find("chgrp").unwrap_or_else(|| "chgrp".into()))
+                .args([group, &path.to_string_lossy()])
+                .status();
+        }
     }
     log.push(format!("Wrote {} units to {}.", units.len(), dir.display()));
-    Ok(log)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -105,17 +115,26 @@ mod tests {
             .flatten()
             .find(|entry| entry.path().is_file())
             .map(|entry| entry.file_name().to_string_lossy().into_owned());
+        let bare = std::ffi::OsStr::new("/nonexistent");
         if let Some(program) = in_sbin {
-            let bare = std::ffi::OsStr::new("/nonexistent");
             assert_eq!(
                 find_in(bare, &SBIN, &program),
                 Some(PathBuf::from("/usr/sbin").join(&program))
             );
         }
-        // PATH comes first.
+        // The same with a made-up sbin, so it is checked on any host.
         let dir = std::env::temp_dir().join(format!("hearth-kit-find-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let sbin = dir.join("sbin");
+        std::fs::create_dir_all(&sbin).unwrap();
+        std::fs::write(sbin.join("tool"), "").unwrap();
+        let sbin_str = sbin.to_string_lossy().into_owned();
+        assert_eq!(find_in(bare, &[&sbin_str], "tool"), Some(sbin.join("tool")));
+        // PATH comes first.
         std::fs::write(dir.join("tool"), "").unwrap();
+        assert_eq!(
+            find_in(dir.as_os_str(), &[&sbin_str], "tool"),
+            Some(dir.join("tool"))
+        );
         assert_eq!(
             find_in(dir.as_os_str(), &SBIN, "tool"),
             Some(dir.join("tool"))
@@ -145,7 +164,16 @@ mod tests {
             ("10-me-lan.network".to_owned(), "lan".to_owned()),
             ("10-me-wg.netdev".to_owned(), "key".to_owned()),
         ];
-        let log = sync_units(&dir, "10-me-", &units, |name| name.ends_with(".netdev")).unwrap();
+        let mut log = Vec::new();
+        sync_units(
+            &dir,
+            "10-me-",
+            &units,
+            |name| name.ends_with(".netdev"),
+            None,
+            &mut log,
+        )
+        .unwrap();
         assert_eq!(
             log.first().map(String::as_str),
             Some("Removed 10-me-old.network.")

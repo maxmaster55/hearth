@@ -20,7 +20,9 @@ pub fn confirm_time(var: &str) -> Duration {
 
 /// Runs `attempt`, the new settings going on. When it fails, runs
 /// `restore`, the previous settings going back on whatever the attempt half
-/// did, and returns the attempt's failure.
+/// did, and returns the attempt's failure. What `restore` returns is not
+/// looked at: the attempt's failure is the one to report, and the caller's
+/// next apply tries again.
 pub async fn apply_or_restore<R, B: std::future::Future>(
     attempt: impl std::future::Future<Output = Result<R, String>>,
     restore: impl FnOnce() -> B,
@@ -74,9 +76,13 @@ impl<T: Clone> Staged<T> {
     }
 
     /// Records that `next` was applied over what ran before, and starts the
-    /// wait. Returns the number to pass to [`Staged::expired`] when the
-    /// wait is over.
-    pub fn applied_now(&mut self, next: T, note: String, wait: Duration) -> u64 {
+    /// wait. Returns the number to pass to [`Staged::take_back_if`] when the
+    /// wait is over. Refused while another change is waiting, since what it
+    /// would go back to has not been kept.
+    pub fn applied_now(&mut self, next: T, note: String, wait: Duration) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
         self.generation += 1;
         let previous = std::mem::replace(&mut self.applied, next);
         self.pending = Some(Pending {
@@ -85,7 +91,7 @@ impl<T: Clone> Staged<T> {
             note,
             generation: self.generation,
         });
-        self.generation
+        Some(self.generation)
     }
 
     /// Whether the change numbered `generation` is still waiting, so its
@@ -101,8 +107,21 @@ impl<T: Clone> Staged<T> {
         self.pending.take().map(|p| (p.note, p.previous))
     }
 
+    /// Goes back from the change numbered `generation` only, for its timer:
+    /// if that change was kept and another applied since, the newer one is
+    /// not this timer's to take back.
+    pub fn take_back_if(&mut self, generation: u64) -> Option<T> {
+        if self.expired(generation) {
+            self.take_back()
+        } else {
+            None
+        }
+    }
+
     /// Ends the wait by going back: the previous settings are what is
     /// applied again. Returns them, for the caller to put on the system.
+    /// The state says "gone back" from here on, even if putting them on
+    /// the system then fails; the caller reports that failure.
     pub fn take_back(&mut self) -> Option<T> {
         let pending = self.pending.take()?;
         self.applied = pending.previous.clone();
@@ -141,17 +160,31 @@ mod tests {
     #[test]
     fn a_change_waits_then_is_kept_or_taken_back() {
         let mut staged = Staged::new(1);
-        let first = staged.applied_now(2, "one to two".into(), Duration::from_secs(60));
+        let first = staged
+            .applied_now(2, "one to two".into(), Duration::from_secs(60))
+            .unwrap();
+        // Nothing new goes on while that one waits.
+        assert_eq!(
+            staged.applied_now(9, "no".into(), Duration::from_secs(60)),
+            None
+        );
         assert_eq!((*staged.applied(), *staged.kept()), (2, 1));
         assert!(staged.waiting().is_some() && staged.expired(first));
         assert_eq!(staged.take_back(), Some(1));
         assert_eq!((*staged.applied(), staged.waiting()), (1, None));
         assert!(!staged.expired(first));
 
-        let second = staged.applied_now(3, "one to three".into(), Duration::from_secs(60));
+        let second = staged
+            .applied_now(3, "one to three".into(), Duration::from_secs(60))
+            .unwrap();
         assert_eq!(staged.keep(), Some(("one to three".to_owned(), 1)));
         assert_eq!(*staged.kept(), 3);
-        // The old timer finds nothing of its own to take back.
-        assert!(!staged.expired(second) && staged.take_back().is_none());
+        // A newer change is not the old timer's to take back.
+        staged
+            .applied_now(4, "three to four".into(), Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(staged.take_back_if(second), None);
+        assert_eq!(*staged.applied(), 4);
+        assert_eq!(staged.take_back(), Some(3));
     }
 }

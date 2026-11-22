@@ -166,22 +166,22 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
         ));
     }
     let wait = confirm_time(CONFIRM_VAR);
+    // Only this function applies, under `applying`, after checking nothing
+    // waits, so the stage takes it.
     let generation = shared
         .stage
         .lock()
         .unwrap()
         .staged
-        .applied_now(draft, note, wait);
+        .applied_now(draft, note, wait)
+        .expect("nothing was waiting");
     *shared.asleep_sent.lock().unwrap() = None;
     broadcast(shared);
     let shared = shared.clone();
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
-        let still_waiting = shared.stage.lock().unwrap().staged.expired(generation);
-        if still_waiting {
-            let why = "Nobody pressed Keep in time, so the earlier settings are back.";
-            let _ = revert(&shared, why).await;
-        }
+        let why = "Nobody pressed Keep in time, so the earlier settings are back.";
+        let _ = go_back(&shared, why, Some(generation)).await;
     });
     Ok(())
 }
@@ -213,14 +213,22 @@ pub async fn keep(shared: &Arc<Shared>) -> Result<(), String> {
 /// Goes back to the settings from before the last apply. The draft stays,
 /// so the change can be corrected and tried again.
 pub async fn revert(shared: &Arc<Shared>, why: &str) -> Result<(), String> {
+    go_back(shared, why, None).await
+}
+
+/// Goes back from the waiting change, or, for a timer, only from the change
+/// numbered `only`: checked under `applying`, so a change kept and replaced
+/// while the timer woke up stays.
+async fn go_back(shared: &Arc<Shared>, why: &str, only: Option<u64>) -> Result<(), String> {
     let _guard = shared.applying.lock().await;
-    let previous = shared
-        .stage
-        .lock()
-        .unwrap()
-        .staged
-        .take_back()
-        .ok_or("There is nothing to go back from.")?;
+    let previous = {
+        let mut stage = shared.stage.lock().unwrap();
+        match only {
+            Some(generation) => stage.staged.take_back_if(generation),
+            None => stage.staged.take_back(),
+        }
+    }
+    .ok_or("There is nothing to go back from.")?;
     let result = shared.system.apply(&previous).await;
     *shared.asleep_sent.lock().unwrap() = None;
     shared.emit(why);

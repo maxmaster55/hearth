@@ -517,22 +517,15 @@ impl Real {
     /// no longer has.
     fn sync_units(&self, rendered: &Rendered, log: &mut Vec<String>) -> Result<(), String> {
         let dir = Path::new(NETWORKD_DIR);
-        let done = hearth_kit::host::sync_units(
+        // networkd runs as its own user and must read the keys.
+        hearth_kit::host::sync_units(
             dir,
             UNIT_PREFIX,
             &rendered.networkd,
             render::secret_file,
-        )?;
-        for (name, _) in &rendered.networkd {
-            if render::secret_file(name) {
-                // networkd runs as its own user and must read the key.
-                let _ = std::process::Command::new("chgrp")
-                    .args(["systemd-network", &dir.join(name).to_string_lossy()])
-                    .status();
-            }
-        }
-        log.extend(done);
-        Ok(())
+            Some("systemd-network"),
+            log,
+        )
     }
 
     async fn set_asleep(&self, macs: &[String]) {
