@@ -24,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -723,6 +724,63 @@ def store_updates(hearthd):
             ws.sock.close()
 
 
+def privileged_helper(hearthd):
+    """Power goes through hearth-priv's socket. A stand-in records the one
+    JSON request and refuses a second, so nothing here needs root."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "priv.sock")
+        seen = []
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(path)
+        listener.listen(4)
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                data = b""
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                seen.append(json.loads(data))
+                reply = {"ok": True, "done": ["run systemctl reboot"]} if len(seen) == 1 else {"error": "the stand-in takes one request"}
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+                conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        port = free_port()
+        env = os.environ.copy()
+        env["HEARTH_PRIV_SOCKET"] = path
+        env["DOCKER_HOST"] = "unix://" + os.path.join(tmp, "no-docker.sock")
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--data", os.path.join(tmp, "data"), "--allow-power"], stderr=log, env=env)
+        try:
+            _, ws = login(port)
+            ws.send({"type": "power", "action": "restart"})
+            notice = ws.wait(lambda m: m["type"] in ("notice", "error"))
+            check("power asks the helper, and says what happened", notice and notice["type"] == "notice"
+                  and seen == [{"op": "power", "action": "reboot"}], (notice, seen))
+            ws.send({"type": "power", "action": "shut_down"})
+            error = ws.wait(lambda m: m["type"] in ("notice", "error"))
+            check("a refusal from the helper is shown", error and error["type"] == "error"
+                  and "one request" in error["text"] and seen[1] == {"op": "power", "action": "poweroff"}, (error, seen))
+            listener.close()
+            os.unlink(path)
+            ws.send({"type": "power", "action": "restart"})
+            error = ws.wait(lambda m: m["type"] in ("notice", "error"))
+            check("a missing helper is named", error and error["type"] == "error" and "hearth-priv.socket" in error["text"], error)
+            ws.sock.close()
+        finally:
+            server.terminate()
+            server.wait()
+            log.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -739,6 +797,7 @@ def main():
     install_checks(args.hearthd)
     custom_install(args.hearthd)
     store_updates(args.hearthd)
+    privileged_helper(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")

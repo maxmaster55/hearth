@@ -1,0 +1,17 @@
+# Hearth's privileged helper. hearthd (user hearth) connects here; each
+# connection starts one hearth-priv@.service as root for one request.
+# Install to /etc/systemd/system/ with hearth-priv@.service.
+[Unit]
+Description=Hearth privileged helper socket
+
+[Socket]
+ListenStream=/run/hearth/priv.sock
+SocketUser=root
+SocketGroup=hearth
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target

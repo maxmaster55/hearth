@@ -14,6 +14,7 @@ mod files;
 mod host;
 mod ops;
 mod preflight;
+mod privileged;
 mod runline;
 mod smart;
 mod sources;
@@ -421,7 +422,9 @@ Moving from CasaOS (prints a report and exits; nothing starts without --apply):
 Off unless asked for, because each is as powerful as a root shell:
   --allow-terminal  a web terminal on the host and inside containers
   --files DIR       a file browser confined to DIR
-  --allow-power     restart and shut down the machine from the UI";
+  --allow-power     restart and shut down the machine from the UI, through
+                    hearth-priv; /etc/hearth/helper.conf must say
+                    allow_power = true as well";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {

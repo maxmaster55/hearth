@@ -1,0 +1,12 @@
+[package]
+name = "hearth-priv"
+description = "Hearth's privileged helper: one checked request per connection, as root."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hearth-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "process", "time"] }
