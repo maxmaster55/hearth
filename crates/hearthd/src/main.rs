@@ -17,6 +17,7 @@ mod ops;
 mod preflight;
 mod privileged;
 mod runline;
+mod shares;
 mod smart;
 mod sources;
 mod store;
@@ -100,7 +101,7 @@ pub struct Shared {
     /// The missing buildx plugin was reported; it is said once.
     pub buildx_reported: std::sync::atomic::AtomicBool,
     pub health: RwLock<HashMap<String, DiskHealth>>,
-    /// A mount or unmount waiting for Keep.
+    /// A mount, unmount, pool or share change waiting for Keep.
     pub mounts: disks::Staging,
 }
 

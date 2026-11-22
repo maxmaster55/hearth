@@ -130,6 +130,8 @@ light or dark setting.
   that crashed. Shown on Home and, if you give an address, pushed through
   ntfy or a webhook.
 - **Storage.** Every disk, with SMART health when `smartctl` can read it.
+  With `--allow-mount`: mount, pool, format, SMB shares for named people or
+  guests, and shares on other machines.
 - **Files.** Browse, upload, and download the folder you give with
   `--files`. Select several to copy, move (also to another disk), delete,
   or download as one zip. Edit text files, look at pictures, see a
@@ -159,7 +161,7 @@ light or dark setting.
 | `--allow-terminal` | off | Web terminal on the host and in containers |
 | `--files DIR` | off | File browser confined to `DIR` |
 | `--allow-power` | off | Restart and shut down from the UI, through `hearth-priv` (below) |
-| `--allow-mount` | off | List disks, mount and unmount them, join them into a mergerfs pool at the data root (each change undone unless kept within a minute), and turn USB auto-mount on or off, through `hearth-priv` |
+| `--allow-mount` | off | List disks, mount and unmount them, join them into a mergerfs pool at the data root (each change undone unless kept within a minute), turn USB auto-mount on or off, share folders over SMB, and connect to shares on other machines, through `hearth-priv` |
 
 A new install uses the compose file's `name` as the stack folder, the Compose
 project name, and `AppID`. An app installed by an older Hearth used the
@@ -211,7 +213,9 @@ helper mounts, shares and pools only under `/mnt/hearth` and the data root,
 and only where every folder above is owned by root and writable by nobody
 else, so keep the data root itself `root:root 0755` and give `hearth` the
 folders inside it (such as `AppData`). Mounts always get `nosuid,nodev`.
-Samba shares and passwords are only for accounts you add to the
+Sharing folders needs `samba`, and connecting to another machine's share
+needs `cifs-utils`. A remote share's login is kept in a 0600 file in the
+data folder, not in the database. Samba shares and passwords are only for accounts you add to the
 `hearth-share` group (uid 1000 and up), never root, so Hearth cannot reset
 anyone else's password. Shares, pools and mount points on a network or FUSE
 file system are refused for pool members and mount points, since a server
@@ -368,6 +372,6 @@ the machine it runs on, so it fails on one that is running hot.
 
 - Hearth: several servers in one UI, more users and roles, two-factor
   login, a reverse proxy with HTTPS, scheduled backups and one-click restore,
-  VMs, RAID or ZFS, network shares.
+  VMs, RAID or ZFS.
 - Beacon: UPnP, several internet connections with failover, VLANs, DNS over
   TLS, traffic history per device, a second Wi-Fi band at once.

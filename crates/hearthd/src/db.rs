@@ -1,12 +1,13 @@
 //! What Hearth adds to the shared database: metric history, pinned apps,
-//! what each managed app was installed from, and file share links.
+//! what each managed app was installed from, file share links, and Samba
+//! and remote shares.
 //!
 //! All SQL lives here and in `hearth_kit::db`.
 
 use std::collections::HashSet;
 
 pub use hearth_kit::db::Db;
-use hearth_proto::{HistoryPoint, Range};
+use hearth_proto::{HistoryPoint, Range, SmbShare};
 use rusqlite::{params, OptionalExtension};
 
 /// Schema changes, applied in order. Append; never edit one that has shipped.
@@ -57,6 +58,22 @@ pub const MIGRATIONS: &[&str] = &[
         write INTEGER NOT NULL DEFAULT 0
     );
 ",
+    "
+    CREATE TABLE samba_shares (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        path TEXT NOT NULL,
+        read_only INTEGER NOT NULL,
+        guest INTEGER NOT NULL,
+        users TEXT NOT NULL
+    );
+    CREATE TABLE samba_users (name TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE remote_shares (
+        target TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        credentials TEXT NOT NULL
+    ) WITHOUT ROWID;
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -97,6 +114,16 @@ pub struct Share {
     pub write: bool,
 }
 
+/// A share on another machine. Its login is in the file at `credentials`
+/// (mount.cifs's format, mode 0600), never in the database; empty for a
+/// guest login.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remote {
+    pub target: String,
+    pub source: String,
+    pub credentials: String,
+}
+
 /// Hearth's own tables.
 pub trait Store {
     fn add_sample(&self, sample: &Sample);
@@ -121,6 +148,16 @@ pub trait Store {
     fn remove_share(&self, id: i64) -> bool;
     /// Revokes the links to `path` and to anything inside it.
     fn remove_shares_under(&self, path: &str);
+    /// The Samba shares, in the order they were added.
+    fn samba_shares(&self) -> Vec<SmbShare>;
+    /// Replaces every Samba share with `shares`.
+    fn set_samba_shares(&self, shares: &[SmbShare]) -> bool;
+    /// The people whose Samba password Hearth has set.
+    fn samba_users(&self) -> HashSet<String>;
+    fn add_samba_user(&self, name: &str);
+    fn remotes(&self) -> Vec<Remote>;
+    fn add_remote(&self, remote: &Remote) -> bool;
+    fn remove_remote(&self, target: &str) -> bool;
 }
 
 fn share_row(row: &rusqlite::Row) -> rusqlite::Result<Share> {
@@ -301,6 +338,94 @@ impl Store for Db {
             )
         });
     }
+
+    // ---- Samba and remote shares
+
+    fn samba_shares(&self) -> Vec<SmbShare> {
+        self.run("read samba shares", |c| {
+            let mut statement = c.prepare(
+                "SELECT name, path, read_only, guest, users FROM samba_shares ORDER BY id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let users: String = row.get(4)?;
+                Ok(SmbShare {
+                    name: row.get(0)?,
+                    path: row.get(1)?,
+                    read_only: row.get(2)?,
+                    guest: row.get(3)?,
+                    users: users.split_whitespace().map(str::to_owned).collect(),
+                })
+            })?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn set_samba_shares(&self, shares: &[SmbShare]) -> bool {
+        self.run("write samba shares", |c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("DELETE FROM samba_shares", [])?;
+            for share in shares {
+                tx.execute(
+                    "INSERT INTO samba_shares (name, path, read_only, guest, users) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![share.name, share.path, share.read_only, share.guest, share.users.join(" ")],
+                )?;
+            }
+            tx.commit()
+        })
+        .is_some()
+    }
+
+    fn samba_users(&self) -> HashSet<String> {
+        self.run("read samba users", |c| {
+            let mut statement = c.prepare("SELECT name FROM samba_users")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn add_samba_user(&self, name: &str) {
+        self.run("add samba user", |c| {
+            c.execute(
+                "INSERT OR IGNORE INTO samba_users (name) VALUES (?1)",
+                [name],
+            )
+        });
+    }
+
+    fn remotes(&self) -> Vec<Remote> {
+        self.run("read remote shares", |c| {
+            let mut statement =
+                c.prepare("SELECT target, source, credentials FROM remote_shares ORDER BY target")?;
+            let rows = statement.query_map([], |row| {
+                Ok(Remote {
+                    target: row.get(0)?,
+                    source: row.get(1)?,
+                    credentials: row.get(2)?,
+                })
+            })?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn add_remote(&self, remote: &Remote) -> bool {
+        self.run("add remote share", |c| {
+            c.execute(
+                "INSERT INTO remote_shares (target, source, credentials) VALUES (?1, ?2, ?3)",
+                params![remote.target, remote.source, remote.credentials],
+            )
+        })
+        .is_some()
+    }
+
+    fn remove_remote(&self, target: &str) -> bool {
+        self.run("remove remote share", |c| {
+            c.execute("DELETE FROM remote_shares WHERE target = ?1", [target])
+        })
+        .is_some_and(|n| n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -384,5 +509,40 @@ mod tests {
         db.remove_shares_under("music");
         let left: Vec<_> = db.shares(50).into_iter().map(|s| s.path).collect();
         assert_eq!(left, ["music2", "m_sic/x"]);
+    }
+
+    #[test]
+    fn samba_shares_are_replaced_whole_and_keep_their_order() {
+        let db = Db::in_memory(MIGRATIONS);
+        let share = |name: &str, users: &[&str]| SmbShare {
+            name: name.into(),
+            path: format!("/DATA/{name}"),
+            read_only: false,
+            guest: users.is_empty(),
+            users: users.iter().map(|u| u.to_string()).collect(),
+        };
+        let shares = [share("media", &["alice", "bob"]), share("drop", &[])];
+        assert!(db.set_samba_shares(&shares));
+        assert_eq!(db.samba_shares(), shares);
+        assert!(db.set_samba_shares(&shares[1..]));
+        assert_eq!(db.samba_shares(), &shares[1..]);
+        // One name, whatever its case: Samba would join the two.
+        assert!(!db.set_samba_shares(&[share("a", &[]), share("A", &[])]));
+        assert_eq!(
+            db.samba_shares(),
+            &shares[1..],
+            "a failed write changes nothing"
+        );
+        db.add_samba_user("alice");
+        db.add_samba_user("alice");
+        assert_eq!(db.samba_users().len(), 1);
+        let remote = Remote {
+            target: "/mnt/hearth/nas".into(),
+            source: "//nas/films".into(),
+            credentials: "/var/lib/hearth/cifs/nas.cred".into(),
+        };
+        assert!(db.add_remote(&remote) && !db.add_remote(&remote));
+        assert_eq!(db.remotes(), [remote.clone()]);
+        assert!(db.remove_remote(&remote.target) && db.remotes().is_empty());
     }
 }

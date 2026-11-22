@@ -38,6 +38,16 @@ pub enum Request {
         fstype: String,
         #[serde(default)]
         options: Vec<String>,
+        /// A remote share's login, for `cifs` only. The password reaches
+        /// mount.cifs in its environment, never on a command line.
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        /// The user and group a `cifs` share's files show as, so the
+        /// account that asked can read and write them.
+        #[serde(default)]
+        owner: Option<(u32, u32)>,
     },
     Umount {
         target: String,
@@ -49,6 +59,9 @@ pub enum Request {
     /// Every share Hearth wants, written whole to the helper's own file.
     SambaConf {
         shares: Vec<Share>,
+        /// Whether to add the options Macs want (Samba's `fruit` module).
+        #[serde(default)]
+        mac: bool,
     },
     Smbpasswd {
         username: String,
@@ -93,6 +106,9 @@ pub struct Share {
     pub users: Vec<String>,
     #[serde(default)]
     pub read_only: bool,
+    /// Open to anyone on the network, without a password.
+    #[serde(default)]
+    pub guest: bool,
 }
 
 /// The programs the helper may run. A step names one of these, never a
@@ -122,14 +138,22 @@ impl Program {
     }
 }
 
+/// A secret a program needs, handed over where `ps` cannot show it.
+#[derive(Debug, PartialEq)]
+pub enum Secret {
+    Stdin(String),
+    /// An environment variable of the program alone.
+    Env(&'static str, String),
+}
+
 /// One thing the helper does.
 #[derive(Debug, PartialEq)]
 pub enum Step {
     Run {
         program: Program,
         args: Vec<String>,
-        /// Sent on standard input and never logged (a password).
-        stdin: Option<String>,
+        /// Never logged, and never in the argument list.
+        secret: Option<Secret>,
     },
     Mkdir(PathBuf),
     Write {
@@ -361,7 +385,8 @@ fn person(machine: &Machine, name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{name} is not in the hearth-share group, so Hearth does not share with it"
+            "{name} is not in the {} group, so Hearth does not share with it",
+            places::SHARE_GROUP
         ))
     }
 }
@@ -452,13 +477,35 @@ fn file_safe(what: &str, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn render_samba(shares: &[(String, PathBuf, Vec<String>, bool)]) -> String {
+/// Options from CasaOS's `InitSambaConfig` that Macs want: SMB2 at least,
+/// and the `fruit` module for Finder's metadata.
+const MAC_OPTIONS: &str = "   min protocol = SMB2\n   ea support = yes\n   vfs objects = fruit streams_xattr\n   fruit:metadata = stream\n   fruit:model = MacSamba\n   fruit:veto_appledouble = no\n   fruit:posix_rename = yes\n   fruit:zero_file_id = yes\n   fruit:wipe_intentionally_left_blank_rfork = yes\n   fruit:delete_empty_adfiles = yes\n";
+
+/// A checked share: name, folder, people, read-only, open to guests.
+type Checked = (String, PathBuf, Vec<String>, bool, bool);
+
+/// The helper's Samba file. It never sets `force user`: each person reads
+/// and writes as themselves, and a guest as Samba's guest account.
+pub fn render_samba(shares: &[Checked], mac: bool) -> String {
     let mut text = String::from("# Written by hearth-priv. Changes are replaced.\n");
-    for (name, path, users, read_only) in shares {
+    let guests = shares.iter().any(|share| share.4);
+    if mac || guests {
+        // Before the shares, so they take these as their defaults.
+        text.push_str("\n[global]\n");
+        if guests {
+            text.push_str("   map to guest = bad user\n");
+        }
+        if mac {
+            text.push_str(MAC_OPTIONS);
+        }
+    }
+    for (name, path, users, read_only, guest) in shares {
+        let yes = |on: &bool| if *on { "yes" } else { "no" };
         text.push_str(&format!(
-            "\n[{name}]\n   path = {}\n   browseable = yes\n   read only = {}\n   guest ok = no\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n",
+            "\n[{name}]\n   path = {}\n   browseable = yes\n   read only = {}\n   guest ok = {}\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n",
             path.display(),
-            if *read_only { "yes" } else { "no" }
+            yes(read_only),
+            yes(guest),
         ));
         if !users.is_empty() {
             text.push_str(&format!("   valid users = {}\n", users.join(" ")));
@@ -467,13 +514,31 @@ fn render_samba(shares: &[(String, PathBuf, Vec<String>, bool)]) -> String {
     text
 }
 
+/// A remote share's user name, which goes into the option list: nothing
+/// that would end the option or start another.
+fn login_name(value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('-')
+        && !value
+            .chars()
+            .any(|c| c == ',' || c == '=' || c.is_whitespace() || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{value:?} is not a user name Hearth sends to a server"
+        ))
+    }
+}
+
 /// Turns a request into steps, or says why it is refused.
 pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
     let conf = &machine.conf;
     let run = |program, args: Vec<&str>| Step::Run {
         program,
         args: args.into_iter().map(str::to_owned).collect(),
-        stdin: None,
+        secret: None,
     };
     Ok(match request {
         Request::Mount {
@@ -481,6 +546,9 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             target,
             fstype,
             options,
+            username,
+            password,
+            owner,
         } => {
             if !LOCAL_FS.contains(&fstype.as_str()) && !REMOTE_FS.contains(&fstype.as_str()) {
                 return Err(format!("{fstype:?} is not a file system Hearth mounts"));
@@ -524,6 +592,32 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     return Err(format!("the mount option {option:?} is not allowed"));
                 }
             }
+            let cifs = fstype == "cifs";
+            if !cifs && (username.is_some() || password.is_some() || owner.is_some()) {
+                return Err("only a remote share takes a login".into());
+            }
+            // A login, else a guest; the password only in mount.cifs's
+            // environment (`PASSWD`, mount.cifs(8)).
+            let mut login = Vec::new();
+            let mut secret = None;
+            if cifs {
+                match &username {
+                    Some(name) => {
+                        login_name(name)?;
+                        login.push(format!("username={name}"));
+                    }
+                    None => login.push("guest".to_owned()),
+                }
+                if let Some(password) = password {
+                    if username.is_none() || password.contains(['\0', '\n', '\r']) {
+                        return Err("That password cannot be used.".into());
+                    }
+                    secret = Some(Secret::Env("PASSWD", password));
+                }
+                if let Some((uid, gid)) = owner {
+                    login.extend([format!("uid={uid}"), format!("gid={gid}")]);
+                }
+            }
             let target = real("the mount point", &target)?;
             safe_place(machine, &target)?;
             file_safe("the mount point", &target)?;
@@ -542,6 +636,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 .filter(|o| o != "defaults" && o != "nosuid" && o != "nodev")
                 .collect();
             options.extend(["nosuid".to_owned(), "nodev".to_owned()]);
+            options.extend(login);
             let mut args = vec!["-t".to_owned(), fstype];
             args.extend(["-o".to_owned(), options.join(",")]);
             // `--` ends the options, whatever the names look like.
@@ -551,7 +646,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 Step::Run {
                     program: Program::Mount,
                     args,
-                    stdin: None,
+                    secret,
                 },
             ]
         }
@@ -736,24 +831,16 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             }
             steps
         }
-        Request::SambaConf { shares } => {
+        Request::SambaConf { shares, mac } => {
             let mut checked = Vec::new();
             for share in shares {
-                let name_ok = share.name.len() <= 31
-                    && share
-                        .name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric())
-                    && share
-                        .name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'));
-                // Names with a meaning of their own in smb.conf.
-                let special = ["global", "homes", "printers", "print$", "ipc$"]
+                if checked
                     .iter()
-                    .any(|s| share.name.eq_ignore_ascii_case(s));
-                if !name_ok || special {
+                    .any(|c: &Checked| c.0.eq_ignore_ascii_case(&share.name))
+                {
+                    return Err(format!("Two shares are named {}.", share.name));
+                }
+                if !places::share_name(&share.name) {
                     return Err(format!(
                         "{:?} is not a share name Hearth allows",
                         share.name
@@ -771,18 +858,29 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 }
                 safe_place(machine, &path)?;
                 file_safe("a share's folder", &path)?;
-                if share.users.is_empty() {
-                    return Err(format!("Say who may use the share {}.", share.name));
+                // A guest share is everyone's; a list of people would shut
+                // the guests out again.
+                match (share.guest, share.users.is_empty()) {
+                    (false, true) => {
+                        return Err(format!("Say who may use the share {}.", share.name))
+                    }
+                    (true, false) => {
+                        return Err(format!(
+                            "The share {} is open to everyone, so it names no people.",
+                            share.name
+                        ))
+                    }
+                    _ => {}
                 }
                 for user in &share.users {
                     person(machine, user)?;
                 }
-                checked.push((share.name, path, share.users, share.read_only));
+                checked.push((share.name, path, share.users, share.read_only, share.guest));
             }
             vec![
                 Step::Write {
                     path: SAMBA_FILE.into(),
-                    text: render_samba(&checked),
+                    text: render_samba(&checked, mac),
                 },
                 Step::AddLine {
                     path: SAMBA_MAIN.into(),
@@ -802,7 +900,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             vec![Step::Run {
                 program: Program::Smbpasswd,
                 args: vec!["-a".into(), "-s".into(), user],
-                stdin: Some(format!("{password}\n{password}\n")),
+                secret: Some(Secret::Stdin(format!("{password}\n{password}\n"))),
             }]
         }
         Request::Smbcontrol {} => vec![run(Program::Smbcontrol, vec!["all", "reload-config"])],
@@ -965,7 +1063,7 @@ mod tests {
                 args: ["-t", "ext4", "-o", "nosuid,nodev", "--", "/dev/sdb1", &usb]
                     .map(String::from)
                     .to_vec(),
-                stdin: None,
+                secret: None,
             }
         );
         // A whole disk with a file system and no partitions is mountable.
@@ -1173,6 +1271,86 @@ mod tests {
                 .unwrap();
         assert!(!steps[0].describe().contains("hunter2"));
         assert!(ask(json!({ "op": "smbpasswd", "username": "-alex", "password": "x" })).is_err());
+    }
+
+    #[test]
+    fn the_samba_file_names_people_and_never_forces_a_user() {
+        let shares = [
+            (
+                "media".to_owned(),
+                PathBuf::from("/DATA/Media"),
+                vec!["alice".to_owned()],
+                false,
+                false,
+            ),
+            (
+                "drop".to_owned(),
+                PathBuf::from("/DATA/Drop"),
+                vec![],
+                true,
+                true,
+            ),
+        ];
+        let golden = "# Written by hearth-priv. Changes are replaced.\n\n[global]\n   map to guest = bad user\n\n[media]\n   path = /DATA/Media\n   browseable = yes\n   read only = no\n   guest ok = no\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n   valid users = alice\n\n[drop]\n   path = /DATA/Drop\n   browseable = yes\n   read only = yes\n   guest ok = yes\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n";
+        assert_eq!(render_samba(&shares, false), golden);
+        assert!(!golden.contains("force user"));
+        let mac = render_samba(&shares[..1], true);
+        assert!(mac.contains("[global]\n   min protocol = SMB2\n"));
+        assert!(mac.contains("fruit:metadata = stream") && !mac.contains("map to guest"));
+        assert!(!render_samba(&shares[..1], false).contains("[global]"));
+        // Through the request: a guest share names nobody, and the others
+        // name somebody.
+        let conf = |share: Value| ask(json!({ "op": "samba_conf", "shares": [share] }));
+        assert!(conf(json!({ "name": "g", "path": "/tmp", "guest": true })).is_ok());
+        assert!(
+            conf(json!({ "name": "g", "path": "/tmp", "guest": true, "users": ["alex"] })).is_err()
+        );
+        let two = ask(json!({ "op": "samba_conf", "shares": [
+            { "name": "a", "path": "/tmp", "users": ["alex"] },
+            { "name": "A", "path": "/tmp", "users": ["alex"] }
+        ]}));
+        assert!(two.is_err(), "Samba would merge two sections of one name");
+    }
+
+    #[test]
+    fn a_remote_share_password_stays_off_the_command_line() {
+        let target = spot("cifs");
+        let mount = |extra: Value| {
+            let mut request = json!({ "op": "mount", "source": "//nas/films", "target": target, "fstype": "cifs" });
+            for (key, value) in extra.as_object().unwrap() {
+                request[key] = value.clone();
+            }
+            ask(request)
+        };
+        let steps =
+            mount(json!({ "username": "alex", "password": "hunter2 x", "owner": [999, 998] }))
+                .unwrap();
+        let Step::Run { args, secret, .. } = &steps[1] else {
+            panic!()
+        };
+        assert_eq!(
+            args[3], "nosuid,nodev,username=alex,uid=999,gid=998",
+            "{args:?}"
+        );
+        assert!(!args.join(" ").contains("hunter2") && !steps[1].describe().contains("hunter2"));
+        assert_eq!(secret, &Some(Secret::Env("PASSWD", "hunter2 x".into())));
+        let Step::Run { args, secret, .. } = &mount(json!({})).unwrap()[1] else {
+            panic!()
+        };
+        assert!(args[3].ends_with(",guest") && secret.is_none());
+        for bad in [
+            json!({ "username": "a,password=x" }),
+            json!({ "username": "-o" }),
+            json!({ "password": "only a password" }),
+            json!({ "username": "a", "password": "two\nlines" }),
+        ] {
+            assert!(mount(bad.clone()).is_err(), "{bad}");
+        }
+        // A disk takes no login.
+        let usb = spot("cifs-disk");
+        assert!(ask(json!({ "op": "mount", "source": "/dev/sdb1", "target": usb, "fstype": "ext4", "username": "a" })).is_err());
+        let _ = std::fs::remove_dir(&target);
+        let _ = std::fs::remove_dir(&usb);
     }
 
     #[test]

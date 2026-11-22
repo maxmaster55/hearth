@@ -10,7 +10,7 @@ use crate::db::{Installed, Store};
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
-use crate::{apps, disks, notify, now, preflight, runline, store, Shared};
+use crate::{apps, disks, notify, now, preflight, runline, shares, store, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
 /// Backups kept per app; older ones are deleted.
@@ -51,6 +51,13 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::KeepStorage { .. }
         | ClientMsg::SetUsbAutomount { .. }
         | ClientMsg::SetPool { .. }
+        | ClientMsg::SaveShare { .. }
+        | ClientMsg::RemoveShare { .. }
+        | ClientMsg::SetMacClients { .. }
+        | ClientMsg::ImportCasaShares
+        | ClientMsg::AddRemote { .. }
+        | ClientMsg::ConnectRemote { .. }
+        | ClientMsg::RemoveRemote { .. }
         | ClientMsg::Format { .. } => None,
     }
 }
@@ -232,6 +239,22 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::KeepStorage { keep } => disks::keep(shared, keep).await,
         ClientMsg::SetUsbAutomount { on } => disks::set_usb(shared, on).await,
         ClientMsg::SetPool { members } => disks::set_pool(shared, members).await,
+        ClientMsg::SaveShare {
+            previous,
+            share,
+            passwords,
+        } => shares::save(shared, previous, share, passwords).await,
+        ClientMsg::RemoveShare { name } => shares::remove(shared, name).await,
+        ClientMsg::SetMacClients { on } => shares::set_mac(shared, on).await,
+        ClientMsg::ImportCasaShares => shares::import_casaos(shared).await,
+        ClientMsg::AddRemote {
+            source,
+            target,
+            username,
+            password,
+        } => shares::add_remote(shared, source, target, username, password).await,
+        ClientMsg::ConnectRemote { target } => shares::connect(shared, target).await,
+        ClientMsg::RemoveRemote { target } => shares::remove_remote(shared, target).await,
         ClientMsg::Format {
             device,
             confirm,

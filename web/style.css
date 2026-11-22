@@ -374,7 +374,11 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .device-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .keep{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:12px 0;padding:12px 16px;border-radius:16px;background:var(--a3);color:var(--ona3);font-weight:600}
 .keep-actions{display:flex;gap:8px}
-#usb-row,#pool-row{margin-top:12px}
+#usb-row,#pool-row,#mac-row{margin-top:12px}
+.share-person{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin:6px 0}
+.share-person .check{margin:0;min-width:8em}
+.share-person input[type=password]{flex:1;min-width:12em;height:44px;border-radius:14px;border:2px solid var(--mut);background:var(--bg);color:var(--ink);padding:0 14px;font:inherit}
+#shares-panel .panel-head + .panel-head,#remotes{margin-top:8px}
 .source{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
 .source p{margin:2px 0 0;color:var(--mut);font-size:14px;overflow-wrap:anywhere}
 .source .path{font-size:13px}

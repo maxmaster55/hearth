@@ -2,7 +2,9 @@
 //! unmounting and USB auto-mount go through `hearth-priv`
 //! (`privileged.rs`), which checks every request again. A mount or an
 //! unmount is a staged change (kit's `stage`): it is undone unless the
-//! admin keeps it in time, so a wrong unmount puts itself back.
+//! admin keeps it in time, so a wrong unmount puts itself back. Changes to
+//! Samba's shares (`shares.rs`) wait in the same place, so one storage
+//! change waits at a time.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,7 @@ use hearth_proto::{AppState, BlockDev, MountPoint, ServerMsg, Storage, StorageCh
 use serde_json::{json, Value};
 
 use crate::privileged::{ask, ask_how_far};
+use crate::shares::{self, Samba};
 use crate::{apps, preflight, Shared};
 
 /// Seconds a change waits for Keep; tests shorten it.
@@ -26,17 +29,19 @@ const DEVMON_TEMPLATES: [&str; 2] = [
     "/usr/lib/systemd/system/devmon@.service",
     "/lib/systemd/system/devmon@.service",
 ];
-const WAITING: &str = "Keep or undo the last disk change first.";
+pub const WAITING: &str = "Keep or undo the last storage change first.";
 
 /// Mounts by mount point: the source and its file system type.
 pub type Mounts = BTreeMap<String, (String, String)>;
 
-/// What a staged change touched: the mounts it made or took away, and the
-/// pool's members when it changed the pool.
+/// What a staged change touched: the mounts it made or took away, the
+/// pool's members when it changed the pool, and Samba's shares when it
+/// changed them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Touched {
     pub mounts: Mounts,
     pub pool: Option<Vec<String>>,
+    pub samba: Option<Samba>,
 }
 
 /// The disk change waiting for Keep, if any.
@@ -73,7 +78,7 @@ fn pool_request(data_root: &Path, members: &[String]) -> Value {
 
 type Reply = Result<Vec<ServerMsg>, String>;
 
-fn allowed(shared: &Shared) -> Result<(), String> {
+pub fn allowed(shared: &Shared) -> Result<(), String> {
     if shared.config.caps.mount {
         Ok(())
     } else {
@@ -167,7 +172,8 @@ pub fn mounted_at(json: &Value, target: &str) -> Option<(String, String)> {
 }
 
 /// The helper requests that take the machine from `from` to `to`:
-/// unmount what `to` lacks, mount what `from` lacks, then set the pool.
+/// unmount what `to` lacks, mount what `from` lacks, set the pool, then
+/// give Samba its shares and have it read them.
 pub fn requests(from: &Touched, to: &Touched, data_root: &Path) -> Vec<Value> {
     let gone = from
         .mounts
@@ -186,18 +192,46 @@ pub fn requests(from: &Touched, to: &Touched, data_root: &Path) -> Vec<Value> {
         .as_ref()
         .filter(|members| from.pool.as_ref() != Some(*members))
         .map(|members| pool_request(data_root, members));
-    gone.chain(new).chain(pool).collect()
+    let samba = to
+        .samba
+        .as_ref()
+        .filter(|samba| from.samba.as_ref() != Some(*samba))
+        .into_iter()
+        .flat_map(|samba| [shares::samba_request(samba), json!({ "op": "smbcontrol" })]);
+    gone.chain(new).chain(pool).chain(samba).collect()
 }
 
-async fn go(shared: &Shared, from: &Touched, to: &Touched) -> Result<(), String> {
-    for request in requests(from, to, &shared.config.data_root) {
+/// Takes the machine from `from` to `to`, and records Samba's shares once
+/// Samba has them.
+pub async fn go(shared: &Shared, from: &Touched, to: &Touched) -> Result<(), String> {
+    for mut request in requests(from, to, &shared.config.data_root) {
+        match (request["op"].as_str(), request["fstype"].as_str()) {
+            (Some("mount"), Some("cifs")) => shares::add_login(shared, &mut request),
+            // Samba not running reads the file when it starts; the
+            // change stands.
+            (Some("smbcontrol"), _) => {
+                if let Err(e) = ask(request).await {
+                    shared.emit(
+                        None,
+                        format!(
+                            "Samba did not reload ({e}); it reads the shares when it next starts."
+                        ),
+                    );
+                }
+                continue;
+            }
+            _ => {}
+        }
         ask(request).await?;
+    }
+    if let Some(samba) = &to.samba {
+        shares::record(shared, samba);
     }
     Ok(())
 }
 
 /// Everything mounted now, from `findmnt --json --list`.
-async fn findmnt() -> Result<Value, String> {
+pub async fn findmnt() -> Result<Value, String> {
     let list = output(
         "findmnt",
         &["--json", "--list", "--output", "TARGET,SOURCE,FSTYPE"],
@@ -252,11 +286,12 @@ pub async fn storage(shared: &Shared) -> Result<ServerMsg, String> {
         data_root: shared.config.data_root.display().to_string(),
         pool: pool_members(&shared.config.data_root),
         change,
+        shares: shares::state(shared).await,
     }))
 }
 
 /// Tells every open browser how storage stands now.
-async fn broadcast(shared: &Shared) {
+pub async fn broadcast(shared: &Shared) {
     match storage(shared).await {
         // No receivers just means no browser is open.
         Ok(message) => {
@@ -273,7 +308,7 @@ pub async fn page(shared: &Arc<Shared>) -> Reply {
 
 /// Records an applied change and starts its wait. When nobody keeps it in
 /// time, the timer goes back.
-fn stage(
+pub fn stage(
     shared: &Arc<Shared>,
     staged: &mut Staged<Touched>,
     before: Touched,
@@ -334,7 +369,7 @@ pub async fn mount(shared: &Arc<Shared>, device: String, target: String) -> Repl
     let note = format!("{device} mounted at {target}");
     let after = Touched {
         mounts: Mounts::from([(target, (device, fstype))]),
-        pool: None,
+        ..Touched::default()
     };
     stage(shared, &mut staged, Touched::default(), after, note.clone());
     drop(staged);
@@ -412,7 +447,7 @@ pub async fn unmount(shared: &Arc<Shared>, target: String) -> Reply {
     let note = format!("{source} unmounted from {target}");
     let before = Touched {
         mounts: Mounts::from([(target, (source, fstype))]),
-        pool: None,
+        ..Touched::default()
     };
     stage(
         shared,
@@ -790,7 +825,7 @@ mod tests {
                 "/mnt/hearth/usb".to_owned(),
                 ("/dev/sdb1".to_owned(), "exfat".to_owned()),
             )]),
-            pool: None,
+            ..Touched::default()
         };
         let none = Touched::default();
         // Undoing a mount unmounts; undoing an unmount mounts again.
@@ -820,5 +855,21 @@ mod tests {
                 { "mount_point": "/DATA", "members": ["/mnt/hearth/a", "/mnt/hearth/b"] }
             ]})]
         );
+        // Undoing a share writes Samba's file as it was, then reloads.
+        let samba = |mac: bool| Touched {
+            samba: Some(Samba {
+                shares: Vec::new(),
+                mac,
+            }),
+            ..Touched::default()
+        };
+        assert_eq!(
+            requests(&samba(true), &samba(false), root),
+            [
+                json!({ "op": "samba_conf", "shares": [], "mac": false }),
+                json!({ "op": "smbcontrol" })
+            ]
+        );
+        assert!(requests(&samba(true), &samba(true), root).is_empty());
     }
 }

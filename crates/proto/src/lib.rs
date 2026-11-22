@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -385,6 +385,65 @@ pub struct Storage {
     /// The disks the pool at the data root joins; empty when there is none.
     pub pool: Vec<String>,
     pub change: Option<StorageChange>,
+    /// Folders shared over SMB, and shares on other machines.
+    #[serde(default)]
+    pub shares: Shares,
+}
+
+/// The storage page's shares.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shares {
+    /// Whether Samba is installed.
+    pub samba: bool,
+    /// Whether cifs-utils is installed, to connect to a remote share.
+    pub cifs: bool,
+    /// Whether the options Macs want are on.
+    pub mac: bool,
+    pub shares: Vec<SmbShare>,
+    /// The accounts a share can name: members of the `hearth-share` group.
+    pub people: Vec<Person>,
+    pub remotes: Vec<RemoteShare>,
+    /// Folders CasaOS shares that are not Hearth shares yet.
+    pub casaos: Vec<String>,
+}
+
+/// A folder shared over SMB.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SmbShare {
+    pub name: String,
+    pub path: String,
+    pub read_only: bool,
+    /// Open to anyone on the network, without a password.
+    pub guest: bool,
+    /// Who may use it; empty for a guest share. A share that is neither,
+    /// such as one just imported, is not served until someone is named.
+    pub users: Vec<String>,
+}
+
+/// An account a share can name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Person {
+    pub name: String,
+    /// Whether Hearth has set this person's Samba password.
+    pub samba: bool,
+}
+
+/// A share on another machine, mounted with `mount -t cifs`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteShare {
+    /// `//host/name`.
+    pub source: String,
+    pub target: String,
+    /// Empty for a guest login.
+    pub username: String,
+    pub connected: bool,
+}
+
+/// A password for one person's Samba account, just typed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SambaPassword {
+    pub user: String,
+    pub password: String,
 }
 
 /// A mount or unmount that is undone unless kept in time.
@@ -581,6 +640,38 @@ pub enum ClientMsg {
     /// or remove the pool when the list is empty. Waits for Keep.
     SetPool {
         members: Vec<String>,
+    },
+    /// Add a share, or change the one named `previous`. `passwords` sets
+    /// people's Samba passwords first; someone without one needs one. The
+    /// change to Samba's file waits for Keep.
+    SaveShare {
+        previous: String,
+        share: SmbShare,
+        passwords: Vec<SambaPassword>,
+    },
+    RemoveShare {
+        name: String,
+    },
+    SetMacClients {
+        on: bool,
+    },
+    /// Add CasaOS's shares as Hearth shares that name nobody yet.
+    ImportCasaShares,
+    /// Remember a share on another machine and mount it at `target`. An
+    /// empty `username` logs in as a guest.
+    AddRemote {
+        source: String,
+        target: String,
+        username: String,
+        password: String,
+    },
+    /// Mount a remembered share again. `Unmount` disconnects it.
+    ConnectRemote {
+        target: String,
+    },
+    /// Forget a share that is not mounted, and its login.
+    RemoveRemote {
+        target: String,
     },
 }
 

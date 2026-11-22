@@ -16,7 +16,7 @@ use hearth_kit::host::{find, is_root, output, write};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use check::{Conf, Machine, Program, Request, Step};
+use check::{Conf, Machine, Program, Request, Secret, Step};
 
 /// The installer writes this as root; the helper trusts nothing else.
 const CONF: &str = "/etc/hearth/helper.conf";
@@ -89,7 +89,7 @@ async fn checked() -> Result<(std::fs::File, Vec<Step>), String> {
     .map_err(|e| format!("the request could not be read: {e}"))?;
     let request: Request = serde_json::from_str(text.trim()).map_err(|e| {
         // A parse error can quote a field's value; a password stays out.
-        if text.contains("smbpasswd") {
+        if text.contains("password") {
             "that is not a request the helper takes".to_owned()
         } else {
             format!("that is not a request the helper takes: {e}")
@@ -167,31 +167,10 @@ fn root_only(path: &Path) -> bool {
         .is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
-/// The group whose members Samba may serve. The admin adds people to it.
-const SHARE_GROUP: &str = "hearth-share";
-
-/// Members of [`SHARE_GROUP`] whose accounts have uid 1000 and up and are
-/// not `nobody`, by `/etc/group` and `/etc/passwd`.
+/// The people Samba may serve: kit's rule, read from `/etc`.
 fn people() -> Vec<String> {
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-    let group = read("/etc/group");
-    let members: Vec<&str> = group
-        .lines()
-        .find_map(|line| {
-            let fields: Vec<&str> = line.split(':').collect();
-            (fields.len() == 4 && fields[0] == SHARE_GROUP).then(|| fields[3])
-        })
-        .map(|list| list.split(',').filter(|m| !m.is_empty()).collect())
-        .unwrap_or_default();
-    read("/etc/passwd")
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(':');
-            let name = fields.next()?;
-            let uid: u32 = fields.nth(1)?.parse().ok()?;
-            (uid >= 1000 && uid != 65534 && members.contains(&name)).then(|| name.to_owned())
-        })
-        .collect()
+    hearth_kit::places::share_people(&read("/etc/group"), &read("/etc/passwd"))
 }
 
 /// The conf file, only if it, its folder and every folder above can be
@@ -265,8 +244,12 @@ async fn run(step: Step) -> Result<(), String> {
         Step::Run {
             program,
             args,
-            stdin,
-        } => run_program(program, &args, stdin).await,
+            secret,
+        } => {
+            let name = program.name();
+            let path = find(name).ok_or_else(|| format!("{name} is not installed"))?;
+            run_program(program, &path, &args, secret).await
+        }
         Step::Mkdir(path) => std::fs::create_dir_all(&path)
             .map_err(|e| format!("cannot create {}: {e}", path.display())),
         Step::Write { path, text } => write(&path, &text, false),
@@ -334,15 +317,25 @@ async fn run(step: Step) -> Result<(), String> {
 }
 
 /// Runs a program from the table with the argument list the check built.
-/// Standard input, if any, is written and never logged.
+/// The secret, if any, goes on standard input or into the program's
+/// environment, and is never logged.
 async fn run_program(
     program: Program,
+    path: &Path,
     args: &[String],
-    stdin: Option<String>,
+    secret: Option<Secret>,
 ) -> Result<(), String> {
     let name = program.name();
-    let path = find(name).ok_or_else(|| format!("{name} is not installed"))?;
-    let mut child = tokio::process::Command::new(path)
+    let mut command = tokio::process::Command::new(path);
+    let stdin = match secret {
+        Some(Secret::Stdin(text)) => Some(text),
+        Some(Secret::Env(key, value)) => {
+            command.env(key, value);
+            None
+        }
+        None => None,
+    };
+    let mut child = command
         .args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -381,6 +374,55 @@ async fn run_program(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A program that records its arguments, standard input and `PASSWD`
+    /// next to itself, and fails when `fail` is set.
+    fn recorder(dir: &Path, name: &str, fail: bool) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let exit = if fail { "exit 3" } else { "exit 0" };
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nprintf '%s' \"$*\" > \"$0.argv\"\nprintf '%s' \"$PASSWD\" > \"$0.env\"\ncat > \"$0.stdin\"\n{exit}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_password_goes_to_stdin_or_the_environment_never_argv() {
+        let dir = std::env::temp_dir().join(format!("hearth-priv-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |path: &Path, ext: &str| {
+            std::fs::read_to_string(format!("{}.{ext}", path.display())).unwrap()
+        };
+        let smbpasswd = recorder(&dir, "smbpasswd", false);
+        let args = ["-a".to_owned(), "-s".to_owned(), "alex".to_owned()];
+        let secret = Some(Secret::Stdin("hunter2\nhunter2\n".into()));
+        run_program(Program::Smbpasswd, &smbpasswd, &args, secret)
+            .await
+            .unwrap();
+        assert_eq!(read(&smbpasswd, "argv"), "-a -s alex");
+        assert_eq!(read(&smbpasswd, "stdin"), "hunter2\nhunter2\n");
+        let mount = recorder(&dir, "mount", false);
+        let args = ["-t".to_owned(), "cifs".to_owned()];
+        let secret = Some(Secret::Env("PASSWD", "hunter2".into()));
+        run_program(Program::Mount, &mount, &args, secret)
+            .await
+            .unwrap();
+        assert_eq!(read(&mount, "env"), "hunter2");
+        assert!(!read(&mount, "argv").contains("hunter2") && read(&mount, "stdin").is_empty());
+        // A failing smbpasswd is an error, which leaves the share unsaved.
+        let failing = recorder(&dir, "smbpasswd-fails", true);
+        let secret = Some(Secret::Stdin("x\nx\n".into()));
+        assert!(run_program(Program::Smbpasswd, &failing, &[], secret)
+            .await
+            .is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_socket_is_for_the_hearth_group_only() {
         let unit = include_str!("../../../scripts/hearth-priv.socket");
