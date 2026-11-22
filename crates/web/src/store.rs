@@ -176,7 +176,7 @@ impl Ui {
             }
             Purpose::Custom => (
                 format!("Install {id}"),
-                "<p>This is the compose file that will be written. Check the image, ports and folders, then install. A missing folder is created only inside the data root or the app's own folder.</p>".to_owned(),
+                "<p>This is the compose file that will be written. Check the image, ports and folders, then install. A missing folder is created only inside the data root or the app's own folder. A run line's --name becomes the app's name; its container is named by the app.</p>".to_owned(),
                 "Install",
             ),
             Purpose::Edit => (

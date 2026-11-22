@@ -74,7 +74,17 @@ pub fn parse(line: &str) -> Result<Run, String> {
             "--name" => run.name = Some(value("a name")?),
             "-p" | "--publish" => run.ports.push(value("a port, like 8080:80")?),
             "-v" | "--volume" => run.volumes.push(value("a folder, like /DATA/x:/config")?),
-            "-e" | "--env" => run.env.push(value("a variable, like TZ=UTC")?),
+            "-e" | "--env" => {
+                let env = value("a variable, like TZ=UTC")?;
+                // A bare name would take its value from Hearth's own
+                // environment when compose runs, not from the admin's shell.
+                if !env.contains('=') {
+                    return Err(format!(
+                        "-e {env} takes its value from the shell. Write -e {env}=value instead."
+                    ));
+                }
+                run.env.push(env);
+            }
             "--restart" => run.restart = Some(value("a policy, like unless-stopped")?),
             "--privileged" => {
                 return Err("--privileged gives the container the whole machine, so Hearth does not install it. Remove the flag, or install a compose file you have checked.".into())
@@ -112,12 +122,14 @@ fn is_short_switches(word: &str) -> bool {
 impl Run {
     /// The compose file for this run, as project `id`.
     pub fn compose(&self, id: &str) -> String {
-        let strings =
-            |list: &[String]| Value::Sequence(list.iter().cloned().map(Value::String).collect());
+        // Compose expands `$` in every value; the line meant it literally.
+        let literal = |text: &str| Value::String(text.replace('$', "$$"));
+        let strings = |list: &[String]| Value::Sequence(list.iter().map(|t| literal(t)).collect());
         let mut service = Mapping::new();
-        service.insert("image".into(), self.image.clone().into());
-        if let Some(restart) = &self.restart {
-            service.insert("restart".into(), restart.clone().into());
+        service.insert("image".into(), literal(&self.image));
+        // `no` is compose's default, and unquoted it reads as false.
+        if let Some(restart) = self.restart.as_ref().filter(|r| *r != "no") {
+            service.insert("restart".into(), literal(restart));
         }
         if !self.ports.is_empty() {
             service.insert("ports".into(), strings(&self.ports));
@@ -136,6 +148,18 @@ impl Run {
         let mut file = Mapping::new();
         file.insert("name".into(), id.into());
         file.insert("services".into(), Value::Mapping(services));
+        // A named volume must be declared, or compose refuses the file.
+        let mut named = Mapping::new();
+        for volume in &self.volumes {
+            let source = volume.split(':').next().unwrap_or_default();
+            let is_path = source.starts_with(['/', '.', '~']);
+            if !is_path && volume.contains(':') && !named.contains_key(source) {
+                named.insert(literal(source), Value::Mapping(Mapping::new()));
+            }
+        }
+        if !named.is_empty() {
+            file.insert("volumes".into(), Value::Mapping(named));
+        }
         serde_yaml_ng::to_string(&Value::Mapping(file)).unwrap_or_default()
     }
 
@@ -208,6 +232,12 @@ fn tokenize(line: &str) -> Result<Vec<String>, String> {
                 }
                 None => {}
             },
+            // A second line would run as this container's command.
+            '\n' | '\r' if chars.clone().any(|n| !n.is_whitespace()) => {
+                return Err(
+                    "Paste one docker run command; end a line with \\ to continue it.".into(),
+                )
+            }
             c if c.is_whitespace() => {
                 if in_word {
                     words.push(std::mem::take(&mut word));
@@ -285,6 +315,8 @@ mod tests {
             ("docker run -e A=$HOME nginx", "variable"),
             ("docker run -e 'A=b nginx", "not closed"),
             ("docker run -d", "no image"),
+            ("docker run -e SECRET nginx", "SECRET=value"),
+            ("docker run nginx\ndocker logs x", "one docker run"),
             ("docker ps", "docker run"),
             ("podman run nginx", "docker run"),
         ];
@@ -292,6 +324,19 @@ mod tests {
             let err = parse(line).unwrap_err();
             assert!(err.contains(needle), "{line}: {err}");
         }
+    }
+
+    #[test]
+    fn the_file_keeps_dollars_and_declares_named_volumes() {
+        let run = parse("docker run -e 'P=a$$b' -v data:/data -v /srv/x:/x --restart no alpine sh -c 'echo $PATH'\n").unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&run.compose("app")).unwrap();
+        let service = &doc["services"]["app"];
+        assert_eq!(service["environment"][0], "P=a$$$$b");
+        assert_eq!(service["command"][2], "echo $$PATH");
+        assert!(service.get("restart").is_none());
+        let volumes = doc["volumes"].as_mapping().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert!(volumes.contains_key("data"));
     }
 
     #[test]

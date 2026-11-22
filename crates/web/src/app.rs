@@ -320,7 +320,7 @@ impl Ui {
             }
             "clone" => sheet::ask_text(
                 &format!("Clone {}", app.name),
-                "Name for the copy. Its compose file is copied; change ports and folders before installing it.",
+                "Name for the copy. Its compose file is copied as it is: change its ports, and any folder that does not use $AppID, or the copy shares the original's data.",
                 &format!("{id}-copy"),
                 "Continue",
                 move |name| {
