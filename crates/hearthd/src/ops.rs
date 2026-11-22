@@ -9,6 +9,7 @@ use tokio::process::Command;
 use crate::db::Store;
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
+use crate::sources::{self, Sources};
 use crate::{apps, notify, now, store, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
@@ -33,6 +34,9 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::Pin { .. }
         | ClientMsg::History { .. }
         | ClientMsg::Store
+        | ClientMsg::AddSource { .. }
+        | ClientMsg::RemoveSource { .. }
+        | ClientMsg::RefreshSources
         | ClientMsg::GetCompose { .. }
         | ClientMsg::Power { .. }
         | ClientMsg::SetNotify { .. }
@@ -124,17 +128,47 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 .unwrap_or_default();
             Ok(vec![ServerMsg::History { range, points }])
         }
-        ClientMsg::Store => {
-            let installed: Vec<String> = apps::scan_stacks(&shared.config.stacks)
-                .into_iter()
-                .map(|s| s.id)
-                .collect();
-            Ok(vec![ServerMsg::Store {
-                apps: store::list(&shared.config.catalog, &installed, shared.engines.state()),
+        ClientMsg::Store => Ok(vec![store_reply(shared)]),
+        ClientMsg::AddSource { location } => {
+            let (kind, location) = sources::parse_location(&location)?;
+            if shared
+                .db
+                .sources()
+                .iter()
+                .any(|row| row.location == location)
+            {
+                return Err("That store is already added.".into());
+            }
+            shared
+                .db
+                .add_source(kind, &location)
+                .ok_or("The store could not be saved.")?;
+            if kind == sources::Kind::Zip {
+                // A refresh already running may have read the list before
+                // this row; the timer's next pass picks it up then.
+                let _ = refresh_sources(shared);
+            }
+            Ok(vec![store_reply(shared)])
+        }
+        ClientMsg::RemoveSource { id } => {
+            if !shared.db.sources().iter().any(|row| row.id == id) {
+                return Err(
+                    "That store is not in the list; the bundled one cannot be removed.".into(),
+                );
+            }
+            shared.db.remove_source(id);
+            // Installed apps keep their own compose files; only the cache goes.
+            sources::forget(&shared.config.data, id);
+            Ok(vec![store_reply(shared)])
+        }
+        ClientMsg::RefreshSources => {
+            refresh_sources(shared)?;
+            Ok(vec![ServerMsg::Notice {
+                text: "Downloading the stores again.".into(),
             }])
         }
         ClientMsg::GetCompose { id, store: true } => {
-            let text = store::compose(&shared.config.catalog, &id)
+            let text = store::compose(&shared.catalogs(), &id)
                 .ok_or("That app is no longer in the catalog.")?;
             let path = shared.config.stacks.join(&id).join(apps::COMPOSE_NAMES[0]);
             Ok(vec![ServerMsg::Compose {
@@ -227,6 +261,63 @@ fn managed_file(shared: &Shared, id: &str) -> Result<PathBuf, String> {
     apps::compose_file(&shared.config.stacks.join(id)).ok_or_else(|| {
         "Hearth does not manage this app: its compose file is not in the stacks folder.".into()
     })
+}
+
+/// The store page: every app from every source, and the sources.
+pub fn store_reply(shared: &Shared) -> ServerMsg {
+    let installed: Vec<String> = apps::scan_stacks(&shared.config.stacks)
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let apps = store::list(&shared.catalogs(), &installed, shared.engines.state());
+    let count = |name: &str| {
+        apps.iter()
+            .filter(|a| a.sources.first().map(String::as_str) == Some(name))
+            .count()
+    };
+    let sources = sources::describe(
+        &shared.db,
+        &shared.config.catalog,
+        &shared.config.data,
+        count,
+    );
+    ServerMsg::Store { apps, sources }
+}
+
+/// Downloads the zip stores as a job, then sends every open page the new
+/// store. Used by the timer, by a click, and after a store is added.
+pub fn refresh_sources(shared: &Arc<Shared>) -> Result<(), String> {
+    const KEY: &str = "store sources";
+    drop(
+        shared
+            .jobs
+            .claim(KEY)
+            .map_err(|_| "The stores are already being downloaded.")?,
+    );
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let Ok(claim) = shared.jobs.claim(KEY) else {
+            return;
+        };
+        let (db, data) = (shared.db.clone(), shared.config.data.clone());
+        shared
+            .jobs
+            .run_task("Downloading app stores".into(), move |say| {
+                sources::refresh(&db, &data, say)
+            })
+            .await;
+        drop(claim);
+        // Reading every store is file work: off the async threads.
+        let reply = {
+            let shared = shared.clone();
+            tokio::task::spawn_blocking(move || store_reply(&shared)).await
+        };
+        if let Ok(reply) = reply {
+            // No receivers just means no browser is open.
+            let _ = shared.wire.send(reply);
+        }
+    });
+    Ok(())
 }
 
 /// Runs a job on an app in the background. `then` runs afterwards with
@@ -371,7 +462,7 @@ pub async fn check_updates(shared: &Arc<Shared>) {
 }
 
 fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
-    let Some(found) = store::entry(&shared.config.catalog, &id) else {
+    let Some(found) = store::entry(&shared.catalogs(), &id) else {
         return Err("That app is not in the catalog.".into());
     };
     // The older folder name only names a stack that is already there. A

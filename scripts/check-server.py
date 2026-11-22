@@ -503,6 +503,69 @@ def engine_routing(hearthd):
                 ws.sock.close()
 
 
+def store_sources(hearthd):
+    """A folder added as a store lists its apps beside the bundled catalog.
+    The same compose name from two stores is one row naming both, a new app
+    installs from the added store, and the bundled catalog stays."""
+    with tempfile.TemporaryDirectory() as tmp:
+        extra = os.path.join(tmp, "extra-store")
+        for folder, text in (
+            ("Jellyfin", "name: jellyfin\nservices:\n  web:\n    image: example/other-jellyfin:1\nx-casaos:\n  title: Jellyfin\n"),
+            ("Whoogle", "name: whoogle\nservices:\n  web:\n    image: example/whoogle:1\nx-casaos:\n  title: Whoogle\n  category: media\n  port_map: \"5000\"\n"),
+        ):
+            os.makedirs(os.path.join(extra, "Apps", folder))
+            with open(os.path.join(extra, "Apps", folder, "docker-compose.yml"), "w") as handle:
+                handle.write(text)
+        with open(os.path.join(extra, "recommend-list.json"), "w") as handle:
+            handle.write('[{"appid": "whoogle"}]')
+        with open(os.path.join(extra, "category-list.json"), "w") as handle:
+            handle.write('[{"name": "Media", "font": "play", "description": "Media Apps"}]')
+        with demo_hearthd(hearthd, tmp, os.environ.copy(), "Docker API", catalog=True) as (port, data, _):
+            status, ws = login(port)
+            ws.send({"type": "add_source", "location": "http://example.com/main.zip"})
+            error = ws.of("error")
+            check("a plain-http store is refused", error and "https" in error["text"], error)
+            ws.send({"type": "add_source", "location": "relative/path"})
+            error = ws.of("error")
+            check("a relative path is refused", error is not None, error)
+            ws.send({"type": "add_source", "location": extra})
+            store = ws.of("store")
+            apps = {a["id"]: a for a in store["apps"]} if store else {}
+            sources = store["sources"] if store else []
+            check("a folder store is listed after the bundled one",
+                  [s["name"] for s in sources] == ["Hearth", "extra-store"] and sources[0]["builtin"]
+                  and not sources[1]["builtin"] and sources[1]["apps"] == 1, sources)
+            whoogle = apps.get("whoogle") or {}
+            check("its new app appears, recommended, in the store's own category spelling",
+                  whoogle.get("sources") == ["extra-store"] and whoogle.get("recommended")
+                  and whoogle.get("category") == "Media", whoogle)
+            jelly = [a for a in store["apps"] if a["id"] == "jellyfin"] if store else []
+            check("the same compose name is one row naming both stores",
+                  len(jelly) == 1 and jelly[0]["sources"] == ["Hearth", "extra-store"], jelly)
+            ws.send({"type": "get_compose", "id": "jellyfin", "store": True})
+            compose = ws.of("compose")
+            check("install uses the first store's file",
+                  compose and "other-jellyfin" not in compose["text"], compose and compose["text"][:80])
+            ws.send({"type": "add_source", "location": extra})
+            error = ws.of("error")
+            check("a store cannot be added twice", error and "already" in error["text"], error)
+            ws.send({"type": "get_compose", "id": "whoogle", "store": True})
+            compose = ws.of("compose")
+            ws.send({"type": "install", "id": "whoogle", "compose": compose["text"] if compose else ""})
+            state, _ = ws.job("Installing Whoogle")
+            check("an app from an added store installs", state == "done", state)
+            ws.send({"type": "remove_source", "id": 0})
+            error = ws.of("error")
+            check("the bundled catalog cannot be removed", error and "bundled" in error["text"], error)
+            ws.send({"type": "remove_source", "id": sources[1]["id"] if len(sources) > 1 else -1})
+            store = ws.of("store")
+            check("removing the store drops its apps and keeps installed ones",
+                  store and len(store["sources"]) == 1 and not any(a["id"] == "whoogle" for a in store["apps"])
+                  and os.path.exists(os.path.join(data, "demo", "stacks", "whoogle")),
+                  store and [a["id"] for a in store["apps"]])
+            ws.sock.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -515,6 +578,7 @@ def main():
     engine_too_old_then_recovers(args.hearthd)
     catalog_identity(args.hearthd)
     engine_routing(args.hearthd)
+    store_sources(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -562,7 +626,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 4
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 5
           and hello["caps"] == {"terminal": True, "files": True, "power": True}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------

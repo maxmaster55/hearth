@@ -11,6 +11,8 @@ hearth-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
+ureq.workspace = true
+zip.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }

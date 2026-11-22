@@ -12,6 +12,7 @@ mod files;
 mod host;
 mod ops;
 mod smart;
+mod sources;
 mod store;
 mod term;
 mod ws;
@@ -37,12 +38,14 @@ use engine::{Engines, Side};
 use hearth_kit::jobs::Jobs;
 pub use hearth_kit::now;
 use hearth_kit::{auth, data_dir, die, jobs, notify};
+use sources::Sources;
 
 /// How many events a newly connected browser is shown.
 const EVENT_BACKLOG: usize = 30;
 const APP_POLL: Duration = Duration::from_secs(3);
 const STATS_POLL: Duration = Duration::from_secs(5);
 const UPDATE_CHECK: Duration = Duration::from_secs(6 * 3600);
+const SOURCE_REFRESH: Duration = Duration::from_secs(12 * 3600);
 const SMART_CHECK: Duration = Duration::from_secs(30 * 60);
 /// Largest file the browser may upload in one request.
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
@@ -51,7 +54,10 @@ pub struct Config {
     pub demo: bool,
     /// One folder per managed app, each holding a compose file.
     pub stacks: PathBuf,
+    /// The bundled catalog, always the first source.
     pub catalog: PathBuf,
+    /// Hearth's data folder; added stores are cached under `sources/`.
+    pub data: PathBuf,
     pub backups: PathBuf,
     /// The folder the file browser is confined to, when it is enabled.
     pub files: Option<PathBuf>,
@@ -113,6 +119,11 @@ impl Shared {
                 .app_engine(id)
                 .map_or(Side::Main, |label| self.engines.state().side_for(&label))
         })
+    }
+
+    /// Every store, the bundled catalog first.
+    pub fn catalogs(&self) -> Vec<store::Catalog> {
+        sources::catalogs(&self.db, &self.config.catalog, &self.config.data)
     }
 
     /// The CLI for one app's engine.
@@ -490,6 +501,7 @@ async fn main() {
             demo: args.demo,
             stacks,
             catalog: args.catalog.clone(),
+            data: args.data.clone(),
             backups,
             caps: Caps {
                 terminal: args.terminal,
@@ -510,6 +522,7 @@ async fn main() {
     tokio::spawn(stats_loop(shared.clone()));
     tokio::spawn(update_loop(shared.clone()));
     tokio::spawn(smart_loop(shared.clone()));
+    tokio::spawn(source_loop(shared.clone()));
 
     let router = Router::new()
         .route("/ws", get(ws::upgrade))
@@ -583,6 +596,19 @@ async fn update_loop(shared: Arc<Shared>) {
     loop {
         ops::check_updates(&shared).await;
         tokio::time::sleep(UPDATE_CHECK).await;
+    }
+}
+
+/// Downloads the added stores again now and then, like CasaOS's catalog
+/// update. A click on the store page does the same at once.
+async fn source_loop(shared: Arc<Shared>) {
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    loop {
+        if !shared.db.sources().is_empty() {
+            // Already running from a click: this pass is not needed.
+            let _ = ops::refresh_sources(&shared);
+        }
+        tokio::time::sleep(SOURCE_REFRESH).await;
     }
 }
 

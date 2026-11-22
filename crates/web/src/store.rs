@@ -1,6 +1,6 @@
 //! The app store page, and the compose editor it shares with the app page.
 
-use hearth_proto::{ClientMsg, StoreApp};
+use hearth_proto::{ClientMsg, Source, StoreApp};
 
 use crate::{dom, sheet, tiles, with, Ui};
 
@@ -14,6 +14,7 @@ pub(crate) enum Purpose {
 #[derive(Default)]
 pub(crate) struct State {
     apps: Vec<StoreApp>,
+    sources: Vec<Source>,
     filter: String,
 }
 
@@ -22,9 +23,48 @@ impl Ui {
         self.send(&ClientMsg::Store);
     }
 
-    pub(crate) fn on_store(&mut self, apps: Vec<StoreApp>) {
+    pub(crate) fn on_store(&mut self, apps: Vec<StoreApp>, sources: Vec<Source>) {
         self.store.apps = apps;
+        self.store.sources = sources;
         self.render_store();
+        self.render_sources();
+    }
+
+    /// The stores the catalog comes from, each with what it offers and,
+    /// for an added one, a remove button.
+    fn render_sources(&mut self) {
+        let mut rows = String::new();
+        for source in &self.store.sources {
+            let mut about = format!(
+                "{} {}",
+                source.apps,
+                if source.apps == 1 { "app" } else { "apps" }
+            );
+            if source.builtin {
+                about.push_str(", bundled with Hearth");
+            }
+            if !source.error.is_empty() {
+                about.push_str(&format!(". Last refresh failed: {}", source.error));
+            } else if source.fetched_at.is_none() && source.location.starts_with("https://") {
+                about.push_str(". Not downloaded yet");
+            }
+            let remove = if source.builtin {
+                String::new()
+            } else {
+                format!(
+                    r#"<button class="more" data-remove-source="{}" data-name="{}" type="button">Remove</button>"#,
+                    source.id,
+                    dom::esc(&source.name)
+                )
+            };
+            rows.push_str(&format!(
+                r#"<div class="source"><div><div class="tile-name">{}</div><p class="path"><code>{}</code></p><p>{}</p></div>{remove}</div>"#,
+                dom::esc(&source.name),
+                dom::esc(&source.location),
+                dom::esc(&about),
+            ));
+        }
+        self.html("store-sources", rows);
     }
 
     fn render_store(&mut self) {
@@ -63,6 +103,16 @@ impl Ui {
             if self.store.filter != "All" && app.category != self.store.filter {
                 continue;
             }
+            // Recommended by its store, and which other stores offer it.
+            let mut about = dom::esc(&app.tagline);
+            if app.sources.len() > 1 {
+                about.push_str(&format!("<br>From {}", dom::esc(&app.sources.join(", "))));
+            }
+            let state = if app.recommended {
+                format!("{}, recommended", app.category)
+            } else {
+                app.category.clone()
+            };
             let installed = if app.installed {
                 format!(
                     r##"<a class="more" href="#app/{}">Installed</a>"##,
@@ -90,9 +140,9 @@ impl Ui {
                 r#"<article class="tile"><div class="tile-top"><span class="mini t{}" aria-hidden="true">{}</span><span class="state">{}</span></div><div><div class="tile-name">{}</div><p>{}</p></div>{action}</article>"#,
                 index % 4,
                 tiles::mark(&app.name, app.icon.as_deref()),
-                dom::esc(&app.category),
+                dom::esc(&state),
                 dom::esc(&app.name),
-                dom::esc(&app.tagline),
+                about,
             ));
         }
         dom::id("store-empty").set_hidden(!self.store.apps.is_empty());
@@ -160,6 +210,36 @@ impl TextValue for web_sys::HtmlElement {
 }
 
 pub(crate) fn wire() {
+    dom::listen_forever(&dom::id("store-add"), "click", |_: web_sys::Event| {
+        sheet::ask_text(
+            "Add a store",
+            "The https:// URL of a store zip, such as a CasaOS app store, or the full path of a folder on the server",
+            "",
+            "Add",
+            |location| with(|ui| ui.request(ClientMsg::AddSource { location })),
+        );
+    });
+    dom::listen_forever(&dom::id("store-refresh"), "click", |_: web_sys::Event| {
+        with(|ui| ui.request(ClientMsg::RefreshSources));
+    });
+    dom::listen_forever(&dom::id("store-sources"), "click", |e: web_sys::Event| {
+        let Some(button) = dom::hit(&e, "[data-remove-source]") else {
+            return;
+        };
+        let id = button
+            .get_attribute("data-remove-source")
+            .and_then(|id| id.parse::<i64>().ok());
+        let name = button.get_attribute("data-name").unwrap_or_default();
+        if let Some(id) = id {
+            sheet::ask(
+                &format!("Remove {name}?"),
+                "<p>Its apps leave the store. Apps you installed from it keep running and keep their files.</p>",
+                "Remove",
+                true,
+                move || with(|ui| ui.request(ClientMsg::RemoveSource { id })),
+            );
+        }
+    });
     dom::listen_forever(&dom::id("store-grid"), "click", |e: web_sys::Event| {
         if let Some(id) =
             dom::hit(&e, "[data-install]").and_then(|b| b.get_attribute("data-install"))

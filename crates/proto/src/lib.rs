@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -264,6 +264,30 @@ pub struct StoreApp {
     /// that Docker Engine will run it instead. Empty otherwise.
     #[serde(default)]
     pub engine_note: String,
+    /// The stores that offer this app; install uses the first.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// Named in its store's `recommend-list.json`.
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// A store the catalog is read from.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    /// Sent back to remove it. The bundled catalog is 0.
+    pub id: i64,
+    pub name: String,
+    /// The HTTPS URL of a zip, or a folder on the server.
+    pub location: String,
+    /// The bundled catalog, which cannot be removed.
+    pub builtin: bool,
+    /// When a zip was last downloaded, Unix seconds.
+    pub fetched_at: Option<u64>,
+    /// Why the last refresh failed. Empty when it worked.
+    pub error: String,
+    /// How many apps it offers.
+    pub apps: usize,
 }
 
 /// `http` or `https`, or nothing when `raw` is not one of those.
@@ -353,6 +377,9 @@ pub enum ServerMsg {
     },
     Store {
         apps: Vec<StoreApp>,
+        /// Where those apps come from, the bundled catalog first.
+        #[serde(default)]
+        sources: Vec<Source>,
     },
     /// The compose file of an app, or of a catalog entry about to be installed.
     Compose {
@@ -406,6 +433,16 @@ pub enum ClientMsg {
         range: Range,
     },
     Store,
+    /// Add a store: the HTTPS URL of a zip that holds `Apps/`, or a folder
+    /// on the server. The reply is a fresh `Store`.
+    AddSource {
+        location: String,
+    },
+    RemoveSource {
+        id: i64,
+    },
+    /// Download every zip store again now instead of waiting for the timer.
+    RefreshSources,
     /// The compose file of an installed app (`store: false`) or of a
     /// catalog entry (`store: true`).
     GetCompose {

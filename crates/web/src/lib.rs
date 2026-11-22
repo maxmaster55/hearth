@@ -440,7 +440,7 @@ impl Ui {
                 line,
             } => self.on_job(id, title, state, line),
             ServerMsg::History { range, points } => self.on_history(range, points),
-            ServerMsg::Store { apps } => self.on_store(apps),
+            ServerMsg::Store { apps, sources } => self.on_store(apps, sources),
             ServerMsg::Compose { id, text, path } => self.on_compose(id, text, path),
             ServerMsg::Settings { notify_url } => self.on_settings(notify_url),
         }

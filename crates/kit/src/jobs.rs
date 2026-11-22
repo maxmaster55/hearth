@@ -83,9 +83,8 @@ impl Jobs {
         (self.tell)(id, job.title.clone(), state, line);
     }
 
-    /// Runs `steps` in order as one job and returns whether all succeeded.
-    /// The first failure stops it.
-    pub async fn run(&self, title: String, steps: Vec<Command>) -> bool {
+    /// Starts a job in the list and tells every browser; returns its id.
+    fn begin(&self, title: String) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         {
             let mut list = self.list.lock().unwrap();
@@ -104,7 +103,49 @@ impl Jobs {
             });
         }
         (self.tell)(id, title, JobState::Running, None);
+        id
+    }
 
+    /// Runs work done in this process, not a command, as one job. `task`
+    /// runs on a blocking thread and reports progress through the `say` it
+    /// is given; its error is the job's last line.
+    pub async fn run_task(
+        &self,
+        title: String,
+        task: impl FnOnce(&dyn Fn(String)) -> Result<(), String> + Send + 'static,
+    ) -> bool {
+        let id = self.begin(title);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let work = tokio::task::spawn_blocking(move || {
+            let say = |line: String| {
+                // The job outlives a browser; a closed channel just means done.
+                let _ = tx.send(line);
+            };
+            task(&say)
+        });
+        while let Some(line) = rx.recv().await {
+            self.update(id, JobState::Running, Some(line));
+        }
+        match work.await {
+            Ok(Ok(())) => {
+                self.update(id, JobState::Done, None);
+                true
+            }
+            Ok(Err(reason)) => {
+                self.update(id, JobState::Failed, Some(reason));
+                false
+            }
+            Err(e) => {
+                self.update(id, JobState::Failed, Some(format!("Stopped: {e}")));
+                false
+            }
+        }
+    }
+
+    /// Runs `steps` in order as one job and returns whether all succeeded.
+    /// The first failure stops it.
+    pub async fn run(&self, title: String, steps: Vec<Command>) -> bool {
+        let id = self.begin(title);
         for mut step in steps {
             let shown = describe(&step);
             self.update(id, JobState::Running, Some(format!("$ {shown}")));

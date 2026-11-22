@@ -75,7 +75,9 @@ light or dark setting.
   masked), CPU and memory, live logs, restart, update, back up, and its
   compose file to edit.
 - **Store.** One-click installs from a catalog of compose files. You see,
-  and can change, the file before it is written.
+  and can change, the file before it is written. Add more stores by URL
+  (a CasaOS app store zip, such as the official one or Big Bear's) or by a
+  folder on the server; they are downloaded again twice a day.
 - **Updates.** Compares each image with its registry without pulling.
 - **Alerts.** A disk filling up, a failing drive, high temperature, an app
   that crashed. Shown on Home and, if you give an address, pushed through
@@ -90,7 +92,7 @@ light or dark setting.
 | `--web DIR` | `./web` | Folder with `index.html` and `pkg/` |
 | `--data DIR` | `~/.local/share/hearth` | Database, stacks and backups |
 | `--stacks DIR` | `DATA/stacks` | One sub-folder with a compose file per app |
-| `--catalog DIR` | `./catalog` | App catalog |
+| `--catalog DIR` | `./catalog` | Bundled app catalog, always the first store |
 | `--docker PATH` | `docker` | Docker executable |
 | `--docker-host URI` | the CLI's own | Engine socket, set as `DOCKER_HOST`; `unix:///run/kiri/docker.sock` is Kiri |
 | `--docker-fallback-host URI` | `unix:///var/run/docker.sock` | Docker Engine for files Kiri refuses; only used when the main engine is Kiri |
