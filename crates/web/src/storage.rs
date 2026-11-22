@@ -95,7 +95,7 @@ impl Ui {
         dom::id("devices-off").set_hidden(on);
         dom::id("shares-panel").set_hidden(!on);
         if on {
-            self.request(ClientMsg::Storage);
+            self.load(ClientMsg::Storage);
         }
     }
 

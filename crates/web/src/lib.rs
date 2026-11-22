@@ -384,6 +384,12 @@ impl Ui {
     }
 
     /// Sends a command, and says so if there is no connection to send it on.
+    /// Asks for what a page shows as it opens. Before the socket is open
+    /// this sends nothing and says nothing: Hello opens the page again.
+    pub(crate) fn load(&mut self, msg: ClientMsg) {
+        self.send(&msg);
+    }
+
     pub(crate) fn request(&mut self, msg: ClientMsg) {
         if !self.send(&msg) {
             self.say(
@@ -447,6 +453,7 @@ impl Ui {
             ServerMsg::Compose { id, text, path } => self.on_compose(id, text, path),
             ServerMsg::Settings { notify_url } => self.on_settings(notify_url),
             ServerMsg::Accounts { names, samba } => self.on_accounts(names, samba),
+            ServerMsg::HearthRelease(release) => self.on_hearth_release(release),
             ServerMsg::Storage(storage) => self.on_storage(storage),
         }
     }

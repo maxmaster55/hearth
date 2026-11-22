@@ -10,7 +10,7 @@ use crate::db::{Installed, Store};
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
-use crate::{accounts, apps, disks, notify, now, preflight, runline, shares, store, Shared};
+use crate::{accounts, apps, disks, notify, now, preflight, runline, shares, store, update, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
 /// Backups kept per app; older ones are deleted.
@@ -61,6 +61,9 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::Accounts
         | ClientMsg::AddAccount { .. }
         | ClientMsg::RemoveAccount { .. }
+        | ClientMsg::HearthRelease
+        | ClientMsg::CheckHearth
+        | ClientMsg::UpdateHearth
         | ClientMsg::Format { .. } => None,
     }
 }
@@ -259,6 +262,9 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::ConnectRemote { target } => shares::connect(shared, target).await,
         ClientMsg::RemoveRemote { target } => shares::remove_remote(shared, target).await,
         ClientMsg::Accounts => accounts::page(shared),
+        ClientMsg::HearthRelease => update::page(shared),
+        ClientMsg::CheckHearth => update::check_now(shared).await,
+        ClientMsg::UpdateHearth => update::apply(shared).await,
         ClientMsg::AddAccount { name, password } => accounts::add(shared, name, password).await,
         ClientMsg::RemoveAccount { name } => accounts::remove(shared, name).await,
         ClientMsg::Format {

@@ -308,6 +308,10 @@ async fn run(step: Step) -> Result<(), String> {
             }
             Ok(())
         }
+        Step::TakeArchive { archive, into } => take_archive(&archive, &into),
+        Step::Replace { from, to } => replace(&from, &to),
+        Step::ClearUnpacked => remove_any(Path::new(check::UNPACK_DIR))
+            .map_err(|e| format!("cannot remove {}: {e}", check::UNPACK_DIR)),
         Step::AddLine { path, line } => {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             if text.lines().any(|l| l.trim() == line) {
@@ -321,6 +325,85 @@ async fn run(step: Step) -> Result<(), String> {
             text.push('\n');
             write(&path, &text, false)
         }
+    }
+}
+
+/// The largest release the helper takes.
+const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
+
+/// Copies `archive` into a fresh `into` that only root can enter. The file
+/// belongs to `hearth`, which could swap it for a symlink at any moment:
+/// it is opened first, then the open file and the path must be the same
+/// regular file, so nothing is ever read through a link.
+fn take_archive(archive: &Path, into: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let describe = |e: std::io::Error| format!("cannot take {}: {e}", archive.display());
+    let file = std::fs::File::open(archive).map_err(describe)?;
+    let opened = file.metadata().map_err(describe)?;
+    let named = std::fs::symlink_metadata(archive).map_err(describe)?;
+    if !opened.is_file() || !named.is_file() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(format!("{} is not a plain file", archive.display()));
+    }
+    if opened.len() > MAX_ARCHIVE {
+        return Err(format!("{} is too large to be a release", archive.display()));
+    }
+    let _ = std::fs::remove_dir_all(into);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(into)
+        .map_err(|e| format!("cannot create {}: {e}", into.display()))?;
+    let mut copy = std::fs::File::create(into.join("release.tar.gz"))
+        .map_err(|e| format!("cannot copy the release: {e}"))?;
+    std::io::copy(&mut std::io::Read::take(file, MAX_ARCHIVE), &mut copy)
+        .map_err(|e| format!("cannot copy the release: {e}"))?;
+    Ok(())
+}
+
+/// Puts a copy of `from` at `to`, keeping the old `to` as `to.prev`. The
+/// copy is made beside `to` first, so `to` changes in one rename. Files
+/// are made root's, executable only if they were.
+fn replace(from: &Path, to: &Path) -> Result<(), String> {
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let fresh = to.with_file_name(format!(".{name}.new"));
+    let prev = to.with_file_name(format!("{name}.prev"));
+    let _ = remove_any(&fresh);
+    if let Err(e) = copy_tree(from, &fresh) {
+        let _ = remove_any(&fresh);
+        return Err(format!("cannot copy {}: {e}", from.display()));
+    }
+    if to.exists() {
+        let _ = remove_any(&prev);
+        std::fs::rename(to, &prev)
+            .map_err(|e| format!("cannot move {} aside: {e}", to.display()))?;
+    }
+    std::fs::rename(&fresh, to).map_err(|e| format!("cannot put {} in place: {e}", to.display()))
+}
+
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        std::fs::DirBuilder::new().mode(0o755).create(to)?;
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        std::fs::copy(from, to)?;
+        let mode = if meta.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 };
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode))
+    } else {
+        Err(std::io::Error::other("a release holds plain files and folders only"))
     }
 }
 
@@ -448,5 +531,41 @@ mod tests {
         let service = include_str!("../../../scripts/hearth-priv@.service");
         assert!(service.lines().any(|l| l.trim() == "StandardInput=socket"));
         assert!(service.lines().any(|l| l.trim() == "User=root"));
+    }
+
+    #[test]
+    fn a_release_is_taken_without_links_and_replaces_keeping_the_old() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hearth-priv-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("new/web/pkg")).unwrap();
+        std::fs::write(dir.join("new/web/index.html"), "new").unwrap();
+        std::fs::write(dir.join("new/web/pkg/app.wasm"), "wasm").unwrap();
+        std::fs::write(dir.join("new/hearthd"), "binary").unwrap();
+        std::fs::set_permissions(dir.join("new/hearthd"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(dir.join("installed/web")).unwrap();
+        std::fs::write(dir.join("installed/web/index.html"), "old").unwrap();
+        replace(&dir.join("new/web"), &dir.join("installed/web")).unwrap();
+        replace(&dir.join("new/hearthd"), &dir.join("installed/hearthd")).unwrap();
+        let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+        assert_eq!(read("installed/web/index.html"), "new");
+        assert_eq!(read("installed/web/pkg/app.wasm"), "wasm");
+        assert_eq!(read("installed/web.prev/index.html"), "old");
+        let mode = std::fs::metadata(dir.join("installed/hearthd")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        // A link anywhere in a release is refused, and nothing changes.
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("new/web/pkg/leak")).unwrap();
+        assert!(replace(&dir.join("new/web"), &dir.join("installed/web")).is_err());
+        assert_eq!(read("installed/web/index.html"), "new");
+        assert!(!dir.join("installed/.web.new").exists());
+        // The archive is never read through a link.
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("link.tar.gz")).unwrap();
+        assert!(take_archive(&dir.join("link.tar.gz"), &dir.join("unpack")).is_err());
+        std::fs::write(dir.join("real.tar.gz"), "tar").unwrap();
+        take_archive(&dir.join("real.tar.gz"), &dir.join("unpack")).unwrap();
+        assert_eq!(read("unpack/release.tar.gz"), "tar");
+        let mode = std::fs::metadata(dir.join("unpack")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

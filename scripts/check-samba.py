@@ -4,8 +4,9 @@ it back with smbclient, and makes and removes a person's account.
 
 This changes the machine: it writes /etc/samba/hearth.conf, adds the
 include line to /etc/samba/smb.conf, creates the accounts `hearthcheck` and
-`hearthcheck2` in the hearth-share group, and starts smbd if it is not
-running. It undoes all of that but the include line, which is harmless.
+`hearthcheck2` in the hearth-share group, turns on `allow_mount` in
+/etc/hearth/helper.conf, and starts smbd if it is not running. It undoes
+all of that but the include line, which is harmless.
 Where the kernel has cifs, it also connects to the share as a remote one,
 through the helper. Run it as root on a test machine, with --yes. Without
 root, Samba, smbclient or --yes it skips.
@@ -20,6 +21,7 @@ PRIV = os.path.join(TARGET, "debug", "hearth-priv")
 USER, PASSWORD = "hearthcheck", "check samba 42"
 PERSON = "hearthcheck2"
 FOLDER = "/mnt/hearth/hearth-check"
+CONF = "/etc/hearth/helper.conf"
 failed = False
 
 
@@ -85,6 +87,10 @@ def main():
               "because it changes this machine's Samba setup" + (f" (missing: {', '.join(missing)})" if missing else "") + ".")
         return
     started = subprocess.run(["pgrep", "-x", "smbd"], capture_output=True).returncode != 0
+    helper_conf = open(CONF).read() if os.path.exists(CONF) else None
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    with open(CONF, "w") as f:
+        f.write((helper_conf or "") + "\nallow_mount = true\n")
     os.makedirs(FOLDER, exist_ok=True)
     for path in ("/mnt", "/mnt/hearth", FOLDER):
         os.chmod(path, 0o755)
@@ -134,6 +140,11 @@ def main():
         subprocess.run(["smbpasswd", "-x", PERSON], capture_output=True)
         subprocess.run(["userdel", PERSON], capture_output=True)
         shutil.rmtree(FOLDER, ignore_errors=True)
+        if helper_conf is None:
+            os.remove(CONF)
+        else:
+            with open(CONF, "w") as f:
+                f.write(helper_conf)
     sys.exit(1 if failed else 0)
 
 

@@ -1244,6 +1244,88 @@ def accounts(hearthd):
             log.close()
 
 
+def self_update(hearthd):
+    """Hearth's own update, against a fake GitHub releases API on this
+    machine: a pre-release is ignored, a tarball whose checksum does not
+    match is thrown away, a matching one is kept, and installing it is
+    refused because systemd did not start this hearthd."""
+    import hashlib
+    import http.server
+    out = subprocess.run([hearthd, "--version"], capture_output=True, text=True).stdout.strip()
+    check("hearthd --version names the version", out.startswith("hearthd ") and out.split()[1][0].isdigit(), out)
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    if not arch:
+        print(f"skip  self-update: Hearth publishes no release for {platform.machine()}")
+        return
+    asset = f"hearth-linux-{arch}.tar.gz"
+    tarball = b"a release tarball"
+    state = {"checksum": "0" * 64, "asked": []}
+
+    class Releases(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            state["asked"].append(self.path)
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            def release(tag, prerelease):
+                return {"tag_name": tag, "draft": False, "prerelease": prerelease, "assets": [
+                    {"name": asset, "browser_download_url": f"{base}/{tag}/{asset}"},
+                    {"name": asset + ".sha256", "browser_download_url": f"{base}/{tag}/{asset}.sha256"}]}
+            if self.path == "/releases":
+                body = json.dumps([release("v99.0.0", True), release("v98.0.0", False)]).encode()
+            elif self.path == f"/v98.0.0/{asset}":
+                body = tarball
+            elif self.path == f"/v98.0.0/{asset}.sha256":
+                body = f"{state['checksum']}  {asset}\n".encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    releases = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Releases)
+    threading.Thread(target=releases.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory() as tmp:
+        port = free_port()
+        env = os.environ.copy()
+        env["HEARTH_RELEASES_URL"] = f"http://127.0.0.1:{releases.server_port}/releases"
+        env.pop("INVOCATION_ID", None)
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--data", os.path.join(tmp, "data")], stderr=log, env=env)
+        staged = os.path.join(tmp, "data", "update", "hearth.tar.gz")
+        try:
+            status, ws = login(port)
+            ws.send({"type": "hearth_release"})
+            known = ws.of("hearth_release")
+            check("Settings knows this version and that nothing is ready", known and known["current"] and not known["ready"]
+                  and not known["can_apply"], known)
+            ws.send({"type": "check_hearth"})
+            bad = ws.of("hearth_release", 15)
+            check("a release whose checksum does not match is thrown away", bad and bad["latest"] == "98.0.0"
+                  and not bad["ready"] and "checksum" in bad["text"] and not os.path.exists(staged), bad)
+            check("the pre-release is never downloaded", not any("v99" in path for path in state["asked"]), state["asked"])
+            state["checksum"] = hashlib.sha256(tarball).hexdigest()
+            ws.send({"type": "check_hearth"})
+            good = ws.of("hearth_release", 15)
+            check("a matching release is kept and ready", good and good["ready"] and good["latest"] == "98.0.0"
+                  and os.path.exists(staged) and open(staged, "rb").read() == tarball, good)
+            check("without systemd it says why it cannot install", good and not good["can_apply"] and "systemd" in good["text"], good)
+            ws.send({"type": "update_hearth"})
+            error = ws.of("error")
+            check("installing is refused when systemd did not start hearthd", error and "systemd" in error["text"], error)
+            ws.sock.close()
+        finally:
+            releases.shutdown()
+            server.terminate()
+            server.wait()
+            log.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -1265,6 +1347,7 @@ def main():
     pool(args.hearthd)
     shares(args.hearthd)
     accounts(args.hearthd)
+    self_update(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -1312,7 +1395,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 9
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 10
           and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------

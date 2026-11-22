@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -519,6 +519,24 @@ pub enum ServerMsg {
         /// Whether each one's Samba account follows their password.
         samba: bool,
     },
+    /// Whether a newer Hearth is out, and whether it can be installed here.
+    HearthRelease(HearthRelease),
+}
+
+/// Hearth's own updates, from this repository's GitHub releases.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HearthRelease {
+    /// The version running now.
+    pub current: String,
+    /// The newest stable release, once a check found one newer than this.
+    pub latest: Option<String>,
+    /// It is downloaded and its checksum matched.
+    pub ready: bool,
+    /// This install can replace itself: systemd started it from the
+    /// installer's layout.
+    pub can_apply: bool,
+    /// What to tell the admin.
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +708,12 @@ pub enum ClientMsg {
     RemoveAccount {
         name: String,
     },
+    /// What is known about a newer Hearth. Answered with `HearthRelease`.
+    HearthRelease,
+    /// Look for a newer Hearth now, and download it if there is one.
+    CheckHearth,
+    /// Install the downloaded Hearth and restart into it.
+    UpdateHearth,
 }
 
 #[cfg(test)]
