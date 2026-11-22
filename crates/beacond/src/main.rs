@@ -201,7 +201,7 @@ async fn main() {
                 })
                 .and_then(validate::check)
                 .unwrap_or_else(|message| die(message)),
-            None => stage.applied.clone(),
+            None => stage.applied().clone(),
         };
         match render_to(&config, &run, dir) {
             Ok(count) => {
