@@ -75,6 +75,17 @@ impl<T: Clone> Staged<T> {
             .map(|p| p.deadline.saturating_duration_since(Instant::now()))
     }
 
+    /// Records what the system runs now, as read from it, when nothing is
+    /// waiting; refused (false) while a change waits. Numbering goes on,
+    /// so an old timer never takes back a newer change.
+    pub fn rebase(&mut self, applied: T) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        self.applied = applied;
+        true
+    }
+
     /// What the waiting change did, as told to [`Staged::applied_now`].
     pub fn note(&self) -> Option<&str> {
         self.pending.as_ref().map(|p| p.note.as_str())
@@ -192,5 +203,12 @@ mod tests {
         assert_eq!(staged.take_back_if(second), None);
         assert_eq!(*staged.applied(), 4);
         assert_eq!(staged.take_back(), Some(3));
+        // A new baseline keeps the numbering, so the old timer stays out.
+        assert!(staged.rebase(7));
+        let third = staged
+            .applied_now(8, "seven to eight".into(), Duration::from_secs(60))
+            .unwrap();
+        assert!(third > second && !staged.expired(second));
+        assert!(!staged.rebase(1), "not while a change waits");
     }
 }

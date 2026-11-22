@@ -5,11 +5,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use hearth_kit::places::{self, LOCAL_FS, MOUNT_BASE, REMOTE_FS};
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Where Hearth mounts things, besides the data root.
-pub const MOUNT_BASE: &str = "/mnt/hearth";
 /// Systemd units the helper writes.
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 /// The first line of every unit the helper writes, so it knows its own.
@@ -19,9 +18,6 @@ pub const SAMBA_FILE: &str = "/etc/samba/hearth.conf";
 pub const SAMBA_MAIN: &str = "/etc/samba/smb.conf";
 pub const SAMBA_INCLUDE: &str = "include = /etc/samba/hearth.conf";
 
-const FILESYSTEMS: [&str; 8] = [
-    "ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs", "nfs", "cifs",
-];
 const MOUNT_OPTIONS: [&str; 6] = ["defaults", "ro", "rw", "noexec", "nosuid", "nodev"];
 /// What a pool is mounted with: mergerfs's defaults for a home pool, and,
 /// like every Hearth mount, nothing setuid and no devices. A FUSE mount
@@ -350,27 +346,26 @@ fn real(what: &str, value: &str) -> Result<PathBuf, String> {
     Ok(parent.join(name))
 }
 
-/// Whether Hearth may mount at, or unmount, `path`: strictly inside
-/// [`MOUNT_BASE`], or the data root or inside it.
+/// Whether Hearth may pool, share, or unmount at `path` (kit's rule).
 fn mount_place(conf: &Conf, path: &Path) -> bool {
-    (path.starts_with(MOUNT_BASE) && path != Path::new(MOUNT_BASE))
-        || conf
-            .data_root
-            .as_deref()
-            .is_some_and(|root| path.starts_with(root))
+    places::mount_place(conf.data_root.as_deref(), path)
 }
 
 /// Refuses a mount point that would hide something: it must be an empty
-/// folder, or not exist yet. Under the data root it must be one of the
-/// root's own folders that already exists, so a mount never invents a
-/// folder apps do not know.
+/// folder, or not exist yet. In the data root it must be one of the root's
+/// own folders that already exists, so a mount never invents a folder apps
+/// do not know.
 fn empty_spot(conf: &Conf, target: &Path) -> Result<(), String> {
     let root = conf.data_root.as_deref();
-    if root.is_some_and(|root| target.starts_with(root))
-        && (target.parent() != root || !target.is_dir())
-    {
+    if !places::disk_place(root, target) {
         return Err(format!(
-            "{} is not an existing folder directly in the data root",
+            "{} is not a folder in {MOUNT_BASE} or directly in the data root",
+            target.display()
+        ));
+    }
+    if target.parent() == root && !target.is_dir() {
+        return Err(format!(
+            "{} is not an existing folder in the data root",
             target.display()
         ));
     }
@@ -483,7 +478,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             fstype,
             options,
         } => {
-            if !FILESYSTEMS.contains(&fstype.as_str()) {
+            if !LOCAL_FS.contains(&fstype.as_str()) && !REMOTE_FS.contains(&fstype.as_str()) {
                 return Err(format!("{fstype:?} is not a file system Hearth mounts"));
             }
             plain("the source", &source)?;
@@ -510,15 +505,13 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                         .iter()
                         .find(|block| block.name == source && source.starts_with("/dev/"))
                         .ok_or_else(|| format!("{source} is not a disk this machine lists"))?;
-                    // A whole disk counts when it holds a file system and
-                    // no partitions, as some USB sticks do.
-                    let kind_ok = match block.kind.as_str() {
-                        "part" | "crypt" | "lvm" => true,
-                        "disk" => !block.children,
-                        _ => false,
-                    };
-                    if !kind_ok || block.mounted {
+                    if !places::mountable_kind(&block.kind, block.children) || block.mounted {
                         return Err(format!("{source} is not an unmounted partition"));
+                    }
+                    // The type lsblk sees on it, so the kernel is never
+                    // asked to read a LUKS or RAID member as something else.
+                    if block.fstype.as_deref() != Some(fstype.as_str()) {
+                        return Err(format!("{source} does not hold {fstype}"));
                     }
                 }
             }
@@ -528,12 +521,6 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 }
             }
             let target = real("the mount point", &target)?;
-            if !mount_place(conf, &target) {
-                return Err(format!(
-                    "{} is not under {MOUNT_BASE} or the data root",
-                    target.display()
-                ));
-            }
             safe_place(machine, &target)?;
             file_safe("the mount point", &target)?;
             if machine.mounted_at(&target) {
@@ -566,12 +553,14 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
         }
         Request::Umount { target } => {
             let target = real("the mount point", &target)?;
-            let protected = [
-                Some(Path::new("/")),
-                conf.stacks.as_deref(),
-                conf.data_root.as_deref(),
-            ];
-            if protected.contains(&Some(target.as_path())) {
+            // `/`, and anything that holds the app folders or app data:
+            // whether apps run is hearthd's check, so the helper never
+            // takes those away at all.
+            let holds = |dir: Option<&Path>| dir.is_some_and(|dir| dir.starts_with(&target));
+            if target == Path::new("/")
+                || holds(conf.stacks.as_deref())
+                || holds(conf.data_root.as_deref())
+            {
                 return Err(format!("{} is not unmounted from Hearth", target.display()));
             }
             if !mount_place(conf, &target) {
@@ -790,7 +779,7 @@ mod tests {
                     { "name": "/dev/sda3", "type": "part", "fstype": "crypto_LUKS", "mountpoints": [null] }
                 ]},
                 { "name": "/dev/sdb1", "type": "part", "fstype": "ext4", "mountpoint": null },
-                { "name": "/dev/sdc", "type": "disk", "fstype": "vfat", "mountpoints": [null] }
+                { "name": "/dev/sdc", "type": "disk", "fstype": "ext4", "mountpoints": [null] }
             ]}),
             findmnt: json!({ "filesystems": [
                 { "target": "/", "source": "/dev/sda1", "fstype": "ext4" },
@@ -859,6 +848,10 @@ mod tests {
         );
         // A whole disk with a file system and no partitions is mountable.
         assert!(mount("/dev/sdc").is_ok());
+        // Only as the type lsblk sees on it.
+        let as_vfat =
+            ask(json!({ "op": "mount", "source": "/dev/sdb1", "target": usb, "fstype": "vfat" }));
+        assert!(as_vfat.unwrap_err().contains("does not hold vfat"));
         std::fs::remove_dir(&usb).unwrap();
     }
 

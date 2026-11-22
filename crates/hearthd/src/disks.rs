@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hearth_kit::host::output;
+use hearth_kit::places::{self, LOCAL_FS, MOUNT_BASE};
 use hearth_kit::stage::{confirm_time, Staged};
 use hearth_proto::{AppState, BlockDev, MountPoint, ServerMsg, Storage, StorageChange};
 use serde_json::{json, Value};
@@ -16,12 +17,8 @@ use serde_json::{json, Value};
 use crate::privileged::ask;
 use crate::Shared;
 
-/// Where new mounts go. The helper allows this and the data root.
-pub const MOUNT_BASE: &str = "/mnt/hearth";
 /// Seconds a change waits for Keep; tests shorten it.
 const CONFIRM_VAR: &str = "HEARTH_CONFIRM_SECS";
-/// File systems the helper mounts from a local device.
-const MOUNTABLE: [&str; 6] = ["ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs"];
 /// The devmon instance that mounts USB disks, and where systemd records
 /// that it is enabled. The udevil package ships the template.
 const DEVMON_WANTS: &str = "/etc/systemd/system/multi-user.target.wants/devmon@hearth.service";
@@ -49,14 +46,6 @@ fn allowed(shared: &Shared) -> Result<(), String> {
     } else {
         Err("Disk controls are off. Start hearthd with --allow-mount to enable them.".into())
     }
-}
-
-/// Whether Hearth may unmount `path`: inside [`MOUNT_BASE`] or the data
-/// root, not either one itself. The helper holds the same rule.
-fn hearth_place(path: &str, data_root: &Path) -> bool {
-    let path = Path::new(path);
-    (path.starts_with(MOUNT_BASE) && path != Path::new(MOUNT_BASE))
-        || (path.starts_with(data_root) && path != data_root)
 }
 
 /// The devices in `lsblk --json --bytes --paths` output, each disk followed
@@ -90,22 +79,18 @@ pub fn parse_lsblk(json: &Value, data_root: &Path) -> Vec<BlockDev> {
                 .filter(|p| p.starts_with('/'))
                 .map(|p| MountPoint {
                     path: p.to_owned(),
-                    hearth: hearth_place(p, data_root),
+                    // Where Hearth could mount it back, should the
+                    // unmount be undone.
+                    hearth: places::disk_place(Some(data_root), Path::new(p)),
                 })
                 .collect();
             let children = &device["children"];
             let whole = children.as_array().is_none_or(|c| c.is_empty());
             let fstype = text(&device["fstype"]);
-            // What the helper takes: a partition or volume, or a whole
-            // disk that holds a file system and no partitions.
-            let kind_ok = match kind.as_str() {
-                "part" | "crypt" | "lvm" => true,
-                "disk" => whole,
-                _ => false,
-            };
+            let kind_ok = places::mountable_kind(&kind, !whole);
             let size = &device["size"];
             out.push(BlockDev {
-                mountable: kind_ok && mounts.is_empty() && MOUNTABLE.contains(&fstype.as_str()),
+                mountable: kind_ok && mounts.is_empty() && LOCAL_FS.contains(&fstype.as_str()),
                 path: path.clone(),
                 kind,
                 parent: parent.to_owned(),
@@ -203,7 +188,7 @@ pub async fn storage(shared: &Shared) -> Result<ServerMsg, String> {
     let staged = shared.mounts.lock().await;
     let change = staged.waiting().map(|left| StorageChange {
         text: staged.note().unwrap_or_default().to_owned(),
-        seconds_left: left.as_secs(),
+        seconds_left: left.as_millis().div_ceil(1000) as u64,
     });
     Ok(ServerMsg::Storage(Storage {
         devices,
@@ -239,8 +224,11 @@ fn stage(
     note: String,
 ) {
     let wait = confirm_time(CONFIRM_VAR);
-    *staged = Staged::new(before);
+    // The numbering goes on from earlier changes, so the timer of one
+    // that was kept or undone never takes this one back.
+    staged.rebase(before);
     let Some(generation) = staged.applied_now(after, note, wait) else {
+        // Callers refuse while a change waits; nothing to time.
         return;
     };
     let shared = shared.clone();
@@ -327,14 +315,20 @@ pub async fn unmount(shared: &Arc<Shared>, target: String) -> Reply {
     if Path::new(&target) == Path::new("/") {
         return Err("/ is the system's own disk; Hearth never unmounts it.".into());
     }
+    let mut staged = shared.mounts.lock().await;
+    if staged.waiting().is_some() {
+        return Err(WAITING.into());
+    }
     if holds_apps(shared, Path::new(&target)) && apps_running(shared) {
         return Err(format!(
             "{target} holds your apps' folders or data. Stop the apps first."
         ));
     }
-    let mut staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(WAITING.into());
+    // Only where an undo could mount it back.
+    if !places::disk_place(Some(&shared.config.data_root), Path::new(&target)) {
+        return Err(format!(
+            "Hearth unmounts only folders in {MOUNT_BASE} or directly in the data root."
+        ));
     }
     let list = output(
         "findmnt",
@@ -346,12 +340,13 @@ pub async fn unmount(shared: &Arc<Shared>, target: String) -> Reply {
     let (source, fstype) =
         mounted_at(&list, &target).ok_or_else(|| format!("Nothing is mounted at {target}."))?;
     // `/dev/sda1[/home]`: a subvolume or a bind mount, which a plain mount
-    // would not put back.
-    if source.contains('[') {
+    // would not put back; nor would one of a type Hearth does not mount.
+    let fstype = places::mount_type(&fstype).filter(|_| !source.contains('['));
+    let Some(fstype) = fstype.map(str::to_owned) else {
         return Err(format!(
-            "{target} is part of a disk mounted elsewhere; unmount it by hand."
+            "Hearth could not mount {target} back if asked, so unmount it by hand."
         ));
-    }
+    };
     ask(json!({ "op": "umount", "target": target }))
         .await
         .map_err(|e| format!("{target} was not unmounted: {e}"))?;
@@ -376,11 +371,15 @@ pub async fn keep(shared: &Arc<Shared>, keep: bool) -> Reply {
         staged.keep();
         format!("Kept: {note}.")
     } else {
-        let now = staged.applied().clone();
-        let previous = staged.take_back().unwrap_or_default();
-        go(&now, &previous)
-            .await
-            .map_err(|e| format!("\"{note}\" was not undone: {e}"))?;
+        // Recorded as undone only once it is: on failure the change still
+        // waits, for Keep, another try, or its timer.
+        let (now, previous) = (staged.applied().clone(), staged.kept().clone());
+        if let Err(e) = go(&now, &previous).await {
+            drop(staged);
+            broadcast(shared).await;
+            return Err(format!("\"{note}\" was not undone: {e}"));
+        }
+        staged.take_back();
         format!("Undone: {note}.")
     };
     drop(staged);
@@ -392,9 +391,11 @@ pub async fn keep(shared: &Arc<Shared>, keep: bool) -> Reply {
 pub async fn set_usb(shared: &Arc<Shared>, on: bool) -> Reply {
     allowed(shared)?;
     let word = if on { "on" } else { "off" };
-    ask(json!({ "op": "usb_automount", "enable": on }))
-        .await
-        .map_err(|e| format!("USB auto-mount was not turned {word}: {e}"))?;
+    if let Err(e) = ask(json!({ "op": "usb_automount", "enable": on })).await {
+        // The page's switch waits for a fresh state to settle.
+        broadcast(shared).await;
+        return Err(format!("USB auto-mount was not turned {word}: {e}"));
+    }
     shared.emit(None, format!("USB auto-mount is {word}."));
     broadcast(shared).await;
     Ok(Vec::new())
@@ -505,16 +506,5 @@ mod tests {
             ]
         );
         assert!(requests(&usb, &usb).is_empty());
-    }
-
-    #[test]
-    fn hearth_unmounts_only_in_its_places() {
-        let root = Path::new("/DATA");
-        assert!(hearth_place("/mnt/hearth/usb", root));
-        assert!(hearth_place("/DATA/Media", root));
-        assert!(!hearth_place("/mnt/hearth", root));
-        assert!(!hearth_place("/DATA", root));
-        assert!(!hearth_place("/media/usb", root));
-        assert!(!hearth_place("/mnt/hearthx", root));
     }
 }
