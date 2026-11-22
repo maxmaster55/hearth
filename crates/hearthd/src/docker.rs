@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hearth_proto::{Mount, PortMap};
 use serde::Deserialize;
@@ -25,8 +26,11 @@ pub struct Docker {
     /// the last look failed, so the next call looks again: the same retry as
     /// a daemon that is not answering yet.
     ready: Arc<Mutex<Option<String>>>,
-    /// What answered, once it has. Kept for the life of the process, like `ready`.
-    kind: Arc<Mutex<Option<Kind>>>,
+    /// What answered last, and when. Unlike `ready` this is asked again
+    /// after [`KIND_TTL`]: the engine behind a socket can change while
+    /// Hearth runs (Docker Engine replacing Kiri's `/var/run/docker.sock`
+    /// link), and the fallback can stop answering.
+    kind: Arc<Mutex<Option<(Kind, Instant)>>>,
 }
 
 /// One container, as `docker inspect` describes it.
@@ -93,19 +97,26 @@ impl Docker {
     }
 
     /// Which engine answers, once one with a new enough API has.
+    /// `None` when it is not answering now; a failed look is not kept.
     pub async fn kind(&self) -> Option<Kind> {
-        if let Some(kind) = *self.kind.lock().unwrap() {
-            return Some(kind);
+        if let Some((kind, at)) = *self.kind.lock().unwrap() {
+            if at.elapsed() < KIND_TTL {
+                return Some(kind);
+            }
         }
+        let looked = self.look_kind().await;
+        *self.kind.lock().unwrap() = looked.map(|kind| (kind, Instant::now()));
+        looked
+    }
+
+    async fn look_kind(&self) -> Option<Kind> {
         self.api_version().await.ok()?;
         let text = self
             .run(&["version", "--format", "{{json .}}"])
             .await
             .ok()?;
         let answer: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
-        let kind = engine::classify(&answer["Server"], self.host().as_deref());
-        *self.kind.lock().unwrap() = Some(kind);
-        Some(kind)
+        Some(engine::classify(&answer["Server"], self.host().as_deref()))
     }
 
     pub fn bin(&self) -> &Path {
@@ -458,6 +469,9 @@ fn convert(raw: RawContainer) -> Inspected {
         side: Side::Main,
     }
 }
+
+/// How long [`Docker::kind`] trusts its last look.
+const KIND_TTL: Duration = Duration::from_secs(30);
 
 /// Oldest Engine API Hearth will drive (`Server.APIVersion`).
 ///

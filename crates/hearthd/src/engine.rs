@@ -159,7 +159,13 @@ impl Engines {
     /// main engine is Kiri: with Docker Engine as the main engine, every file
     /// installs there and the fallback socket is never used.
     pub async fn refresh(&self) -> State {
-        let main = self.main.kind().await.unwrap_or_default();
+        // A main engine that does not answer this time keeps what it was
+        // last seen as. Forgetting Kiri would send an app stored on Docker
+        // Engine to the main socket, and start it on both.
+        let main = match self.main.kind().await {
+            Some(kind) => kind,
+            None => self.state().main,
+        };
         let fallback_live = main == Kind::Kiri && self.fallback.kind().await == Some(Kind::Docker);
         let state = State {
             main,

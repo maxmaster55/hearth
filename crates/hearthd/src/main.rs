@@ -156,7 +156,7 @@ impl Shared {
     /// Asks Docker for its containers and publishes the app list.
     pub async fn refresh_apps(self: &Arc<Self>) -> Result<(), String> {
         let state = self.engines.refresh().await;
-        let mut containers = self.engines.main.containers().await?;
+        let mut containers = self.docker().containers().await?;
         if state.fallback_live {
             // Docker Engine runs what Kiri refuses. If it stops answering,
             // its apps drop out of the list until it is back.
@@ -563,8 +563,8 @@ async fn stats_loop(shared: Arc<Shared>) {
     loop {
         // A down or too-old engine is not asked for stats. The next pass
         // tries the version again, because a failure is not remembered.
-        if shared.engines.main.api_version().await.is_ok() {
-            if let Ok(mut usage) = shared.engines.main.stats().await {
+        if shared.docker().api_version().await.is_ok() {
+            if let Ok(mut usage) = shared.docker().stats().await {
                 if shared.engines.state().fallback_live {
                     if let Ok(more) = shared.engines.fallback.stats().await {
                         usage.extend(more);
