@@ -78,6 +78,15 @@ fn pool_request(data_root: &Path, members: &[String]) -> Value {
 
 type Reply = Result<Vec<ServerMsg>, String>;
 
+/// The storage wait, once nothing waits in it: one change at a time.
+pub async fn idle(shared: &Shared) -> Result<tokio::sync::MutexGuard<'_, Staged<Touched>>, String> {
+    let staged = shared.mounts.lock().await;
+    if staged.waiting().is_some() {
+        return Err(WAITING.into());
+    }
+    Ok(staged)
+}
+
 pub fn allowed(shared: &Shared) -> Result<(), String> {
     if shared.config.caps.mount {
         Ok(())
@@ -206,7 +215,7 @@ pub fn requests(from: &Touched, to: &Touched, data_root: &Path) -> Vec<Value> {
 pub async fn go(shared: &Shared, from: &Touched, to: &Touched) -> Result<(), String> {
     for mut request in requests(from, to, &shared.config.data_root) {
         match (request["op"].as_str(), request["fstype"].as_str()) {
-            (Some("mount"), Some("cifs")) => shares::add_login(shared, &mut request),
+            (Some("mount"), Some("cifs")) => shares::add_login(shared, &mut request)?,
             // Samba not running reads the file when it starts; the
             // change stands.
             (Some("smbcontrol"), _) => {
@@ -348,10 +357,7 @@ pub async fn mount(shared: &Arc<Shared>, device: String, target: String) -> Repl
     if !target.starts_with('/') {
         return Err("Give the full path of the folder to mount on.".into());
     }
-    let mut staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(WAITING.into());
-    }
+    let mut staged = idle(shared).await?;
     let devices = devices(&shared.config.data_root).await?;
     let found = devices
         .iter()
@@ -410,10 +416,7 @@ pub async fn unmount(shared: &Arc<Shared>, target: String) -> Reply {
     if Path::new(&target) == Path::new("/") {
         return Err("/ is the system's own disk; Hearth never unmounts it.".into());
     }
-    let mut staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(WAITING.into());
-    }
+    let mut staged = idle(shared).await?;
     if holds_apps(shared, Path::new(&target)) && apps_running(shared) {
         return Err(format!(
             "{target} holds your apps' folders or data. Stop the apps first."
@@ -436,6 +439,9 @@ pub async fn unmount(shared: &Arc<Shared>, target: String) -> Reply {
     // `/dev/sda1[/home]`: a subvolume or a bind mount, which a plain mount
     // would not put back; nor would one of a type Hearth does not mount.
     let fstype = places::mount_type(&fstype).filter(|_| !source.contains('['));
+    // A share on another machine goes back only with the login Hearth
+    // keeps for it.
+    let fstype = fstype.filter(|f| *f != "cifs" || shares::remote_at(shared, &target).is_some());
     let Some(fstype) = fstype.map(str::to_owned) else {
         return Err(format!(
             "Hearth could not mount {target} back if asked, so unmount it by hand."
@@ -543,9 +549,7 @@ pub async fn format(
             "Type {device} exactly to format it. Nothing was changed."
         ));
     }
-    if shared.mounts.lock().await.waiting().is_some() {
-        return Err(WAITING.into());
-    }
+    drop(idle(shared).await?);
     // The folder is checked before the disk is wiped, not after.
     let target = target.trim().to_owned();
     if !target.is_empty() {
@@ -615,10 +619,7 @@ pub async fn set_pool(shared: &Arc<Shared>, members: Vec<String>) -> Reply {
     if wanted.len() == 1 {
         return Err("A pool needs at least two disks; choose none to remove it.".into());
     }
-    let mut staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(WAITING.into());
-    }
+    let mut staged = idle(shared).await?;
     let root = shared.config.data_root.clone();
     if apps_running(shared) {
         return Err(format!(

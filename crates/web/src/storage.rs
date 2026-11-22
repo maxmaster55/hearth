@@ -476,7 +476,7 @@ fn remote_sheet() {
         r#"<label class="field">Share<input id="remote-source" type="text" placeholder="//server/share" autocomplete="off" spellcheck="false" required></label>
 <label class="field">User name (leave empty to connect as a guest)<input id="remote-user" type="text" autocomplete="off" spellcheck="false"></label>
 <label class="field">Password<input id="remote-pass" type="password" autocomplete="new-password"></label>
-<label class="field">Folder here<input id="remote-target" type="text" value="{}/" autocomplete="off" required></label>
+<label class="field">Folder here<input id="remote-target" type="text" value="{}/" data-auto autocomplete="off" required></label>
 <p>The login is kept in a file only Hearth can read, not in its database.</p>"#,
         dom::esc(&mount_base())
     );
@@ -672,7 +672,13 @@ pub(crate) fn wire() {
     });
     // In the remote share sheet, the folder follows the share's name.
     dom::listen_forever(&dom::id("sheet-body"), "input", |e: web_sys::Event| {
-        if dom::hit(&e, "#remote-source").is_some() {
+        // Until the folder is typed by hand.
+        if dom::hit(&e, "#remote-target").is_some() {
+            let _ = dom::id("remote-target").remove_attribute("data-auto");
+        }
+        if dom::hit(&e, "#remote-source").is_some()
+            && dom::id("remote-target").has_attribute("data-auto")
+        {
             let name = share_name_for(&dom::input("remote-source").value()).replace(' ', "-");
             dom::input("remote-target").set_value(&format!("{}/{name}", mount_base()));
         }

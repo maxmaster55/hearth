@@ -137,10 +137,10 @@ pub async fn state(shared: &Shared) -> Shares {
             target: remote.target,
         })
         .collect();
-    let casaos = casa_shares()
+    let casaos = importable(shared, &samba)
+        .0
         .into_iter()
-        .map(|(_, path)| path)
-        .filter(|path| !samba.shares.iter().any(|s| &s.path == path))
+        .map(|share| share.path)
         .collect();
     Shares {
         samba: find("smbd").is_some(),
@@ -201,6 +201,26 @@ async fn apply(
             ..Touched::default()
         },
     );
+    // Every share is written each time, so one that broke since (its
+    // folder gone, its person out of the group) is named here, not as a
+    // path from the helper.
+    let people = people();
+    let broken = after
+        .samba
+        .iter()
+        .flat_map(|s| &s.shares)
+        .filter(|s| served(s))
+        .find_map(|share| {
+            check(shared, share, &people).err().map(|e| {
+                format!(
+                    "The share {} cannot be served now: {e} Change or remove it first.",
+                    share.name
+                )
+            })
+        });
+    if let Some(e) = broken {
+        return Err(e);
+    }
     if let Err(e) = disks::go(shared, &before, &after).await {
         let _ = disks::go(shared, &after, &before).await;
         drop(staged);
@@ -267,10 +287,7 @@ pub async fn save(
     if !share.guest && share.users.is_empty() {
         return Err("Choose who may use the share, or open it to everyone.".into());
     }
-    let staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(disks::WAITING.into());
-    }
+    let staged = disks::idle(shared).await?;
     let before = current(shared);
     let mut after = before.clone();
     let at = if previous.is_empty() {
@@ -324,13 +341,10 @@ pub async fn save(
 
 pub async fn remove(shared: &Arc<Shared>, name: String) -> Reply {
     disks::allowed(shared)?;
-    let staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(disks::WAITING.into());
-    }
+    let staged = disks::idle(shared).await?;
     let before = current(shared);
     let mut after = before.clone();
-    after.shares.retain(|s| s.name != name);
+    after.shares.retain(|s| !s.name.eq_ignore_ascii_case(&name));
     if after == before {
         return Err(format!("There is no share named {name}."));
     }
@@ -345,12 +359,18 @@ pub async fn remove(shared: &Arc<Shared>, name: String) -> Reply {
 }
 
 pub async fn set_mac(shared: &Arc<Shared>, on: bool) -> Reply {
+    let result = set_mac_now(shared, on).await;
+    if result.is_err() {
+        // The page's switch waits for a fresh state to settle.
+        disks::broadcast(shared).await;
+    }
+    result
+}
+
+async fn set_mac_now(shared: &Arc<Shared>, on: bool) -> Reply {
     disks::allowed(shared)?;
     samba_ready()?;
-    let staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(disks::WAITING.into());
-    }
+    let staged = disks::idle(shared).await?;
     let before = current(shared);
     let after = Samba {
         mac: on,
@@ -360,37 +380,43 @@ pub async fn set_mac(shared: &Arc<Shared>, on: bool) -> Reply {
     apply(shared, staged, before, after, note).await
 }
 
-/// Adds CasaOS's shares as rows that name nobody, and stops: Samba's file
-/// changes when the admin saves one.
-pub async fn import_casaos(shared: &Arc<Shared>) -> Reply {
-    disks::allowed(shared)?;
-    let staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(disks::WAITING.into());
-    }
-    let mut samba = current(shared);
-    let mut added = Vec::new();
+/// CasaOS's shares not yet Hearth's, as rows that name nobody, and the
+/// folders of those Hearth cannot take as they are.
+fn importable(shared: &Shared, samba: &Samba) -> (Vec<SmbShare>, Vec<String>) {
+    let mut found: Vec<SmbShare> = Vec::new();
     let mut skipped = Vec::new();
     for (name, path) in casa_shares() {
         if samba.shares.iter().any(|s| s.path == path) {
             continue;
         }
         let share = SmbShare {
-            name: name.clone(),
-            path: path.clone(),
+            name,
+            path,
             ..SmbShare::default()
         };
         let named = samba
             .shares
             .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(&name));
+            .chain(&found)
+            .any(|s| s.name.eq_ignore_ascii_case(&share.name));
         if named || check(shared, &share, &[]).is_err() {
-            skipped.push(path);
-            continue;
+            skipped.push(share.path);
+        } else {
+            found.push(share);
         }
-        added.push(name);
-        samba.shares.push(share);
     }
+    (found, skipped)
+}
+
+/// Adds CasaOS's shares as rows that name nobody, and stops: Samba's file
+/// changes when the admin saves one.
+pub async fn import_casaos(shared: &Arc<Shared>) -> Reply {
+    disks::allowed(shared)?;
+    let staged = disks::idle(shared).await?;
+    let mut samba = current(shared);
+    let (found, skipped) = importable(shared, &samba);
+    let added: Vec<String> = found.iter().map(|s| s.name.clone()).collect();
+    samba.shares.extend(found);
     record(shared, &samba);
     drop(staged);
     let mut text = if added.is_empty() {
@@ -447,7 +473,10 @@ fn write_login(path: &Path, username: &str, password: &str) -> Result<(), String
         .open(path)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     file.write_all(format!("username={username}\npassword={password}\n").as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            format!("cannot write {}: {e}", path.display())
+        })
 }
 
 /// The user name and password in a remote share's credentials file.
@@ -463,17 +492,30 @@ fn read_login(remote: &Remote) -> Option<(String, String)> {
     ))
 }
 
+/// The remote share remembered at `target`.
+pub fn remote_at(shared: &Shared, target: &str) -> Option<Remote> {
+    shared.db.remotes().into_iter().find(|r| r.target == target)
+}
+
 /// Adds the login a `cifs` mount request needs, from the share's file, and
-/// the owner its files show as.
-pub fn add_login(shared: &Shared, request: &mut Value) {
+/// the owner its files show as. A login that cannot be read is an error,
+/// never a quiet guest login.
+pub fn add_login(shared: &Shared, request: &mut Value) -> Result<(), String> {
     let target = request["target"].as_str().unwrap_or_default().to_owned();
-    let remote = shared.db.remotes().into_iter().find(|r| r.target == target);
-    if let Some((username, password)) = remote.as_ref().and_then(read_login) {
+    let remote =
+        remote_at(shared, &target).ok_or_else(|| format!("Hearth has no login for {target}."))?;
+    if !remote.credentials.is_empty() {
+        let (username, password) = read_login(&remote)
+            .ok_or_else(|| format!("The login in {} cannot be read.", remote.credentials))?;
         request["username"] = json!(username);
         request["password"] = json!(password);
     }
     let (uid, gid) = shared.config.owner;
-    request["owner"] = json!([uid, gid]);
+    // Root's files would be the helper's to refuse; leave them root's.
+    if uid != 0 && gid != 0 {
+        request["owner"] = json!([uid, gid]);
+    }
+    Ok(())
 }
 
 /// Mounts a remembered share and waits for Keep.
@@ -536,11 +578,8 @@ pub async fn add_remote(
     if username.is_empty() && !password.is_empty() {
         return Err("Give the user name that goes with the password.".into());
     }
-    let mut staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(disks::WAITING.into());
-    }
-    if shared.db.remotes().iter().any(|r| r.target == target) {
+    let mut staged = disks::idle(shared).await?;
+    if remote_at(shared, &target).is_some() {
         return Err(format!("A share is already connected at {target}."));
     }
     let credentials = if username.is_empty() {
@@ -574,16 +613,9 @@ pub async fn add_remote(
 
 pub async fn connect(shared: &Arc<Shared>, target: String) -> Reply {
     disks::allowed(shared)?;
-    let remote = shared
-        .db
-        .remotes()
-        .into_iter()
-        .find(|r| r.target == target)
-        .ok_or_else(|| format!("No share is remembered at {target}."))?;
-    let mut staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(disks::WAITING.into());
-    }
+    let remote =
+        remote_at(shared, &target).ok_or_else(|| format!("No share is remembered at {target}."))?;
+    let mut staged = disks::idle(shared).await?;
     let result = connect_locked(shared, &mut staged, &remote).await;
     drop(staged);
     disks::broadcast(shared).await;
@@ -592,16 +624,9 @@ pub async fn connect(shared: &Arc<Shared>, target: String) -> Reply {
 
 pub async fn remove_remote(shared: &Arc<Shared>, target: String) -> Reply {
     disks::allowed(shared)?;
-    let staged = shared.mounts.lock().await;
-    if staged.waiting().is_some() {
-        return Err(disks::WAITING.into());
-    }
-    let remote = shared
-        .db
-        .remotes()
-        .into_iter()
-        .find(|r| r.target == target)
-        .ok_or_else(|| format!("No share is remembered at {target}."))?;
+    let staged = disks::idle(shared).await?;
+    let remote =
+        remote_at(shared, &target).ok_or_else(|| format!("No share is remembered at {target}."))?;
     let list = disks::findmnt().await?;
     if disks::mounted_at(&list, &target).is_some() {
         return Err(format!("Disconnect {target} first."));

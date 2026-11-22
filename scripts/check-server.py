@@ -1049,7 +1049,7 @@ def shares(hearthd):
             found = storage["shares"] if storage else {}
             check("shares list Samba, the hearth-share people and CasaOS's shares",
                   found.get("samba") and found.get("cifs") and found.get("people") == [{"name": "alice", "samba": False}]
-                  and found.get("casaos") == [f"{root}/Old", "/srv/away"], found)
+                  and found.get("casaos") == [f"{root}/Old"], found)
 
             media = {"name": "Media", "path": f"{root}/Media", "read_only": False, "guest": False, "users": ["alice"]}
             ws.send({"type": "save_share", "previous": "", "share": media, "passwords": []})
@@ -1096,7 +1096,7 @@ def shares(hearthd):
             check("CasaOS's shares come in naming nobody, and Samba is not touched", event and not seen
                   and storage["shares"]["shares"][-1] == {"name": "Old", "path": f"{root}/Old", "read_only": False,
                                                           "guest": False, "users": []}
-                  and "/srv/away" in event["text"] and storage["shares"]["casaos"] == ["/srv/away"], (event, storage))
+                  and "/srv/away" in event["text"] and storage["shares"]["casaos"] == [], (event, storage))
 
             target = f"/mnt/hearth/hearth-check-{os.getpid()}"
             ws.send({"type": "add_remote", "source": "//refusing-nas/films", "target": target,
@@ -1114,7 +1114,7 @@ def shares(hearthd):
             mode = os.stat(login_file).st_mode & 0o777 if login_file else None
             check("a remote share mounts with its login, which is kept in a 0600 file", staged and staged["type"] == "storage"
                   and seen and seen[0]["op"] == "mount" and seen[0]["fstype"] == "cifs" and seen[0]["username"] == "alex"
-                  and seen[0]["password"] == "s3cret pass" and len(seen[0]["owner"]) == 2 and mode == 0o600,
+                  and seen[0]["password"] == "s3cret pass" and (os.geteuid() == 0 or len(seen[0].get("owner", [])) == 2) and mode == 0o600,
                   (staged, seen, files, mode))
             database = b"".join(open(os.path.join(data, name), "rb").read() for name in ("hearth.db", "hearth.db-wal")
                                 if os.path.exists(os.path.join(data, name)))

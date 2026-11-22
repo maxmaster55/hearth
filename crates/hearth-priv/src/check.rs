@@ -481,14 +481,12 @@ fn file_safe(what: &str, path: &Path) -> Result<(), String> {
 /// and the `fruit` module for Finder's metadata.
 const MAC_OPTIONS: &str = "   min protocol = SMB2\n   ea support = yes\n   vfs objects = fruit streams_xattr\n   fruit:metadata = stream\n   fruit:model = MacSamba\n   fruit:veto_appledouble = no\n   fruit:posix_rename = yes\n   fruit:zero_file_id = yes\n   fruit:wipe_intentionally_left_blank_rfork = yes\n   fruit:delete_empty_adfiles = yes\n";
 
-/// A checked share: name, folder, people, read-only, open to guests.
-type Checked = (String, PathBuf, Vec<String>, bool, bool);
-
-/// The helper's Samba file. It never sets `force user`: each person reads
-/// and writes as themselves, and a guest as Samba's guest account.
-pub fn render_samba(shares: &[Checked], mac: bool) -> String {
+/// The helper's Samba file, from shares already checked, each with its
+/// folder's real path. It never sets `force user`: each person reads and
+/// writes as themselves, and a guest as Samba's guest account.
+pub fn render_samba(shares: &[Share], mac: bool) -> String {
     let mut text = String::from("# Written by hearth-priv. Changes are replaced.\n");
-    let guests = shares.iter().any(|share| share.4);
+    let guests = shares.iter().any(|share| share.guest);
     if mac || guests {
         // Before the shares, so they take these as their defaults.
         text.push_str("\n[global]\n");
@@ -499,30 +497,32 @@ pub fn render_samba(shares: &[Checked], mac: bool) -> String {
             text.push_str(MAC_OPTIONS);
         }
     }
-    for (name, path, users, read_only, guest) in shares {
-        let yes = |on: &bool| if *on { "yes" } else { "no" };
+    for share in shares {
+        let yes = |on: bool| if on { "yes" } else { "no" };
         text.push_str(&format!(
-            "\n[{name}]\n   path = {}\n   browseable = yes\n   read only = {}\n   guest ok = {}\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n",
-            path.display(),
-            yes(read_only),
-            yes(guest),
+            "\n[{}]\n   path = {}\n   browseable = yes\n   read only = {}\n   guest ok = {}\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n",
+            share.name,
+            share.path,
+            yes(share.read_only),
+            yes(share.guest),
         ));
-        if !users.is_empty() {
-            text.push_str(&format!("   valid users = {}\n", users.join(" ")));
+        if !share.users.is_empty() {
+            text.push_str(&format!("   valid users = {}\n", share.users.join(" ")));
         }
     }
     text
 }
 
 /// A remote share's user name, which goes into the option list: nothing
-/// that would end the option or start another.
+/// that would end the option or start another, and no `%`, which
+/// mount.cifs reads as the start of a password.
 fn login_name(value: &str) -> Result<(), String> {
     let ok = !value.is_empty()
         && value.len() <= 64
         && !value.starts_with('-')
-        && !value
-            .chars()
-            .any(|c| c == ',' || c == '=' || c.is_whitespace() || c.is_control());
+        && !value.chars().any(|c| {
+            matches!(c, ',' | '=' | '%' | '\\' | '/') || c.is_whitespace() || c.is_control()
+        });
     if ok {
         Ok(())
     } else {
@@ -615,6 +615,9 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     secret = Some(Secret::Env("PASSWD", password));
                 }
                 if let Some((uid, gid)) = owner {
+                    if uid == 0 || gid == 0 {
+                        return Err("A share's files are never given to root.".into());
+                    }
                     login.extend([format!("uid={uid}"), format!("gid={gid}")]);
                 }
             }
@@ -836,7 +839,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             for share in shares {
                 if checked
                     .iter()
-                    .any(|c: &Checked| c.0.eq_ignore_ascii_case(&share.name))
+                    .any(|c: &Share| c.name.eq_ignore_ascii_case(&share.name))
                 {
                     return Err(format!("Two shares are named {}.", share.name));
                 }
@@ -875,7 +878,10 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 for user in &share.users {
                     person(machine, user)?;
                 }
-                checked.push((share.name, path, share.users, share.read_only, share.guest));
+                checked.push(Share {
+                    path: path.display().to_string(),
+                    ..share
+                });
             }
             vec![
                 Step::Write {
@@ -1275,21 +1281,16 @@ mod tests {
 
     #[test]
     fn the_samba_file_names_people_and_never_forces_a_user() {
+        let share = |name: &str, users: &[&str], read_only: bool, guest: bool| Share {
+            name: name.into(),
+            path: format!("/DATA/{}{}", &name[..1].to_uppercase(), &name[1..]),
+            users: users.iter().map(|u| u.to_string()).collect(),
+            read_only,
+            guest,
+        };
         let shares = [
-            (
-                "media".to_owned(),
-                PathBuf::from("/DATA/Media"),
-                vec!["alice".to_owned()],
-                false,
-                false,
-            ),
-            (
-                "drop".to_owned(),
-                PathBuf::from("/DATA/Drop"),
-                vec![],
-                true,
-                true,
-            ),
+            share("media", &["alice"], false, false),
+            share("drop", &[], true, true),
         ];
         let golden = "# Written by hearth-priv. Changes are replaced.\n\n[global]\n   map to guest = bad user\n\n[media]\n   path = /DATA/Media\n   browseable = yes\n   read only = no\n   guest ok = no\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n   valid users = alice\n\n[drop]\n   path = /DATA/Drop\n   browseable = yes\n   read only = yes\n   guest ok = yes\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n";
         assert_eq!(render_samba(&shares, false), golden);
@@ -1340,6 +1341,8 @@ mod tests {
         assert!(args[3].ends_with(",guest") && secret.is_none());
         for bad in [
             json!({ "username": "a,password=x" }),
+            json!({ "username": "alex%hunter2" }),
+            json!({ "username": "alex", "owner": [0, 0] }),
             json!({ "username": "-o" }),
             json!({ "password": "only a password" }),
             json!({ "username": "a", "password": "two\nlines" }),
