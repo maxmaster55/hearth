@@ -1,4 +1,4 @@
-//! The settings page: notifications, updates, password, power.
+//! The settings page: notifications, updates, people, password, power.
 
 use hearth_proto::{ClientMsg, PowerAction};
 
@@ -6,6 +6,7 @@ use crate::{dom, sheet, with, Ui};
 
 impl Ui {
     pub(crate) fn open_settings(&mut self) {
+        self.request(ClientMsg::Accounts);
         dom::input("notify-url").set_value(&self.notify_url);
         let power = self.caps.power;
         dom::id("power-actions").set_hidden(!power);
@@ -42,6 +43,33 @@ impl Ui {
         dom::text(&dom::id("about-text"), &about);
     }
 
+    pub(crate) fn on_accounts(&mut self, names: Vec<String>, samba: bool) {
+        let mut text = "Everyone here can log in and is an admin.".to_owned();
+        if samba {
+            text.push_str(" Each person's Samba account follows their password. A password set before that reaches Samba the next time it is changed.");
+        }
+        dom::text(&dom::id("accounts-text"), &text);
+        let last = names.len() == 1;
+        let rows: String = names
+            .iter()
+            .map(|name| {
+                let remove = if last {
+                    String::new()
+                } else {
+                    format!(
+                        r#"<button class="more danger" data-account-remove="{0}" type="button">Remove</button>"#,
+                        dom::esc(name)
+                    )
+                };
+                format!(
+                    r#"<div class="source"><div class="device-name">{}</div><span class="device-actions">{remove}</span></div>"#,
+                    dom::esc(name)
+                )
+            })
+            .collect();
+        self.html("accounts", rows);
+    }
+
     pub(crate) fn on_settings(&mut self, notify_url: String) {
         self.notify_url = notify_url;
         dom::input("notify-url").set_value(&self.notify_url);
@@ -67,6 +95,30 @@ pub(crate) fn wire() {
     });
     dom::listen_forever(&dom::id("check-updates"), "click", |_: web_sys::Event| {
         with(|ui| ui.request(ClientMsg::CheckUpdates));
+    });
+    dom::listen_forever(&dom::id("account-add"), "click", |_: web_sys::Event| {
+        let body = r#"<label class="field">Name<input id="account-name" type="text" maxlength="31" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+<label class="field">Password (8 characters or more)<input id="account-password" type="password" autocomplete="new-password" required></label>
+<p>They can do everything you can. Names are lowercase letters, digits, - and _.</p>"#;
+        sheet::ask("Add a person", body, "Add", false, || {
+            let name = dom::input("account-name").value();
+            let password = dom::input("account-password").value();
+            with(|ui| ui.request(ClientMsg::AddAccount { name, password }));
+        });
+    });
+    dom::listen_forever(&dom::id("accounts"), "click", |e: web_sys::Event| {
+        let Some(name) = dom::hit(&e, "[data-account-remove]")
+            .and_then(|b| b.get_attribute("data-account-remove"))
+        else {
+            return;
+        };
+        sheet::ask(
+            &format!("Remove {name}?"),
+            "<p>They are logged out everywhere and can no longer log in.</p>",
+            "Remove",
+            true,
+            move || with(|ui| ui.request(ClientMsg::RemoveAccount { name })),
+        );
     });
     dom::listen_forever(&dom::id("password-form"), "submit", |e: web_sys::Event| {
         e.prevent_default();

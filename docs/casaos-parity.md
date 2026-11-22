@@ -205,7 +205,7 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Samba server, one share per folder | `route/v1/samba.go`, `service/shares.go` writes `/etc/samba/smb.casa.conf` and includes it from `/etc/samba/smb.conf` | **Have** (phase 11). Hearth's own file, `/etc/samba/hearth.conf`, per person with no `force user`; CasaOS's shares import |
 | Connect to a remote SMB server | `GET/POST/DELETE /v1/samba/connections` | **Have** (phase 11): a `cifs` mount, its login in a 0600 file |
 | NFS | No dedicated route. LocalStorage `POST /mount` takes an `fstype`, so an NFS mount is a generic mount, not a separate screen | **Missing.** Phase 8's mount call is how NFS is attached. There is no NFS server in this plan |
-| Accounts | UserService `route/v1.go`: register, login, refresh, list usernames, profile, password, avatar, per-user key/value, delete | **Partial.** One admin password, Argon2, 30-day sessions, five-failure lockout, setup code from another machine (`crates/kit/src/auth.rs`). No second user. Phase 12 adds admins and syncs each one to Samba (decision 18) |
+| Accounts | UserService `route/v1.go`: register, login, refresh, list usernames, profile, password, avatar, per-user key/value, delete | **Have** (phase 12): named people, each an admin, Argon2, 30-day sessions per person, five-failure lockout, setup code from another machine; each person's Samba account follows their password. No profiles, avatars or roles |
 | Roles, two-factor | not in the UserService routes | **Missing**, and out of scope (decision 9, and the README) |
 
 ### Dashboard, settings, notifications
@@ -670,6 +670,15 @@ Sessions stay the table kit already queries. The `sessions` rows are created by 
 **Risks.** A kit change that breaks Beacon's login. The phase runs `check-net-server.py` and `check-net-web.py`. A password in argv would show up in `ps`; the contract forbids that, and the test reads the shim's recorded stdin against an empty argv. An existing Hearth password cannot be pushed to Samba until that person sets it again, because only the Argon2 hash is on disk. The UI says so once, on the settings page, after this phase.
 
 **Tests.** `check-server.py`: second user logs in, wrong password locks, the last user cannot be deleted, and the `smbpasswd` shim records the password on stdin and not in argv. A shim that exits non-zero leaves the old Hearth hash in place. Existing first-run assertions stay.
+
+**As built.** Kit's login takes an app's `Accounts` (`crates/kit/src/auth.rs`): Beacon keeps `OneHash`, the single password in the settings table, so its login does not change; Hearth's is `crates/hearthd/src/accounts.rs`, a `users` table with a name and hash each. Kit gained `hash_password` and `verify_hash`. Details beyond the text above:
+
+- The first run names the first person `admin` unless another name is typed, and a Hearth that had one password moves it into `admin` with its sessions. With one person, logging in needs only the password, so existing scripts keep working; with two, it needs the name. An unknown name costs the same Argon2 time as a wrong password.
+- The new migration adds a nullable `user` column to `sessions`. Changing a password logs out that person's other devices, not everyone's. Removing a person deletes their sessions, and an open page loses its socket on its next message, since the socket now checks its session on each one.
+- Samba accounts follow Hearth's only with `--allow-mount` and Samba installed, the same switch as shares. Otherwise a password change touches nothing else.
+- The helper's `add_person` uses plain `useradd`, not `--system`: a system uid is below 1000, and the helper never touches those (decision 23's rule for Samba accounts). The account gets no home, `/usr/sbin/nologin`, the `hearth-share` group, `Hearth account` as its comment, and `passwd -l`. An existing account outside the group is never taken over. `remove_person` runs `smbpasswd -x` when Samba has the person, and `userdel` only for an account carrying that comment.
+- A person a share still names cannot be removed until the share stops naming them.
+- First run, adding a person and changing a password all put the Hearth side back if Samba refuses. `check-samba.py` makes and removes a real account through the helper.
 
 ### Phase 13 — Installer, systemd, uninstall, self-update
 

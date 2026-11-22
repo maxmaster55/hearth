@@ -147,6 +147,17 @@ async fn read_machine() -> Machine {
         &["--json", "--list", "--output", "TARGET,SOURCE,FSTYPE"],
     )
     .await;
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let (group, passwd) = (read("/etc/group"), read("/etc/passwd"));
+    let (accounts, made) = hearth_kit::places::passwd_accounts(&passwd);
+    // `name:uid:full name` per line; none when Samba is not installed.
+    let samba_users = output("pdbedit", &["-L"])
+        .await
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split(':').next())
+        .map(str::to_owned)
+        .collect();
     Machine {
         lsblk: json(lsblk),
         findmnt: json(findmnt),
@@ -154,9 +165,12 @@ async fn read_machine() -> Machine {
         own_units: units(true),
         pools: pools(),
         foreign_units: units(false),
-        users: people(),
+        users: hearth_kit::places::share_people(&group, &passwd),
         root_only,
         usb_tools: find("udevil").is_some() && find("devmon").is_some(),
+        accounts,
+        made,
+        samba_users,
     }
 }
 
@@ -165,12 +179,6 @@ fn root_only(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path)
         .is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0)
-}
-
-/// The people Samba may serve: kit's rule, read from `/etc`.
-fn people() -> Vec<String> {
-    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-    hearth_kit::places::share_people(&read("/etc/group"), &read("/etc/passwd"))
 }
 
 /// The conf file, only if it, its folder and every folder above can be

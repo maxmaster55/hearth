@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -513,6 +513,12 @@ pub enum ServerMsg {
         text: String,
     },
     Storage(Storage),
+    /// The people who can log in.
+    Accounts {
+        names: Vec<String>,
+        /// Whether each one's Samba account follows their password.
+        samba: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,6 +678,17 @@ pub enum ClientMsg {
     /// Forget a share that is not mounted, and its login.
     RemoveRemote {
         target: String,
+    },
+    /// The people who can log in. Answered with `Accounts`.
+    Accounts,
+    /// Let another person log in. Everyone is an admin.
+    AddAccount {
+        name: String,
+        password: String,
+    },
+    /// Stop a person logging in; the last one stays.
+    RemoveAccount {
+        name: String,
     },
 }
 

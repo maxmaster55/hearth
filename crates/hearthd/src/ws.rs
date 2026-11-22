@@ -25,7 +25,7 @@ pub async fn upgrade(
 ) -> Response {
     // The socket carries everything, so this is where login is enforced.
     match shared.auth.guard(&headers) {
-        Ok(()) => ws.on_upgrade(move |socket| client(socket, shared)),
+        Ok(()) => ws.on_upgrade(move |socket| client(socket, shared, headers)),
         Err(refusal) => refusal,
     }
 }
@@ -119,7 +119,7 @@ async fn next_lines(watch: &mut Option<Watch>) -> Vec<String> {
     batch
 }
 
-async fn client(mut socket: WebSocket, shared: Arc<Shared>) {
+async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) {
     let mut snapshots = shared.snapshot.subscribe();
     let mut wire = shared.wire.subscribe();
     let hello = ServerMsg::Hello {
@@ -188,6 +188,12 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>) {
             }
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) => {
+                    // A person removed, logged out or whose password
+                    // changed elsewhere loses the socket at once; the page
+                    // then finds no session and shows the login.
+                    if !shared.auth.is_authed(&headers) {
+                        return;
+                    }
                     let replies = match serde_json::from_str::<ClientMsg>(text.as_str()) {
                         Ok(ClientMsg::Watch { id }) => {
                             watch = id.map(|id| Watch::start(&shared, id));

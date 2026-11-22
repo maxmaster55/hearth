@@ -148,6 +148,35 @@ pub fn share_people(group: &str, passwd: &str) -> Vec<String> {
         .collect()
 }
 
+/// What an account Hearth creates carries in `/etc/passwd`'s comment
+/// field, so Hearth deletes only accounts it made.
+pub const ACCOUNT_MARK: &str = "Hearth account";
+
+/// A name a person can have: in Hearth, in Samba and as a Unix account.
+pub fn account_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 31
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// The accounts in `/etc/passwd`'s text, and of them the ones Hearth made.
+pub fn passwd_accounts(passwd: &str) -> (Vec<String>, Vec<String>) {
+    let mut all = Vec::new();
+    let mut made = Vec::new();
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 5 || fields[0].is_empty() {
+            continue;
+        }
+        all.push(fields[0].to_owned());
+        if fields[4] == ACCOUNT_MARK {
+            made.push(fields[0].to_owned());
+        }
+    }
+    (all, made)
+}
+
 /// Whether `name` can name a Samba share: letters, digits, spaces, `_`
 /// and `-`, starting with a letter or digit, and not one of the sections
 /// with a meaning of their own in `smb.conf`.
@@ -274,6 +303,15 @@ mod tests {
         assert_eq!(share_people(group, passwd), ["alice", "bob"]);
         assert!(share_people("", passwd).is_empty());
         assert!(share_name("Media") && share_name("my films-2"));
+        assert!(account_name("alice") && account_name("a_b-1"));
+        for bad in ["", "Alice", "1a", "-a", "a b", &"a".repeat(32)] {
+            assert!(!account_name(bad), "{bad:?}");
+        }
+        let passwd =
+            format!("{passwd}dana:x:1003:1003:{ACCOUNT_MARK}:/nonexistent:/usr/sbin/nologin\n");
+        let (all, made) = passwd_accounts(&passwd);
+        assert!(all.contains(&"root".to_owned()) && all.contains(&"dana".to_owned()));
+        assert_eq!(made, ["dana"]);
         for bad in ["", "global", "IPC$", " x", "a]\n[b", "x/y"] {
             assert!(!share_name(bad), "{bad:?}");
         }

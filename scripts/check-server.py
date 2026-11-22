@@ -834,6 +834,8 @@ def disks(hearthd):
                                   stderr=log, env=env)
         try:
             _, ws = login(port)
+            # Samba accounts follow the first password when smbd is here.
+            del seen[:]
             ws.send({"type": "storage"})
             storage = ws.of("storage")
             devices = {d["path"]: d for d in storage["devices"]} if storage else {}
@@ -962,6 +964,8 @@ def pool(hearthd):
                                    "--allow-mount"], stderr=log, env=env)
         try:
             _, ws = login(port)
+            # Samba accounts follow the first password when smbd is here.
+            del seen[:]
             ws.send({"type": "storage"})
             storage = ws.of("storage")
             check("the pool's members are read from its unit", storage and storage["pool"] == [disks["a"], disks["b"]]
@@ -1044,6 +1048,8 @@ def shares(hearthd):
                                    "--allow-mount"], stderr=log, env=env)
         try:
             _, ws = login(port)
+            # Samba accounts follow the first password when smbd is here.
+            del seen[:]
             ws.send({"type": "storage"})
             storage = ws.of("storage")
             found = storage["shares"] if storage else {}
@@ -1136,6 +1142,102 @@ def shares(hearthd):
             log.close()
 
 
+def accounts(hearthd):
+    """Several people log in, each an admin. With --allow-mount and Samba
+    (a shim here), each one's Samba account follows their password through
+    the helper, a stand-in that refuses one password."""
+    with tempfile.TemporaryDirectory() as tmp:
+        etc, shims = os.path.join(tmp, "etc"), os.path.join(tmp, "bin")
+        os.makedirs(etc)
+        os.makedirs(shims)
+        with open(os.path.join(etc, "group"), "w") as f:
+            f.write("hearth-share:x:1001:admin,bob\n")
+        with open(os.path.join(etc, "passwd"), "w") as f:
+            f.write("admin:x:1000:1000:Hearth account:/nonexistent:/usr/sbin/nologin\n"
+                    "bob:x:1001:1001:Hearth account:/nonexistent:/usr/sbin/nologin\n")
+        with open(os.path.join(shims, "smbd"), "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(os.path.join(shims, "smbd"), 0o755)
+        path = os.path.join(tmp, "priv.sock")
+
+        def answer(seen):
+            if seen[-1].get("password") == "samba-says-no":
+                return {"error": "smbpasswd failed: exit status 1", "done": []}
+            return {"ok": True, "done": [seen[-1]["op"]]}
+
+        seen, listener = helper_stand_in(path, answer)
+        port = free_port()
+        env = os.environ.copy()
+        env.update(PATH=shims + os.pathsep + env.get("PATH", ""), HEARTH_PRIV_SOCKET=path, HEARTH_ETC=etc,
+                   DOCKER_HOST="unix://" + os.path.join(tmp, "no-docker.sock"))
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--data", os.path.join(tmp, "data"), "--allow-mount"], stderr=log, env=env)
+        try:
+            status, ws = login(port)
+            check("the first password becomes the first person, with a Samba account", status == 200 and seen == [
+                {"op": "add_person", "username": "admin"},
+                {"op": "smbpasswd", "username": "admin", "password": PASSWORD}], seen)
+            ws.send({"type": "accounts"})
+            listed = ws.of("accounts")
+            check("the people are listed", listed and listed["names"] == ["admin"] and listed["samba"], listed)
+
+            del seen[:]
+            ws.send({"type": "add_account", "name": "bob", "password": "bob's password"})
+            listed = ws.wait(lambda m: m["type"] in ("accounts", "error"))
+            check("adding a person makes their Samba account, password on stdin", listed
+                  and listed.get("names") == ["admin", "bob"] and seen == [
+                      {"op": "add_person", "username": "bob"},
+                      {"op": "smbpasswd", "username": "bob", "password": "bob's password"}], (listed, seen))
+            status, _, bob_cookie = request(port, "POST", "/api/login", {"name": "bob", "password": "bob's password"})
+            check("a second person logs in by name", status == 200 and bob_cookie)
+            status, reply, _ = request(port, "POST", "/api/login", {"password": PASSWORD})
+            check("with two people, a password alone is not enough", status == 401
+                  and "name" in reply.get("error", ""), (status, reply))
+
+            ws.send({"type": "add_account", "name": "carol", "password": "samba-says-no"})
+            error = ws.of("error")
+            ws.send({"type": "accounts"})
+            listed = ws.of("accounts")
+            check("a person Samba refuses is not added", error and "not added" in error["text"]
+                  and listed["names"] == ["admin", "bob"], (error, listed))
+            status, admin_cookie_reply, admin_cookie = request(port, "POST", "/api/login", {"name": "admin", "password": PASSWORD})
+            admin = (admin_cookie or "").split(";")[0]
+            status, reply, _ = request(port, "POST", "/api/password",
+                                       {"current": PASSWORD, "new": "samba-says-no"}, cookie=admin)
+            again, _, _ = request(port, "POST", "/api/login", {"name": "admin", "password": PASSWORD})
+            check("a password Samba refuses leaves the old one in place", status == 502
+                  and "Neither" in reply.get("error", "") and again == 200, (status, reply, again))
+
+            bob = Socket(port, (bob_cookie or "").split(";")[0])
+            bob.of("hello")
+            del seen[:]
+            ws.send({"type": "remove_account", "name": "bob"})
+            listed = ws.wait(lambda m: m["type"] in ("accounts", "error"))
+            check("removing a person takes their Samba account away", listed and listed.get("names") == ["admin"]
+                  and seen == [{"op": "remove_person", "username": "bob"}], (listed, seen))
+            bob.send({"type": "accounts"})
+            try:
+                answered = bob.of("accounts", 3)
+            except Exception:
+                answered = None
+            check("a removed person's open page loses its connection", answered is None, answered)
+            ws.send({"type": "remove_account", "name": "admin"})
+            error = ws.of("error")
+            check("the last person cannot be removed", error and "last person" in error["text"], error)
+
+            for _ in range(5):
+                request(port, "POST", "/api/login", {"name": "admin", "password": "wrong password"})
+            status, reply, _ = request(port, "POST", "/api/login", {"name": "admin", "password": PASSWORD})
+            check("wrong passwords lock logins for a while", status == 429, (status, reply))
+            ws.sock.close()
+        finally:
+            listener.close()
+            server.terminate()
+            server.wait()
+            log.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -1156,6 +1258,7 @@ def main():
     disks(args.hearthd)
     pool(args.hearthd)
     shares(args.hearthd)
+    accounts(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -1203,7 +1306,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 8
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 9
           and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------

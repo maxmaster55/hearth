@@ -446,6 +446,7 @@ impl Ui {
             ServerMsg::Store { apps, sources } => self.on_store(apps, sources),
             ServerMsg::Compose { id, text, path } => self.on_compose(id, text, path),
             ServerMsg::Settings { notify_url } => self.on_settings(notify_url),
+            ServerMsg::Accounts { names, samba } => self.on_accounts(names, samba),
             ServerMsg::Storage(storage) => self.on_storage(storage),
         }
     }

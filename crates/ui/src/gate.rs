@@ -1,6 +1,7 @@
 //! The login and first-run screens, and the session check that decides
 //! whether to show them. The page supplies the elements (`gate`, `shell`,
-//! `gate-form` and its fields) and the app supplies [`Hooks`].
+//! `gate-form` and its fields) and the app supplies [`Hooks`]. A page with
+//! a `gate-name` field logs in by name as well as password.
 
 use std::cell::Cell;
 
@@ -67,6 +68,13 @@ pub fn boot() {
     });
 }
 
+/// The name field, on a page whose app has named accounts.
+fn name_field() -> Option<HtmlInputElement> {
+    dom::doc()
+        .get_element_by_id("gate-name")
+        .map(|e| e.unchecked_into())
+}
+
 fn show_app() {
     dom::id("gate").set_hidden(true);
     dom::id("shell").set_hidden(false);
@@ -97,7 +105,11 @@ fn show_gate(setup: bool, needs_code: bool) {
     } else {
         (
             "Welcome back.",
-            format!("Enter your password to manage this {thing}."),
+            if name_field().is_some() {
+                format!("Enter your name and password to manage this {thing}.")
+            } else {
+                format!("Enter your password to manage this {thing}.")
+            },
             "Log in",
             "current-password",
         )
@@ -109,12 +121,22 @@ fn show_gate(setup: bool, needs_code: bool) {
     let password = dom::id("gate-password");
     dom::attr(&password, "autocomplete", autocomplete);
     dom::id("gate-error").set_hidden(true);
+    let name = name_field();
+    if let Some(name) = &name {
+        // The first person is named for them; they can change it.
+        if setup && name.value().is_empty() {
+            name.set_value("admin");
+        }
+    }
     if was_hidden {
         (hooks().appear)(dom::id("gate-form"));
         let first = if setup && needs_code {
             dom::id("gate-code")
         } else {
-            password
+            match name.filter(|n| !setup && n.value().is_empty()) {
+                Some(name) => name.unchecked_into(),
+                None => password,
+            }
         };
         let _ = first.focus();
     }
@@ -142,13 +164,16 @@ pub fn submit() {
     if setup && password.chars().count() < 8 {
         return refuse("Use at least 8 characters.");
     }
+    let name = name_field()
+        .map(|n| n.value().trim().to_owned())
+        .unwrap_or_default();
     let (path, body) = if setup {
         (
             "/api/setup",
-            json!({ "password": password, "code": input("gate-code").value() }),
+            json!({ "name": name, "password": password, "code": input("gate-code").value() }),
         )
     } else {
-        ("/api/login", json!({ "password": password }))
+        ("/api/login", json!({ "name": name, "password": password }))
     };
     let button = dom::id("gate-submit");
     dom::attr(&button, "disabled", "");

@@ -313,7 +313,8 @@ Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
 
 ## Security
 
-- **Login.** One admin password each, stored as an Argon2 hash. Sessions
+- **Login.** Hearth has named people, each an admin; Beacon has one admin
+  password. Passwords are stored as Argon2 hashes. Sessions
   last 30 days, survive restarts, and are stored hashed. Five wrong
   passwords lock logins for a minute. Hearth and Beacon use separate cookies.
 - **No HTTPS built in.** On a network you do not fully trust, put a reverse
@@ -370,7 +371,7 @@ the machine it runs on, so it fails on one that is running hot.
 
 ## Not built
 
-- Hearth: several servers in one UI, more users and roles, two-factor
+- Hearth: several servers in one UI, roles, two-factor
   login, a reverse proxy with HTTPS, scheduled backups and one-click restore,
   VMs, RAID or ZFS.
 - Beacon: UPnP, several internet connections with failover, VLANs, DNS over
