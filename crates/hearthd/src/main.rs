@@ -441,7 +441,11 @@ async fn main() {
     // defaults inside Hearth's own data folder are Hearth's to create, so a
     // laptop without a pool still works.
     let data_root = match &args.data_root {
-        Some(root) => root.clone(),
+        // Absolute and through its links, so binds compare against it.
+        Some(root) => root
+            .canonicalize()
+            .or_else(|_| std::path::absolute(root))
+            .unwrap_or_else(|e| die(format!("--data-root {}: {e}", root.display()))),
         None if !args.demo && Path::new("/DATA").is_dir() => PathBuf::from("/DATA"),
         None => {
             let own = args.data.join(if args.demo { "demo/DATA" } else { "DATA" });

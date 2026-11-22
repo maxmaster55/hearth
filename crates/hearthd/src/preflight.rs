@@ -40,11 +40,10 @@ pub struct Plan {
 
 /// Checks `text` against the host, and returns what to create.
 pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
-    let doc: Value =
-        serde_yaml_ng::from_str(text).map_err(|e| format!("This is not valid YAML: {e}"))?;
+    let doc = parse(text)?;
     let lookup = |name: &str| lookup(&host.vars, name);
     let mut plan = Plan::default();
-    for source in binds(&doc, &lookup, &host.stack)? {
+    for Bind { source, create } in binds(&doc, &lookup, &host.stack)? {
         if host.kiri && DOCKER_SOCKETS.iter().any(|s| source == Path::new(s)) {
             return Err(format!(
                 "This app binds {}, the engine's root API. On a Kiri host that path is \
@@ -57,8 +56,9 @@ pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
         if source.symlink_metadata().is_ok() {
             continue;
         }
-        if inside(&source, &host.stack)
-            || (host.data_root.is_dir() && inside(&source, &host.data_root))
+        if create
+            && (inside(&source, &host.stack)
+                || (host.data_root.is_dir() && inside(&source, &host.data_root)))
         {
             if !plan.create.contains(&source) {
                 plan.create.push(source);
@@ -76,12 +76,12 @@ pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
             ));
         }
     }
-    for (port, proto) in ports(&doc, &lookup)? {
+    for Port { port, proto, ip } in ports(&doc, &lookup)? {
         let listed = host
             .taken
             .iter()
             .any(|(p, other)| *p == port && other.eq_ignore_ascii_case(&proto));
-        if listed || bound(port, &proto) {
+        if listed || bound(port, &proto, ip.as_deref()) {
             return Err(format!(
                 "Port {port}/{proto} is already in use on this server. Stop what uses it, \
                  or change the port in the file."
@@ -91,35 +91,28 @@ pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
     Ok(plan)
 }
 
-/// The bind sources under the data root that belong to app `id`: the
-/// folder named after the app (`/DATA/AppData/<id>`), never a shared one
-/// such as `/DATA/Media`, and never the data root itself. For removing an
-/// app with its data.
-pub fn app_data(text: &str, id: &str, host: &Host) -> Vec<PathBuf> {
-    let Ok(doc) = serde_yaml_ng::from_str::<Value>(text) else {
-        return Vec::new();
-    };
+/// The app's own folder under the data root, `<data root>/AppData/<id>`,
+/// when the file binds something inside it. Never a shared folder such as
+/// `/DATA/Media`, another app's folder, or the data root itself. For
+/// removing an app with its data.
+pub fn app_data(text: &str, id: &str, host: &Host) -> Option<PathBuf> {
+    let doc = parse(text).ok()?;
     let lookup = |name: &str| lookup(&host.vars, name);
-    let Ok(sources) = binds(&doc, &lookup, &host.stack) else {
-        return Vec::new();
-    };
-    let mut found: Vec<PathBuf> = Vec::new();
-    for source in sources {
-        let Ok(rest) = source.strip_prefix(&host.data_root) else {
-            continue;
-        };
-        let mut folder = host.data_root.to_owned();
-        for part in rest.components() {
-            folder.push(part);
-            if part.as_os_str() == id {
-                if inside(&folder, &host.data_root) && !found.contains(&folder) {
-                    found.push(folder);
-                }
-                break;
-            }
-        }
-    }
-    found
+    let folder = host.data_root.join("AppData").join(id);
+    let used = binds(&doc, &lookup, &host.stack)
+        .ok()?
+        .into_iter()
+        .any(|bind| bind.source.starts_with(&folder));
+    (used && inside(&folder, &host.data_root)).then_some(folder)
+}
+
+/// The file as compose reads it, with `<<:` merge keys applied.
+fn parse(text: &str) -> Result<Value, String> {
+    let mut doc: Value =
+        serde_yaml_ng::from_str(text).map_err(|e| format!("This is not valid YAML: {e}"))?;
+    doc.apply_merge()
+        .map_err(|e| format!("This file's `<<:` merge keys are not valid: {e}"))?;
+    Ok(doc)
 }
 
 fn lookup(vars: &[(&str, String)], name: &str) -> Option<String> {
@@ -129,12 +122,21 @@ fn lookup(vars: &[(&str, String)], name: &str) -> Option<String> {
         .or_else(|| std::env::var(name).ok())
 }
 
-/// Every bind source in the file, absolute and with `.` and `..` resolved.
+/// One bind mount's host side.
+struct Bind {
+    /// Absolute, with `.` and `..` resolved.
+    source: PathBuf,
+    /// Whether a missing source may be created: not when the long syntax
+    /// says `create_host_path: false`.
+    create: bool,
+}
+
+/// Every bind in the file.
 fn binds(
     doc: &Value,
     lookup: &dyn Fn(&str) -> Option<String>,
     stack: &Path,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<Bind>, String> {
     let mut found = Vec::new();
     for service in services(doc) {
         let Some(volumes) = service.get("volumes").and_then(Value::as_sequence) else {
@@ -160,47 +162,79 @@ fn binds(
                 _ => None,
             };
             if let Some(source) = source {
-                found.push(absolute(&source, stack, lookup));
+                let create = volume
+                    .get("bind")
+                    .and_then(|b| b.get("create_host_path"))
+                    .and_then(Value::as_bool)
+                    != Some(false);
+                found.push(Bind {
+                    source: absolute(&source, stack, lookup),
+                    create,
+                });
             }
         }
     }
     Ok(found)
 }
 
-/// Every host port the file publishes, with its protocol.
-fn ports(
-    doc: &Value,
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<Vec<(u16, String)>, String> {
+/// One host port the file needs free.
+#[derive(Debug, PartialEq)]
+struct Port {
+    port: u16,
+    proto: String,
+    /// The address it is published on, when the file names one.
+    ip: Option<String>,
+}
+
+/// Every host port the file needs free. A host range for a single
+/// container port lets Docker pick any free port in it, so it is not
+/// checked; a range mapped onto a range of the same size needs each one.
+fn ports(doc: &Value, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Port>, String> {
     let mut found = Vec::new();
     for service in services(doc) {
         let Some(list) = service.get("ports").and_then(Value::as_sequence) else {
             continue;
         };
         for entry in list {
-            let (published, proto) = match entry {
+            let spec = match entry {
                 Value::String(short) => short_port(&interpolate(short, lookup)?),
-                // A bare number is a container port; Docker picks the host one.
-                Value::Number(_) => (None, "tcp".to_owned()),
                 Value::Mapping(_) => {
-                    let published = match entry.get("published") {
-                        Some(Value::String(text)) => Some(interpolate(text, lookup)?),
-                        Some(Value::Number(n)) => Some(n.to_string()),
-                        _ => None,
+                    let text = |key: &str| -> Result<Option<String>, String> {
+                        Ok(match entry.get(key) {
+                            Some(Value::String(text)) => Some(interpolate(text, lookup)?),
+                            Some(Value::Number(n)) => Some(n.to_string()),
+                            _ => None,
+                        })
                     };
-                    let proto = entry
-                        .get("protocol")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tcp")
-                        .to_ascii_lowercase();
-                    (published, proto)
+                    PortSpec {
+                        ip: text("host_ip")?,
+                        host: text("published")?,
+                        container: text("target")?.unwrap_or_default(),
+                        proto: entry
+                            .get("protocol")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tcp")
+                            .to_ascii_lowercase(),
+                    }
                 }
-                _ => (None, "tcp".to_owned()),
+                // A bare number is a container port; Docker picks the host one.
+                _ => continue,
             };
-            if let Some(published) = published.filter(|p| !p.is_empty()) {
-                for port in range(&published)? {
-                    found.push((port, proto.clone()));
-                }
+            let Some(host) = spec.host.filter(|h| !h.is_empty()) else {
+                continue;
+            };
+            let hosts = range(&host)?;
+            let containers = range(&spec.container).map_or(1, |c| c.len());
+            if hosts.len() > 1 && hosts.len() != containers {
+                continue;
+            }
+            let ip = spec.ip.filter(|ip| !ip.is_empty());
+            for port in hosts {
+                found.push(Port {
+                    port,
+                    proto: spec.proto.clone(),
+                    ip: ip.clone(),
+                });
             }
         }
     }
@@ -214,25 +248,38 @@ fn services(doc: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|services| services.values())
 }
 
-/// `[IP:]HOST:CONTAINER[/PROTO]`, IPv6 addresses in brackets. Returns the
-/// host part, if there is one, and the protocol.
-fn short_port(text: &str) -> (Option<String>, String) {
+/// A port entry's parts, as written.
+#[derive(Debug, PartialEq)]
+struct PortSpec {
+    ip: Option<String>,
+    host: Option<String>,
+    container: String,
+    proto: String,
+}
+
+/// `[IP:][HOST:]CONTAINER[/PROTO]`, an IPv6 address in brackets.
+fn short_port(text: &str) -> PortSpec {
     let (spec, proto) = match text.rsplit_once('/') {
         Some((spec, proto)) => (spec, proto.to_ascii_lowercase()),
         None => (text, "tcp".to_owned()),
     };
-    // Drop a bracketed IPv6 address so its colons do not count.
-    let spec = match spec.rfind(']') {
-        Some(end) => spec[end + 1..].trim_start_matches(':'),
-        None => spec,
+    // A bracketed IPv6 address first, so its colons do not count.
+    let (ip, spec) = match spec.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((ip, rest)) => (Some(ip.to_owned()), rest.trim_start_matches(':')),
+        None => (None, spec),
     };
     let parts: Vec<&str> = spec.split(':').collect();
-    let host = match parts.len() {
-        2 => Some(parts[0]),
-        3 => Some(parts[1]),
-        _ => None,
+    let (ip, host, container) = match parts.as_slice() {
+        [ip, host, container] => (Some((*ip).to_owned()), Some(*host), *container),
+        [host, container] => (ip, Some(*host), *container),
+        _ => (None, None, spec),
     };
-    (host.map(str::to_owned), proto)
+    PortSpec {
+        ip,
+        host: host.map(str::to_owned),
+        container: container.to_owned(),
+        proto,
+    }
 }
 
 /// `8080` or `8080-8090`.
@@ -254,9 +301,9 @@ fn range(text: &str) -> Result<Vec<u16>, String> {
 /// Whether something on this machine already listens on the port. Only
 /// "in use" counts: a port below 1024 that Hearth may not bind is not a
 /// collision.
-fn bound(port: u16, proto: &str) -> bool {
+fn bound(port: u16, proto: &str, ip: Option<&str>) -> bool {
     use std::io::ErrorKind::AddrInUse;
-    let addr = ("0.0.0.0", port);
+    let addr = (ip.unwrap_or("0.0.0.0"), port);
     let result = if proto == "udp" {
         std::net::UdpSocket::bind(addr).map(drop)
     } else {
@@ -504,18 +551,54 @@ mod tests {
 
     #[test]
     fn port_specs_are_read() {
-        assert_eq!(short_port("8080:80"), (Some("8080".into()), "tcp".into()));
+        let spec = |ip: Option<&str>, host: Option<&str>, container: &str, proto: &str| PortSpec {
+            ip: ip.map(str::to_owned),
+            host: host.map(str::to_owned),
+            container: container.into(),
+            proto: proto.into(),
+        };
+        assert_eq!(short_port("8080:80"), spec(None, Some("8080"), "80", "tcp"));
         assert_eq!(
             short_port("127.0.0.1:53:53/UDP"),
-            (Some("53".into()), "udp".into())
+            spec(Some("127.0.0.1"), Some("53"), "53", "udp")
         );
         assert_eq!(
             short_port("[::1]:8443:443"),
-            (Some("8443".into()), "tcp".into())
+            spec(Some("::1"), Some("8443"), "443", "tcp")
         );
-        assert_eq!(short_port("80"), (None, "tcp".into()));
+        assert_eq!(short_port("80"), spec(None, None, "80", "tcp"));
         assert_eq!(range("7000-7002").unwrap(), vec![7000, 7001, 7002]);
         assert!(range("http").is_err());
+    }
+
+    #[test]
+    fn a_host_range_for_one_port_is_not_required_free() {
+        let doc = parse(
+            "services:\n  web:\n    image: x\n    ports:\n      - 8080-8090:80\n      - 9000-9001:9000-9001\n      - published: 7000-7005\n        target: 70\n",
+        )
+        .unwrap();
+        let found: Vec<u16> = ports(&doc, &|_| None)
+            .unwrap()
+            .iter()
+            .map(|p| p.port)
+            .collect();
+        assert_eq!(found, vec![9000, 9001]);
+    }
+
+    #[test]
+    fn merge_keys_and_create_host_path_are_honoured() {
+        let dir = scratch("merge");
+        let text = "x-common: &common\n  volumes:\n    - /var/run/docker.sock:/var/run/docker.sock\nservices:\n  web:\n    <<: *common\n    image: x\n";
+        assert!(check_in(&dir.0, text, true, &[])
+            .unwrap_err()
+            .contains("docker.sock"));
+        let text = format!(
+            "services:\n  web:\n    image: x\n    volumes:\n      - type: bind\n        source: {}/AppData/x\n        target: /x\n        bind:\n          create_host_path: false\n",
+            dir.0.join("DATA").display()
+        );
+        assert!(check_in(&dir.0, &text, false, &[])
+            .unwrap_err()
+            .contains("does not exist"));
     }
 
     #[test]
@@ -625,7 +708,16 @@ mod tests {
         );
         assert_eq!(
             app_data(&text, "demo", &host),
-            vec![data_root.join("AppData/demo")]
+            Some(data_root.join("AppData/demo"))
         );
+        // A shared folder, or another app's, that happens to carry the id
+        // as a name is never the app's own.
+        for shared in ["demo/x", "Media/demo", "AppData/plex/demo"] {
+            let text = format!(
+                "services:\n  web:\n    image: x\n    volumes:\n      - {}:/x\n",
+                data_root.join(shared).display()
+            );
+            assert_eq!(app_data(&text, "demo", &host), None, "{shared}");
+        }
     }
 }

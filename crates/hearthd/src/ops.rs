@@ -15,8 +15,6 @@ use crate::{apps, notify, now, preflight, store, Shared};
 pub const NOTIFY_KEY: &str = "notify_url";
 /// Backups kept per app; older ones are deleted.
 const KEEP_BACKUPS: usize = 5;
-/// How long an install waits for its containers to be running and healthy.
-const WAIT_SECONDS: &str = "300";
 
 type Reply = Result<Vec<ServerMsg>, String>;
 
@@ -500,14 +498,16 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     let state = shared.engines.state();
     let placement = state.place(&compose)?;
     let plan = preflight::check(&compose, &host(shared, &id, &dir, placement.side))?;
-    let file = dir.join(apps::COMPOSE_NAMES[0]);
-    std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(&file, &compose))
-        .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
+    // Folders first: if one cannot be made, no compose file is left behind
+    // to mark the app as installed.
     for folder in &plan.create {
         std::fs::create_dir_all(folder)
             .map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
     }
+    let file = dir.join(apps::COMPOSE_NAMES[0]);
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&file, &compose))
+        .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
     // Recorded before anything starts, so every later command for this app,
     // including a retry after a failed install, goes to the same engine.
     shared
@@ -518,12 +518,7 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
         .unwrap_or_else(|| apps::display_name(&id));
     // `--wait` fails the job when a container stays unhealthy or stops,
     // instead of reporting an install that is not really up.
-    let steps = vec![shared.compose_on(
-        placement.side,
-        &id,
-        &file,
-        &["up", "--detach", "--wait", "--wait-timeout", WAIT_SECONDS],
-    )];
+    let steps = vec![shared.compose_on(placement.side, &id, &file, &["up", "--detach", "--wait"])];
     let title = name.clone();
     if let Some(note) = &placement.note {
         shared.emit(Some(&name), note.clone());
@@ -623,7 +618,7 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         preflight::app_data(&text, &id, &host(shared, &id, &dir, shared.side_for(&id)))
     } else {
-        Vec::new()
+        None
     };
     let steps = vec![shared.compose(&id, &file, &["down", "--remove-orphans"])];
     let (title, app_id) = (name.clone(), id.clone());
