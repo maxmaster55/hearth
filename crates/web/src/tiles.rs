@@ -12,6 +12,15 @@ use crate::anim::Anim;
 use crate::shapes::{self, Morph};
 use crate::{dom, with};
 
+/// The address the Open link points at, on the host the page was opened from.
+pub(crate) fn open_href(scheme: &str, port: u16, index: &str) -> Option<String> {
+    let host = dom::window().location().hostname().unwrap_or_default();
+    if host.is_empty() {
+        return None;
+    }
+    Some(hearth_proto::open_url(scheme, &host, port, index))
+}
+
 /// What the avatar's springs write to. Hover and sleep both move the same
 /// element, so they share its state and repaint together.
 struct Avatar {
@@ -192,10 +201,13 @@ impl Tile {
             _ => app.category.clone(),
         };
         self.badge.set_hidden(!app.update);
-        match app.port {
-            Some(port) if app.running() => {
-                let host = dom::window().location().hostname().unwrap_or_default();
-                dom::attr(&self.open, "href", &format!("http://{host}:{port}"));
+        match app
+            .port
+            .filter(|_| app.running())
+            .and_then(|port| open_href(&app.scheme, port, &app.index))
+        {
+            Some(href) => {
+                dom::attr(&self.open, "href", &href);
                 dom::attr(&self.open, "aria-label", &format!("Open {}", app.name));
                 self.open.set_hidden(false);
             }

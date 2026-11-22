@@ -16,6 +16,8 @@ import contextlib
 import http.client
 import json
 import os
+import platform
+import shutil
 import socket
 import struct
 import subprocess
@@ -183,7 +185,7 @@ def free_port(host="127.0.0.1"):
 
 
 @contextlib.contextmanager
-def demo_hearthd(hearthd, tmp, env, needle, catalog=False):
+def demo_hearthd(hearthd, tmp, env, needle, catalog=False, catalog_dir=None):
     """Start `hearthd --demo`, wait until `needle` shows up in its log, and
     stop it afterwards. Yields the port, data directory, and log path."""
     port = free_port()
@@ -191,8 +193,8 @@ def demo_hearthd(hearthd, tmp, env, needle, catalog=False):
     log_path = os.path.join(tmp, "hearthd.log")
     log = open(log_path, "w")
     command = [hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web")]
-    if catalog:
-        command += ["--catalog", os.path.join(ROOT, "catalog")]
+    if catalog or catalog_dir:
+        command += ["--catalog", catalog_dir or os.path.join(ROOT, "catalog")]
     command += ["--data", data]
     server = subprocess.Popen(command, stderr=log, env=env)
     try:
@@ -265,6 +267,135 @@ def engine_too_old_then_recovers(hearthd):
             ws.sock.close()
 
 
+def open_url(app, host="box"):
+    """scheme://host:port plus the index path. Mirrors hearth_proto::open_url."""
+    return f"{app.get('scheme') or 'http'}://{host}:{app.get('port')}{app.get('index') or ''}"
+
+
+def docker_arch():
+    return {
+        "x86_64": "amd64",
+        "aarch64": "arm64",
+        "armv7l": "arm",
+        "armv6l": "arm",
+    }.get(platform.machine(), platform.machine())
+
+
+def catalog_identity(hearthd):
+    """The install id is the compose name, the store id is x-casaos.id, and
+    the open URL is scheme, port_map and index. An app built for another
+    architecture stays listed and cannot be installed."""
+    host = docker_arch()
+    other = "arm64" if host != "arm64" else "amd64"
+    sample = os.path.join(ROOT, "crates", "hearthd", "tests", "fixtures", "sample.docker-compose.yaml")
+    with tempfile.TemporaryDirectory() as tmp:
+        apps = os.path.join(tmp, "catalog", "Apps")
+        official = os.path.join(apps, "NotTheName")
+        os.makedirs(official)
+        shutil.copy(sample, os.path.join(official, "docker-compose.yml"))
+        example = os.path.join(apps, "Example")
+        os.makedirs(example)
+        with open(os.path.join(example, "docker-compose.yml"), "w") as handle:
+            handle.write(
+                "name: exampleapp\n"
+                "services:\n"
+                "  web:\n"
+                "    image: example/app:1\n"
+                "    ports:\n"
+                "      - \"8443:8443\"\n"
+                "x-casaos:\n"
+                "  id: Com.Example.MyApp\n"
+                "  main: web\n"
+                "  index: /admin\n"
+                "  port_map: \"8443\"\n"
+                "  scheme: https\n"
+                "  title:\n"
+                "    en_US: Example\n"
+                "  tagline:\n"
+                "    en_us: A sample with a store id.\n"
+                "  version: \"1.2.3\"\n"
+                "  architectures:\n"
+                f"    - {host}\n"
+                "  tips:\n"
+                "    before_install:\n"
+                "      en_US: Use a strong password.\n"
+            )
+        elsewhere = os.path.join(apps, "Elsewhere")
+        os.makedirs(elsewhere)
+        with open(os.path.join(elsewhere, "docker-compose.yml"), "w") as handle:
+            handle.write(
+                "name: otherarch\n"
+                "services:\n"
+                "  web:\n"
+                "    image: example/other:1\n"
+                "x-casaos:\n"
+                "  title: Other\n"
+                "  tagline: Wrong machine.\n"
+                "  port_map: \"9\"\n"
+                "  architectures:\n"
+                f"    - {other}\n"
+            )
+        with demo_hearthd(hearthd, tmp, os.environ.copy(), "Docker API", catalog_dir=os.path.join(tmp, "catalog")) as (port, data, _):
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            status, _, set_cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
+            cookie = (set_cookie or "").split(";")[0]
+            check("a catalog of compose names accepts a login", status == 200 and cookie.startswith("hearth_session="), status)
+            ws = Socket(port, cookie)
+            ws.of("hello")
+            ws.send({"type": "store"})
+            store = ws.of("store")
+            catalog = {a["id"]: a for a in store["apps"]} if store else {}
+            syn = catalog.get("syncthing") or {}
+            fits = host in ("amd64", "arm", "arm64")
+            check("the official sample is keyed by its compose name and opens at its index",
+                  set(catalog) == {"syncthing", "exampleapp", "otherarch"}
+                  and syn.get("name") == "Syncthing" and syn.get("store_id") is None
+                  and open_url(syn) == "http://box:8384/" and not syn.get("installed")
+                  and (not syn.get("unavailable")) == fits, syn)
+            ex = catalog.get("exampleapp") or {}
+            check("a store id and the open URL come from x-casaos",
+                  ex.get("store_id") == "com.example.myapp" and open_url(ex) == "https://box:8443/admin"
+                  and ex.get("tips") == "Use a strong password." and not ex.get("unavailable")
+                  and not ex.get("installed"), ex)
+            oth = catalog.get("otherarch") or {}
+            check("an app for another architecture stays listed and uninstalled",
+                  not oth.get("installed") and host in (oth.get("unavailable") or "")
+                  and other in (oth.get("unavailable") or ""), oth)
+            ws.send({"type": "install", "id": "otherarch", "compose": "services:\n  web:\n    image: example/other:1\n"})
+            error = ws.of("error")
+            check("installing that app is refused with the reason",
+                  error and "only runs on" in error["text"] and host in error["text"] and other in error["text"], error)
+            ws.send({"type": "get_compose", "id": "exampleapp", "store": True})
+            compose = ws.of("compose")
+            ws.send({"type": "install", "id": "exampleapp", "compose": compose["text"] if compose else ""})
+            state, _ = ws.job("Installing Example")
+            installed = ws.apps(lambda a: a.get("exampleapp", {}).get("state") == "running")
+            app = installed and installed["exampleapp"]
+            check("the installed app opens with its scheme and index",
+                  state == "done" and app and open_url(app) == "https://box:8443/admin", app)
+            legacy = os.path.join(data, "demo", "stacks", "notthename")
+            os.makedirs(legacy, exist_ok=True)
+            with open(os.path.join(legacy, "compose.yaml"), "w") as handle:
+                handle.write("name: syncthing\nservices:\n  web:\n    image: linuxserver/syncthing:1\n")
+            ws.send({"type": "store"})
+            store = ws.of("store")
+            catalog = {a["id"]: a for a in store["apps"]} if store else {}
+            row = catalog.get("notthename") or {}
+            check("an older folder install is the same app",
+                  "syncthing" not in catalog and row.get("installed") and row.get("name") == "Syncthing", row)
+            ws.send({"type": "install", "id": "syncthing", "compose": "services:\n  web:\n    image: linuxserver/syncthing:1\n"})
+            error = ws.of("error")
+            check("installing it again under the compose name is refused",
+                  error and "notthename" in error["text"] and "second copy" in error["text"], error)
+            ws.sock.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -275,6 +406,7 @@ def main():
 
     engine_down_is_reported(args.hearthd)
     engine_too_old_then_recovers(args.hearthd)
+    catalog_identity(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -322,7 +454,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 2
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 3
           and hello["caps"] == {"terminal": True, "files": True, "power": True}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------
@@ -388,6 +520,9 @@ def run(port, tmp, files):
     catalog = {a["id"]: a for a in store["apps"]} if store else {}
     check("the catalog lists its apps", len(catalog) == 12 and catalog["uptimekuma"]["name"] == "Uptime Kuma"
           and catalog["uptimekuma"]["port"] == 3001 and not catalog["uptimekuma"]["installed"], sorted(catalog))
+    up = catalog.get("uptimekuma") or {}
+    check("a bundled app has no store id and opens over http on its mapped port",
+          up.get("store_id") is None and open_url(up) == "http://box:3001" and not up.get("unavailable"), up)
     ws.send({"type": "get_compose", "id": "uptimekuma", "store": True})
     compose = ws.of("compose")
     check("a catalog app's compose file can be read before installing", compose and "louislam/uptime-kuma" in compose["text"]

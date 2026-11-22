@@ -363,12 +363,29 @@ pub async fn check_updates(shared: &Arc<Shared>) {
 }
 
 fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
-    if !apps::valid_id(&id) || store::compose(&shared.config.catalog, &id).is_none() {
+    let Some(found) = store::entry(&shared.config.catalog, &id) else {
         return Err("That app is not in the catalog.".into());
-    }
+    };
     let dir = shared.config.stacks.join(&id);
     if apps::compose_file(&dir).is_some() {
         return Err("That app is already installed.".into());
+    }
+    // The other name is the compose name or the older folder name. A stack
+    // there is this same app; installing again would start a second project.
+    let other = if found.id == id {
+        found.legacy_id.clone()
+    } else {
+        Some(found.id.clone())
+    };
+    if let Some(other) = other {
+        if apps::compose_file(&shared.config.stacks.join(&other)).is_some() {
+            return Err(format!(
+                "This app is already installed as {other}. Installing it again would start a second copy."
+            ));
+        }
+    }
+    if let Some(reason) = found.meta.unavailable_reason() {
+        return Err(reason);
     }
     store::check_compose(&compose)?;
     let file = dir.join(apps::COMPOSE_NAMES[0]);

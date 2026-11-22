@@ -63,11 +63,18 @@ impl Ui {
             if self.store.filter != "All" && app.category != self.store.filter {
                 continue;
             }
-            let action = if app.installed {
+            let installed = if app.installed {
                 format!(
                     r##"<a class="more" href="#app/{}">Installed</a>"##,
                     dom::esc(&app.id)
                 )
+            } else {
+                String::new()
+            };
+            let action = if !app.unavailable.is_empty() {
+                format!("{installed}<p>{}</p>", dom::esc(&app.unavailable))
+            } else if app.installed {
+                installed
             } else {
                 format!(
                     r#"<button class="primary small" data-install="{}" type="button">Install</button>"#,
@@ -97,9 +104,15 @@ impl Ui {
                 let app = self.store.apps.iter().find(|a| a.id == id);
                 let name = app.map_or(id.as_str(), |a| a.name.as_str());
                 let about = app.map(|a| a.description.as_str()).unwrap_or_default();
+                let tips = app.map(|a| a.tips.as_str()).unwrap_or("");
+                let tips = if tips.is_empty() {
+                    String::new()
+                } else {
+                    format!("<p>{}</p>", dom::esc(tips))
+                };
                 (
                     format!("Install {name}"),
-                    format!("<p>{}</p><p>This is the compose file that will be written. Change ports, folders or passwords here before installing.</p>", dom::esc(about)),
+                    format!("<p>{}</p>{tips}<p>This is the compose file that will be written. Change ports, folders or passwords here before installing.</p>", dom::esc(about)),
                     "Install",
                 )
             }
