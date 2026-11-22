@@ -627,6 +627,48 @@ def install_checks(hearthd):
             ws.sock.close()
 
 
+def custom_install(hearthd):
+    """A pasted `docker run` line is shown as a compose file and installs;
+    a pasted compose file installs as written; a clone offers the app's file
+    under a new name; `--privileged` and a taken name are refused."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with demo_hearthd(hearthd, tmp, os.environ.copy(), "Docker API", catalog=True) as (port, data, _):
+            status, ws = login(port)
+            stacks = os.path.join(data, "demo", "stacks")
+            line = "docker run -d --name whoami -p 8000:80 -e TZ=UTC --restart unless-stopped traefik/whoami:v1"
+            ws.send({"type": "preview_custom", "name": "", "text": line})
+            preview = ws.of("compose")
+            check("a run line is previewed as a compose file named after --name",
+                  preview and preview["id"] == "whoami" and "image: traefik/whoami:v1" in preview["text"]
+                  and "8000:80" in preview["text"] and not os.path.exists(os.path.join(stacks, "whoami")), preview)
+            ws.send({"type": "install_custom", "name": "whoami", "text": preview["text"] if preview else ""})
+            state, _ = ws.job("Installing")
+            apps = ws.apps(lambda a: a.get("whoami", {}).get("state") == "running")
+            check("the previewed file installs and runs", state == "done" and apps is not None, state)
+            pasted = "name: notes\nservices:\n  web:\n    image: example/notes:1\n    volumes:\n      - ./data:/data\n"
+            ws.send({"type": "install_custom", "name": "", "text": pasted})
+            state, _ = ws.job("Installing")
+            written = os.path.join(stacks, "notes", "compose.yaml")
+            check("a pasted compose file installs as written, named by its own name:",
+                  state == "done" and os.path.exists(written) and open(written).read() == pasted, state)
+            ws.send({"type": "preview_custom", "name": "", "text": "docker run --privileged nginx"})
+            error = ws.of("error")
+            check("--privileged is refused with the reason", error and "--privileged" in error["text"], error)
+            ws.send({"type": "install_custom", "name": "whoami", "text": pasted})
+            error = ws.of("error")
+            check("a name already in use is refused", error and "already an app" in error["text"], error)
+            ws.send({"type": "clone_app", "id": "notes", "name": "notes copy"})
+            clone = ws.of("compose")
+            check("a clone offers the app's own file under the new name",
+                  clone and clone["id"] == "notes-copy" and clone["text"] == pasted, clone)
+            ws.send({"type": "install_custom", "name": "notes-copy", "text": clone["text"] if clone else ""})
+            state, _ = ws.job("Installing")
+            apps = ws.apps(lambda a: a.get("notes-copy", {}).get("state") == "running"
+                           and a.get("notes", {}).get("state") == "running")
+            check("the clone runs beside the original", state == "done" and apps is not None, state)
+            ws.sock.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -641,6 +683,7 @@ def main():
     engine_routing(args.hearthd)
     store_sources(args.hearthd)
     install_checks(args.hearthd)
+    custom_install(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -688,7 +731,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 5
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 6
           and hello["caps"] == {"terminal": True, "files": True, "power": True}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------

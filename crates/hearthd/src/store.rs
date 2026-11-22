@@ -13,7 +13,7 @@ use crate::engine;
 
 /// The id an entry installs as when its compose file has no legal `name`:
 /// the folder name in Compose-project form.
-fn entry_id(folder: &str) -> Option<String> {
+pub fn entry_id(folder: &str) -> Option<String> {
     let id: String = folder
         .to_lowercase()
         .chars()
