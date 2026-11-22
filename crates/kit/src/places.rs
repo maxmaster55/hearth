@@ -1,7 +1,7 @@
 //! Where Hearth mounts, and what: one rule for `hearthd`, which offers a
 //! mount, and `hearth-priv`, which checks it again as root.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Where Hearth mounts things, besides the data root.
 pub const MOUNT_BASE: &str = "/mnt/hearth";
@@ -9,6 +9,82 @@ pub const MOUNT_BASE: &str = "/mnt/hearth";
 pub const LOCAL_FS: [&str; 6] = ["ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs"];
 /// File systems mounted from a server.
 pub const REMOTE_FS: [&str; 2] = ["nfs", "cifs"];
+
+/// Where hearth-priv writes its systemd units.
+pub const UNIT_DIR: &str = "/etc/systemd/system";
+/// The first line of every unit hearth-priv writes, so it knows its own.
+pub const UNIT_MARK: &str = "# Written by hearth-priv. Changes are replaced.";
+
+/// What a pool is mounted with: mergerfs's defaults for a home pool, and,
+/// like every Hearth mount, nothing setuid and no devices. A FUSE mount
+/// does not inherit those from its branches' mounts.
+pub const POOL_OPTIONS: &str =
+    "defaults,nosuid,nodev,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M";
+
+/// systemd's name for a mount unit at `path` (`systemd-escape --path`).
+pub fn unit_name(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_matches('/');
+    if trimmed.is_empty() {
+        return "-.mount".into();
+    }
+    let mut out = String::new();
+    for (i, byte) in trimmed.bytes().enumerate() {
+        match byte {
+            b'/' => out.push('-'),
+            b'.' if i == 0 => out.push_str("\\x2e"),
+            b if b.is_ascii_alphanumeric() || b == b':' || b == b'_' || b == b'.' => {
+                out.push(b as char)
+            }
+            b => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out + ".mount"
+}
+
+/// The mount unit of a pool: mergerfs joining `members` at `mount_point`.
+/// It needs its members mounted first: without them mergerfs would join
+/// empty folders on the system disk, and apps would write there.
+pub fn render_pool(mount_point: &Path, members: &[PathBuf]) -> String {
+    let what: Vec<String> = members.iter().map(|m| m.display().to_string()).collect();
+    format!(
+        "{UNIT_MARK}\n[Unit]\nDescription=Hearth pool at {where_}\nRequiresMountsFor={needs}\n\n[Mount]\nWhat={what}\nWhere={where_}\nType=fuse.mergerfs\nOptions={POOL_OPTIONS}\n\n[Install]\nWantedBy=multi-user.target\n",
+        where_ = mount_point.display(),
+        needs = what.join(" "),
+        what = what.join(":"),
+    )
+}
+
+/// The mount unit that brings a pool's member disk back at boot, by the
+/// file system's UUID, which survives a disk changing its `/dev` name.
+pub fn render_member(mount_point: &Path, uuid: &str, fstype: &str) -> String {
+    format!(
+        "{UNIT_MARK}\n[Unit]\nDescription=Hearth pool disk at {where_}\n\n[Mount]\nWhat=/dev/disk/by-uuid/{uuid}\nWhere={where_}\nType={fstype}\nOptions=nosuid,nodev\n\n[Install]\nWantedBy=multi-user.target\n",
+        where_ = mount_point.display(),
+    )
+}
+
+/// Whether a unit [`render_pool`] wrote, rather than a member's.
+pub fn is_pool_unit(text: &str) -> bool {
+    text.lines().next() == Some(UNIT_MARK) && text.lines().any(|l| l == "Type=fuse.mergerfs")
+}
+
+/// The members of a pool, from the unit [`render_pool`] wrote; empty when
+/// `text` is not such a unit.
+pub fn pool_members(text: &str) -> Vec<String> {
+    if !is_pool_unit(text) {
+        return Vec::new();
+    }
+    text.lines()
+        .find_map(|line| line.strip_prefix("What="))
+        .map(|what| {
+            what.split(':')
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Whether Hearth may change what is mounted at `path`: strictly inside
 /// [`MOUNT_BASE`], or the data root or inside it.
@@ -50,6 +126,45 @@ pub fn mount_type(reported: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_names_match_systemd_escape() {
+        assert_eq!(
+            unit_name(Path::new("/mnt/hearth/pool")),
+            "mnt-hearth-pool.mount"
+        );
+        assert_eq!(unit_name(Path::new("/DATA")), "DATA.mount");
+        assert_eq!(
+            unit_name(Path::new("/mnt/my disk-1")),
+            "mnt-my\\x20disk\\x2d1.mount"
+        );
+        assert_eq!(unit_name(Path::new("/.hidden")), "\\x2ehidden.mount");
+    }
+
+    #[test]
+    fn a_pool_unit_reads_back_and_has_the_casaos_options() {
+        let members = [
+            PathBuf::from("/mnt/hearth/a"),
+            PathBuf::from("/mnt/hearth/b"),
+        ];
+        let text = render_pool(Path::new("/DATA"), &members);
+        assert_eq!(pool_members(&text), ["/mnt/hearth/a", "/mnt/hearth/b"]);
+        assert!(text.contains("RequiresMountsFor=/mnt/hearth/a /mnt/hearth/b\n"));
+        let member = render_member(&members[0], "1234-ABCD", "exfat");
+        assert!(!is_pool_unit(&member) && pool_members(&member).is_empty());
+        assert!(member.contains("What=/dev/disk/by-uuid/1234-ABCD\n"));
+        assert!(pool_members("[Mount]\nWhat=/x:/y\n").is_empty(), "not ours");
+        // LocalStorage's OpenAPI `Merge` example, all of it.
+        let options = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Options="))
+            .unwrap();
+        for wanted in
+            "defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M".split(',')
+        {
+            assert!(options.split(',').any(|o| o == wanted), "{wanted}");
+        }
+    }
 
     #[test]
     fn places_and_types() {

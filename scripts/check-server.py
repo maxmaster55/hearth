@@ -863,6 +863,10 @@ def disks(hearthd):
             error = ws.of("error")
             check("the data root is not unmounted while apps run", error and "Stop the apps" in error["text"]
                   and len(seen) == 1, error)
+            ws.send({"type": "set_pool", "members": ["/mnt/hearth/old", "/mnt/hearth/PHOTOS"]})
+            error = ws.of("error")
+            check("the pool is not changed while apps run", error and "Stop your apps" in error["text"]
+                  and len(seen) == 1, error)
 
             ws.send({"type": "unmount", "target": "/mnt/hearth/old"})
             ws.wait(lambda m: m["type"] == "storage" and m["change"])
@@ -874,6 +878,99 @@ def disks(hearthd):
             ws.send({"type": "set_usb_automount", "on": True})
             ws.wait(lambda m: m["type"] == "event" and "USB auto-mount is on" in m["text"])
             check("USB auto-mount goes through the helper", seen[-1] == {"op": "usb_automount", "enable": True}, seen)
+            ws.sock.close()
+        finally:
+            listener.close()
+            server.terminate()
+            server.wait()
+            log.close()
+
+
+def unit_name(path):
+    """systemd-escape --path, for the plain paths a test makes."""
+    out = ""
+    for i, ch in enumerate(path.strip("/")):
+        if ch == "/":
+            out += "-"
+        elif ch.isalnum() or ch in ":_" or (ch == "." and i):
+            out += ch
+        else:
+            out += "\\x%02x" % ord(ch)
+    return out + ".mount"
+
+
+def pool(hearthd):
+    """A mergerfs pool at the data root, with no engine and so no running
+    apps. The helper's unit for the current pool is read from a test unit
+    folder; the helper itself is a stand-in."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        root, stacks, units = (os.path.join(tmp, d) for d in ("DATA", "stacks", "units"))
+        disks = {d: os.path.join(tmp, "disks", d) for d in "abc"}
+        for d in [root, units, os.path.join(stacks, "tiny"), *disks.values()]:
+            os.makedirs(d)
+        os.makedirs(os.path.join(disks["b"], "AppData", "tiny"))
+        with open(os.path.join(stacks, "tiny", "docker-compose.yml"), "w") as f:
+            f.write(f"name: tiny\nservices:\n  web:\n    image: nginx\n    volumes:\n      - {root}/AppData/tiny:/data\n")
+        with open(os.path.join(units, unit_name(root)), "w") as f:
+            f.write("# Written by hearth-priv. Changes are replaced.\n[Mount]\n"
+                    f"What={disks['a']}:{disks['b']}\nWhere={root}\nType=fuse.mergerfs\n")
+        shims = os.path.join(tmp, "bin")
+        os.makedirs(shims)
+        for name, listing in (("lsblk", LSBLK), ("findmnt", FINDMNT)):
+            with open(os.path.join(shims, name), "w") as f:
+                f.write("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(listing) + "\nEOF\n")
+            os.chmod(os.path.join(shims, name), 0o755)
+        path = os.path.join(tmp, "priv.sock")
+        def answer(seen):
+            text = json.dumps(seen[-1])
+            if "refused" in text:
+                return {"error": "the stand-in refuses", "done": []}
+            if "halfway" in text:
+                return {"error": "the stand-in stopped halfway", "done": ["run systemctl daemon-reload"]}
+            return {"ok": True, "done": ["write pool units"]}
+
+        seen, listener = helper_stand_in(path, answer)
+        port = free_port()
+        env = os.environ.copy()
+        env.update(PATH=shims + os.pathsep + env.get("PATH", ""), HEARTH_PRIV_SOCKET=path,
+                   HEARTH_CONFIRM_SECS="2", HEARTH_UNIT_DIR=units,
+                   DOCKER_HOST="unix://" + os.path.join(tmp, "no-docker.sock"))
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--data", os.path.join(tmp, "data"), "--data-root", root, "--stacks", stacks,
+                                   "--allow-mount"], stderr=log, env=env)
+        try:
+            _, ws = login(port)
+            ws.send({"type": "storage"})
+            storage = ws.of("storage")
+            check("the pool's members are read from its unit", storage and storage["pool"] == [disks["a"], disks["b"]]
+                  and storage["data_root"] == root, storage and storage["pool"])
+            ws.send({"type": "set_pool", "members": [disks["a"], disks["c"]]})
+            error = ws.of("error")
+            check("a disk an app keeps files on stays in the pool", error and "tiny" in error["text"]
+                  and disks["b"] in error["text"] and not seen, error)
+            ws.send({"type": "set_pool", "members": [disks["a"]]})
+            error = ws.of("error")
+            check("a pool of one disk is refused", error and "at least two" in error["text"], error)
+            current = {"op": "write_mount", "pools": [{"mount_point": root, "members": [disks["a"], disks["b"]]}]}
+            ws.send({"type": "set_pool", "members": [disks["a"], disks["b"], "/refused"]})
+            error = ws.of("error")
+            check("a refused pool change is not undone, since nothing changed",
+                  error and "refuses" in error["text"] and len(seen) == 1, (error, seen))
+            ws.send({"type": "set_pool", "members": [disks["a"], disks["b"], "/halfway"]})
+            error = ws.of("error")
+            check("a pool change that failed halfway goes back to the pool before",
+                  error and "halfway" in error["text"] and len(seen) == 3 and seen[2] == current, (error, seen))
+            del seen[:]
+            ws.send({"type": "set_pool", "members": [disks["a"], disks["b"], disks["c"]]})
+            staged = ws.wait(lambda m: m["type"] in ("storage", "error") and (m["type"] == "error" or m["change"]))
+            check("growing the pool asks the helper and waits for Keep", staged and staged["type"] == "storage"
+                  and seen == [{"op": "write_mount", "pools": [
+                      {"mount_point": root, "members": [disks["a"], disks["b"], disks["c"]]}]}], (staged, seen))
+            undone = ws.wait(lambda m: m["type"] == "event" and "not kept" in m["text"], 8)
+            check("a pool not kept goes back to its members", undone is not None and seen[1:] == [
+                {"op": "write_mount", "pools": [{"mount_point": root, "members": [disks["a"], disks["b"]]}]}], seen)
             ws.sock.close()
         finally:
             listener.close()
@@ -900,6 +997,7 @@ def main():
     store_updates(args.hearthd)
     privileged_helper(args.hearthd)
     disks(args.hearthd)
+    pool(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")

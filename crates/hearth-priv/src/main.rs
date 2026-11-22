@@ -40,9 +40,11 @@ async fn main() {
     hearth_kit::init("hearth-priv");
     let reply = match serve().await {
         Ok(done) => json!({ "ok": true, "done": done }),
-        Err(message) => {
+        // `done` says how far a failed request got: empty when it was
+        // refused before anything changed.
+        Err((message, done)) => {
             hearth_kit::log!("refused or failed: {message}");
-            json!({ "error": message })
+            json!({ "error": message, "done": done })
         }
     };
     let mut out = tokio::io::stdout();
@@ -53,7 +55,25 @@ async fn main() {
     std::process::exit(0);
 }
 
-async fn serve() -> Result<Vec<String>, String> {
+async fn serve() -> Result<Vec<String>, (String, Vec<String>)> {
+    // The lock is held to the last step, so what was checked is still true
+    // and no two requests write the same file.
+    let (_lock, steps) = checked().await.map_err(|e| (e, Vec::new()))?;
+    let mut done = Vec::new();
+    for step in steps {
+        let what = step.describe();
+        hearth_kit::log!("{what}");
+        if let Err(e) = run(step).await {
+            return Err((e, done));
+        }
+        done.push(what);
+    }
+    Ok(done)
+}
+
+/// Reads the request, takes the lock and checks the request against the
+/// machine. Returns the lock with the steps.
+async fn checked() -> Result<(std::fs::File, Vec<Step>), String> {
     if !is_root() {
         return Err("hearth-priv must run as root, from hearth-priv.socket.".into());
     }
@@ -75,19 +95,9 @@ async fn serve() -> Result<Vec<String>, String> {
             format!("that is not a request the helper takes: {e}")
         }
     })?;
-    // One request at a time from the check to the last step, so what was
-    // checked is still true and no two write the same file.
-    let _lock = lock().await?;
+    let lock = lock().await?;
     let machine = read_machine().await;
-    let steps = check::plan(request, &machine)?;
-    let mut done = Vec::new();
-    for step in steps {
-        let what = step.describe();
-        hearth_kit::log!("{what}");
-        run(step).await?;
-        done.push(what);
-    }
-    Ok(done)
+    Ok((lock, check::plan(request, &machine)?))
 }
 
 async fn lock() -> Result<std::fs::File, String> {
@@ -128,7 +138,7 @@ async fn read_machine() -> Machine {
             "--json",
             "--paths",
             "--output",
-            "NAME,TYPE,FSTYPE,MOUNTPOINTS",
+            "NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS",
         ],
     )
     .await;
@@ -142,6 +152,7 @@ async fn read_machine() -> Machine {
         findmnt: json(findmnt),
         conf: read_conf(),
         own_units: units(true),
+        pools: pools(),
         foreign_units: units(false),
         users: people(),
         root_only,
@@ -233,6 +244,18 @@ fn units(own: bool) -> Vec<String> {
         .collect()
 }
 
+/// The helper's own pool units in the unit folder, with their members.
+fn pools() -> Vec<(String, Vec<String>)> {
+    units(true)
+        .into_iter()
+        .filter_map(|name| {
+            let text = std::fs::read_to_string(Path::new(check::UNIT_DIR).join(&name)).ok()?;
+            hearth_kit::places::is_pool_unit(&text)
+                .then(|| (name, hearth_kit::places::pool_members(&text)))
+        })
+        .collect()
+}
+
 fn is_own_unit(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|text| text.lines().next() == Some(check::UNIT_MARK))
 }
@@ -247,6 +270,37 @@ async fn run(step: Step) -> Result<(), String> {
         Step::Mkdir(path) => std::fs::create_dir_all(&path)
             .map_err(|e| format!("cannot create {}: {e}", path.display())),
         Step::Write { path, text } => write(&path, &text, false),
+        Step::PoolDropins { requires } => {
+            let dir = Path::new(check::UNIT_DIR);
+            for engine in check::ENGINE_UNITS {
+                let folder = dir.join(format!("{engine}.d"));
+                let path = folder.join(check::POOL_DROPIN);
+                // Someone else's file of that name stays as it is.
+                if path.exists() && !is_own_unit(&path) {
+                    return Err(format!(
+                        "{} was written by someone else, so it is not replaced",
+                        path.display()
+                    ));
+                }
+                match &requires {
+                    Some(text) => {
+                        std::fs::create_dir_all(&folder)
+                            .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+                        write(&path, text, false)?;
+                    }
+                    None if path.exists() => {
+                        std::fs::remove_file(&path)
+                            .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+                        // The folder goes too when nothing else is in it.
+                        let _ = std::fs::remove_dir(&folder);
+                    }
+                    None => {}
+                }
+            }
+            Ok(())
+        }
+        // Units have no common name prefix (a pool at /DATA is DATA.mount),
+        // so they are told apart by their first line, not kit's sync_units.
         Step::SyncPools { units } => {
             let dir = Path::new(check::UNIT_DIR);
             for (name, text) in &units {

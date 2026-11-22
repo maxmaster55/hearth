@@ -5,25 +5,23 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use hearth_kit::places::{self, LOCAL_FS, MOUNT_BASE, REMOTE_FS};
+use hearth_kit::places::{
+    self, render_member, render_pool, unit_name, LOCAL_FS, MOUNT_BASE, REMOTE_FS,
+};
+pub use hearth_kit::places::{UNIT_DIR, UNIT_MARK};
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Systemd units the helper writes.
-pub const UNIT_DIR: &str = "/etc/systemd/system";
-/// The first line of every unit the helper writes, so it knows its own.
-pub const UNIT_MARK: &str = "# Written by hearth-priv. Changes are replaced.";
+/// The engines that must not start their containers before the pools are
+/// mounted, and the name of the drop-in that says so.
+pub const ENGINE_UNITS: [&str; 2] = ["docker.service", "kiri.service"];
+pub const POOL_DROPIN: &str = "hearth-pool.conf";
 /// The Samba file the helper owns, and the one line that includes it.
 pub const SAMBA_FILE: &str = "/etc/samba/hearth.conf";
 pub const SAMBA_MAIN: &str = "/etc/samba/smb.conf";
 pub const SAMBA_INCLUDE: &str = "include = /etc/samba/hearth.conf";
 
 const MOUNT_OPTIONS: [&str; 6] = ["defaults", "ro", "rw", "noexec", "nosuid", "nodev"];
-/// What a pool is mounted with: mergerfs's defaults for a home pool, and,
-/// like every Hearth mount, nothing setuid and no devices. A FUSE mount
-/// does not inherit those from its branches' mounts.
-const POOL_OPTIONS: &str =
-    "defaults,nosuid,nodev,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M";
 /// File systems whose folders a server elsewhere controls: their owner and
 /// mode say nothing about who can swap them.
 const REMOTE: [&str; 5] = ["nfs", "nfs4", "cifs", "smb3", "fuse"];
@@ -136,9 +134,15 @@ pub enum Step {
         path: PathBuf,
         text: String,
     },
-    /// Writes these pool units and removes the helper's units not named.
+    /// Writes these pool and member units and removes the helper's mount
+    /// units not named.
     SyncPools {
         units: Vec<(String, String)>,
+    },
+    /// Writes `requires` as a drop-in for each of [`ENGINE_UNITS`], or
+    /// removes the helper's drop-ins when there is no pool.
+    PoolDropins {
+        requires: Option<String>,
     },
     /// Adds `line` to the end of `path` unless a line already equals it.
     AddLine {
@@ -156,6 +160,10 @@ impl Step {
             }
             Step::Mkdir(path) => format!("create {}", path.display()),
             Step::Write { path, .. } => format!("write {}", path.display()),
+            Step::PoolDropins { requires } => match requires {
+                Some(_) => format!("write {POOL_DROPIN} for {}", ENGINE_UNITS.join(", ")),
+                None => format!("remove {POOL_DROPIN} from {}", ENGINE_UNITS.join(", ")),
+            },
             Step::SyncPools { units } => format!(
                 "write pool units {}",
                 units
@@ -200,7 +208,7 @@ impl Conf {
 
 /// The machine as the helper just read it.
 pub struct Machine {
-    /// `lsblk --json --paths --output NAME,TYPE,FSTYPE,MOUNTPOINTS`.
+    /// `lsblk --json --paths --output NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS`.
     pub lsblk: Value,
     /// `findmnt --json --list --output TARGET,SOURCE,FSTYPE`.
     pub findmnt: Value,
@@ -209,6 +217,8 @@ pub struct Machine {
     pub own_units: Vec<String>,
     /// The `.mount` units in [`UNIT_DIR`] that someone else wrote.
     pub foreign_units: Vec<String>,
+    /// The helper's own pool units, each with its members.
+    pub pools: Vec<(String, Vec<String>)>,
     /// Accounts in the `hearth-share` group with uid 1000 and up: the only
     /// names Samba may grant or set a password for. The admin decides who
     /// is in the group; `hearth` cannot reset anyone else's password.
@@ -228,6 +238,7 @@ struct Block {
     kind: String,
     /// The file system or signature on it (`crypto_LUKS`, `swap`...).
     fstype: Option<String>,
+    uuid: Option<String>,
     mounted: bool,
     children: bool,
 }
@@ -248,6 +259,10 @@ impl Machine {
                     fstype: device["fstype"]
                         .as_str()
                         .filter(|f| !f.is_empty())
+                        .map(str::to_owned),
+                    uuid: device["uuid"]
+                        .as_str()
+                        .filter(|u| !u.is_empty())
                         .map(str::to_owned),
                     mounted,
                     children: children.as_array().is_some_and(|c| !c.is_empty()),
@@ -273,6 +288,29 @@ impl Machine {
                 let base = kind.split('.').next().unwrap_or(kind);
                 REMOTE.contains(&base)
             })
+    }
+
+    /// The type of what is mounted at `target`, the latest mount there.
+    fn fstype_at(&self, target: &Path) -> Option<&str> {
+        self.mount_at(target, "fstype")
+    }
+
+    /// A field of the latest mount at `target`.
+    fn mount_at(&self, target: &Path, field: &str) -> Option<&str> {
+        self.findmnt["filesystems"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|fs| fs["target"].as_str().map(Path::new) == Some(target))
+            .and_then(|fs| fs[field].as_str())
+    }
+
+    /// The pool `path` is a member of, if any.
+    fn pool_of(&self, path: &Path) -> Option<&str> {
+        self.pools
+            .iter()
+            .find(|(_, members)| members.iter().any(|m| Path::new(m) == path))
+            .map(|(unit, _)| unit.as_str())
     }
 
     fn mounted_at(&self, target: &Path) -> bool {
@@ -369,6 +407,11 @@ fn empty_spot(conf: &Conf, target: &Path) -> Result<(), String> {
             target.display()
         ));
     }
+    empty_or_missing(target)
+}
+
+/// Refuses a folder with anything in it, which a mount there would hide.
+fn empty_or_missing(target: &Path) -> Result<(), String> {
     match std::fs::read_dir(target).map(|mut entries| entries.next().is_none()) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!(
@@ -416,36 +459,6 @@ fn file_safe(what: &str, path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// systemd's name for a mount unit at `path` (`systemd-escape --path`).
-pub fn unit_name(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let trimmed = text.trim_matches('/');
-    if trimmed.is_empty() {
-        return "-.mount".into();
-    }
-    let mut out = String::new();
-    for (i, byte) in trimmed.bytes().enumerate() {
-        match byte {
-            b'/' => out.push('-'),
-            b'.' if i == 0 => out.push_str("\\x2e"),
-            b if b.is_ascii_alphanumeric() || b == b':' || b == b'_' || b == b'.' => {
-                out.push(b as char)
-            }
-            b => out.push_str(&format!("\\x{b:02x}")),
-        }
-    }
-    out + ".mount"
-}
-
-fn render_pool(mount_point: &Path, members: &[PathBuf]) -> String {
-    let what: Vec<String> = members.iter().map(|m| m.display().to_string()).collect();
-    format!(
-        "{UNIT_MARK}\n[Unit]\nDescription=Hearth pool at {where_}\n\n[Mount]\nWhat={what}\nWhere={where_}\nType=fuse.mergerfs\nOptions={POOL_OPTIONS}\n\n[Install]\nWantedBy=multi-user.target\n",
-        where_ = mount_point.display(),
-        what = what.join(":"),
-    )
 }
 
 fn render_samba(shares: &[(String, PathBuf, Vec<String>, bool)]) -> String {
@@ -573,11 +586,24 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             if !machine.mounted_at(&target) {
                 return Err(format!("nothing is mounted at {}", target.display()));
             }
+            // mergerfs would go on joining the empty folder, on the
+            // system disk.
+            if let Some(pool) = machine.pool_of(&target) {
+                return Err(format!(
+                    "{} is in the pool {pool}; take it out of the pool first",
+                    target.display()
+                ));
+            }
             let target = target.display().to_string();
             vec![run(Program::Umount, vec!["--", &target])]
         }
         Request::WriteMount { pools } => {
-            let mut units = Vec::new();
+            let mut pool_units = Vec::new();
+            let mut member_units = Vec::new();
+            let mut points = Vec::new();
+            // Taken over from another mergerfs mount, such as CasaOS's.
+            let mut take_over = Vec::new();
+            let blocks = machine.blocks();
             for pool in pools {
                 let point = real("the pool's mount point", &pool.mount_point)?;
                 if !mount_place(conf, &point) {
@@ -589,13 +615,6 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 safe_place(machine, &point)?;
                 file_safe("the pool's mount point", &point)?;
                 let name = unit_name(&point);
-                let ours = machine.own_units.contains(&name);
-                if machine.mounted_at(&point) && !ours {
-                    return Err(format!(
-                        "something else is mounted at {}, so no pool goes there",
-                        point.display()
-                    ));
-                }
                 if machine.foreign_units.contains(&name) {
                     return Err(format!(
                         "{UNIT_DIR}/{name} was written by someone else, so it is not replaced"
@@ -625,11 +644,106 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                         ));
                     }
                     file_safe("a pool member", &path)?;
+                    // A local disk mounted there, which a unit can bring
+                    // back at boot by its UUID.
+                    let source = machine.mount_at(&path, "source");
+                    let fstype = machine.fstype_at(&path).unwrap_or_default();
+                    let uuid = blocks
+                        .iter()
+                        .find(|b| Some(b.name.as_str()) == source)
+                        .and_then(|b| b.uuid.as_deref())
+                        .filter(|u| u.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+                        .filter(|_| LOCAL_FS.contains(&fstype))
+                        .ok_or_else(|| format!("{member} is not a mounted local disk"))?;
+                    member_units.push((unit_name(&path), render_member(&path, uuid, fstype)));
                     members.push(path);
                 }
-                units.push((name, render_pool(&point, &members)));
+                let ours = machine.own_units.contains(&name);
+                match machine.fstype_at(&point) {
+                    Some("fuse.mergerfs") if ours => {}
+                    Some("fuse.mergerfs") => {
+                        // Every disk the other pool joins stays in, or its
+                        // files would vanish from the folder.
+                        let source = machine.mount_at(&point, "source").unwrap_or_default();
+                        let branches: Vec<&str> = source.split(':').collect();
+                        let known = branches.iter().all(|b| b.starts_with('/'));
+                        let kept = known
+                            && branches
+                                .iter()
+                                .all(|b| members.iter().any(|m| m == Path::new(b)));
+                        if !kept {
+                            return Err(format!(
+                                "the pool already at {} joins {source}; include all of it, or stop that pool by hand first",
+                                point.display()
+                            ));
+                        }
+                        take_over.push(point.clone());
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "something else is mounted at {}, so no pool goes there",
+                            point.display()
+                        ))
+                    }
+                    // A pool would hide what is in the folder; files are
+                    // moved by hand first.
+                    None => empty_or_missing(&point)?,
+                }
+                pool_units.push((name, render_pool(&point, &members)));
+                points.push(point.display().to_string());
             }
-            vec![Step::SyncPools { units }]
+            let named = |unit: &String| {
+                pool_units
+                    .iter()
+                    .chain(&member_units)
+                    .any(|(name, _)| name == unit)
+            };
+            let mut steps = vec![
+                // The engines' tie to a pool goes before the pool does, so
+                // stopping it does not stop them.
+                Step::PoolDropins {
+                    requires: (!points.is_empty()).then(|| {
+                        format!(
+                            "{UNIT_MARK}\n[Unit]\nRequiresMountsFor={}\n",
+                            points.join(" ")
+                        )
+                    }),
+                },
+                run(Program::Systemctl, vec!["daemon-reload"]),
+            ];
+            for gone in machine
+                .own_units
+                .iter()
+                .filter(|unit| unit.ends_with(".mount") && !named(unit))
+            {
+                // A pool comes down; a member's disk stays mounted.
+                let pool = machine.pools.iter().any(|(unit, _)| unit == gone);
+                let args = if pool {
+                    vec!["disable", "--now", "--", gone]
+                } else {
+                    vec!["disable", "--", gone]
+                };
+                steps.push(run(Program::Systemctl, args));
+            }
+            for point in &take_over {
+                let point = point.display().to_string();
+                steps.push(run(Program::Umount, vec!["--", &point]));
+            }
+            let enable: Vec<String> = member_units.iter().map(|(n, _)| n.clone()).collect();
+            let start: Vec<String> = pool_units.iter().map(|(n, _)| n.clone()).collect();
+            steps.push(Step::SyncPools {
+                units: member_units.into_iter().chain(pool_units).collect(),
+            });
+            steps.push(run(Program::Systemctl, vec!["daemon-reload"]));
+            for name in &enable {
+                steps.push(run(Program::Systemctl, vec!["enable", "--", name]));
+            }
+            for name in &start {
+                steps.push(run(Program::Systemctl, vec!["enable", "--", name]));
+                // A changed member list takes effect on a fresh mount.
+                steps.push(run(Program::Systemctl, vec!["restart", "--", name]));
+            }
+            steps
         }
         Request::SambaConf { shares } => {
             let mut checked = Vec::new();
@@ -779,7 +893,9 @@ mod tests {
                     { "name": "/dev/sda3", "type": "part", "fstype": "crypto_LUKS", "mountpoints": [null] }
                 ]},
                 { "name": "/dev/sdb1", "type": "part", "fstype": "ext4", "mountpoint": null },
-                { "name": "/dev/sdc", "type": "disk", "fstype": "ext4", "mountpoints": [null] }
+                { "name": "/dev/sdc", "type": "disk", "fstype": "ext4", "mountpoints": [null] },
+                { "name": "/dev/sdd1", "type": "part", "fstype": "ext4", "uuid": "aaaa-1111", "mountpoints": ["/tmp/x"] },
+                { "name": "/dev/sde1", "type": "part", "fstype": "ext4", "uuid": "bbbb-2222", "mountpoints": ["/tmp/y"] }
             ]}),
             findmnt: json!({ "filesystems": [
                 { "target": "/", "source": "/dev/sda1", "fstype": "ext4" },
@@ -793,6 +909,7 @@ mod tests {
             },
             own_units: vec!["mnt-hearth-pool.mount".into()],
             foreign_units: vec!["mnt-admin.mount".into()],
+            pools: vec![("mnt-hearth-pool.mount".into(), vec!["/tmp/pooled".into()])],
             users: vec!["alex".into()],
             root_only: |path| !path.starts_with("/tmp/open"),
             usb_tools: true,
@@ -922,6 +1039,14 @@ mod tests {
     #[test]
     fn unmount_refuses_the_root_and_the_data_root() {
         assert!(ask(json!({ "op": "umount", "target": "/" })).is_err());
+        let mut m = machine();
+        m.findmnt["filesystems"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "target": "/tmp/pooled", "source": "/dev/sdd1", "fstype": "ext4" }));
+        let request = serde_json::from_value(json!({ "op": "umount", "target": "/tmp/pooled" }));
+        let err = plan(request.unwrap(), &m).unwrap_err();
+        assert!(err.contains("in the pool"), "{err}");
         assert!(ask(json!({ "op": "umount", "target": "/tmp" })).is_err());
         assert!(ask(json!({ "op": "umount", "target": "/tmp/not-mounted" })).is_err());
     }
@@ -929,41 +1054,92 @@ mod tests {
     #[test]
     fn a_pool_unit_is_rendered_by_the_helper() {
         let dir = std::env::temp_dir().join(format!("hearth-priv-pool-{}", std::process::id()));
-        for d in ["a", "b", "pool"] {
+        for d in ["a", "b", "c", "pool", "full"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
+        std::fs::write(dir.join("full/old.txt"), "x").unwrap();
         let dir = dir.canonicalize().unwrap();
         let p = |d: &str| dir.join(d).display().to_string();
-        let steps = ask(json!({ "op": "write_mount", "pools": [
-            { "mount_point": p("pool"), "members": [p("a"), p("b")] }
-        ]}))
-        .unwrap();
-        let Step::SyncPools { units } = &steps[0] else {
+        // a and b are disks mounted there; c is a plain folder.
+        let mut m = machine();
+        let mounts = m.findmnt["filesystems"].as_array_mut().unwrap();
+        for (d, dev) in [("a", "/dev/sdd1"), ("b", "/dev/sde1")] {
+            mounts.push(json!({ "target": p(d), "source": dev, "fstype": "ext4" }));
+        }
+        let pool = |m: &Machine, point: &str, members: [&str; 2]| {
+            let members = members.map(|d| p(d));
+            let request = json!({ "op": "write_mount", "pools": [{ "mount_point": p(point), "members": members }] });
+            plan(serde_json::from_value(request).unwrap(), m)
+        };
+        let steps = pool(&m, "pool", ["a", "b"]).unwrap();
+        let described: Vec<String> = steps.iter().map(Step::describe).collect();
+        let name = unit_name(&dir.join("pool"));
+        let (ua, ub) = (unit_name(&dir.join("a")), unit_name(&dir.join("b")));
+        assert_eq!(
+            described,
+            [
+                format!("write {POOL_DROPIN} for docker.service, kiri.service"),
+                "run systemctl daemon-reload".into(),
+                "run systemctl disable --now -- mnt-hearth-pool.mount".to_owned(),
+                format!("write pool units {ua}, {ub}, {name}"),
+                "run systemctl daemon-reload".into(),
+                format!("run systemctl enable -- {ua}"),
+                format!("run systemctl enable -- {ub}"),
+                format!("run systemctl enable -- {name}"),
+                format!("run systemctl restart -- {name}"),
+            ],
+            "the engines' tie first, the old pool down, then the new one up"
+        );
+        let Step::SyncPools { units } = &steps[3] else {
             panic!()
         };
-        assert_eq!(units[0].0, unit_name(&dir.join("pool")));
-        assert!(units[0].1.starts_with(UNIT_MARK));
-        assert!(units[0].1.contains(&format!("What={}:{}", p("a"), p("b"))));
-        assert!(units[0].1.contains("Options=defaults,nosuid,nodev,"));
+        assert!(units[0].1.contains("What=/dev/disk/by-uuid/aaaa-1111\n"));
+        let unit = &units[2].1;
+        assert!(unit.starts_with(UNIT_MARK));
+        assert!(unit.contains(&format!("What={}:{}", p("a"), p("b"))));
+        assert!(unit.contains(&format!("RequiresMountsFor={} {}", p("a"), p("b"))));
+        assert!(unit.contains("Options=defaults,nosuid,nodev,"));
+        // No pools: the drop-ins go, and a member's disk stays mounted.
+        m.own_units.push(ua.clone());
+        let none = plan(
+            serde_json::from_value(json!({ "op": "write_mount", "pools": [] })).unwrap(),
+            &m,
+        )
+        .unwrap();
+        let described: Vec<String> = none.iter().map(Step::describe).collect();
+        assert_eq!(
+            described[0],
+            format!("remove {POOL_DROPIN} from docker.service, kiri.service")
+        );
+        assert!(described.contains(&format!("run systemctl disable -- {ua}")));
+
+        assert!(pool(&m, "pool", ["a", "c"])
+            .unwrap_err()
+            .contains("not a mounted local disk"));
+        assert!(pool(&m, "full", ["a", "b"])
+            .unwrap_err()
+            .contains("not empty"));
+        // Another mergerfs pool there is taken over when every disk it
+        // joins stays in; anything else is not.
+        let mounts = m.findmnt["filesystems"].as_array_mut().unwrap();
+        mounts.push(json!({ "target": p("full"), "source": format!("{}:{}", p("a"), p("c")), "fstype": "fuse.mergerfs" }));
+        assert!(pool(&m, "full", ["a", "b"])
+            .unwrap_err()
+            .contains("include all"));
+        let mounts = m.findmnt["filesystems"].as_array_mut().unwrap();
+        mounts.push(json!({ "target": p("full"), "source": p("a"), "fstype": "fuse.mergerfs" }));
+        let steps = pool(&m, "full", ["a", "b"]).unwrap();
+        assert!(steps
+            .iter()
+            .any(|s| s.describe() == format!("run umount -- {}", p("full"))));
+        let mounts = m.findmnt["filesystems"].as_array_mut().unwrap();
+        mounts.push(json!({ "target": p("full"), "source": "/dev/sdy", "fstype": "ext4" }));
+        assert!(pool(&m, "full", ["a", "b"]).is_err());
         assert!(ask(json!({ "op": "write_mount", "pools": [
             { "mount_point": p("pool"), "members": [p("a"), "/etc"] }
         ]}))
         .is_err());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn unit_names_match_systemd_escape() {
-        assert_eq!(
-            unit_name(Path::new("/mnt/hearth/pool")),
-            "mnt-hearth-pool.mount"
-        );
-        assert_eq!(unit_name(Path::new("/DATA")), "DATA.mount");
-        assert_eq!(
-            unit_name(Path::new("/mnt/my disk-1")),
-            "mnt-my\\x20disk\\x2d1.mount"
-        );
-        assert_eq!(unit_name(Path::new("/.hidden")), "\\x2ehidden.mount");
     }
 
     #[test]

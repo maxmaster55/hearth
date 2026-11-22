@@ -194,7 +194,7 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | List block devices that are not mounted | `GET /v1/disks` | **Have** with `--allow-mount` (phase 8): every disk and what is on it, from `lsblk` (`crates/hearthd/src/disks.rs`) |
 | Mount and unmount an existing filesystem | `POST/DELETE /v2/local_storage/mount`, `DELETE /v1/disks` | **Have** (phase 8), through `hearth-priv`, undone unless kept within a minute |
 | Format, create a storage volume, remove it | `PUT /v1/storage` format, `POST /v1/storage`, `DELETE /v1/storage` | **Missing** |
-| Merge disks with mergerfs ("CasaOS HD" at `/DATA`) | `GET/POST /v2/local_storage/merge`, `POST /merge/init`. OpenAPI `Merge` defaults `fstype` to `fuse.mergerfs`, `mount_point` example `/DATA`, options `defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M` | **Missing** |
+| Merge disks with mergerfs ("CasaOS HD" at `/DATA`) | `GET/POST /v2/local_storage/merge`, `POST /merge/init`. OpenAPI `Merge` defaults `fstype` to `fuse.mergerfs`, `mount_point` example `/DATA`, options `defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M` | **Have** (phase 9): a pool at the data root from disks mounted in `/mnt/hearth`, with those options plus `nosuid,nodev` |
 | USB auto-mount | `GET/PUT /v1/usb/usb-auto-mount`. Installer enables `devmon@devmon` and points udevil at `/DATA` (`get` `casaos.sh` `Configuration_Addons`) | **Have** (phase 8): `devmon@hearth` from the udevil package, turned on and off through `hearth-priv` |
 | Per-interface network, CPU power | `GetSystemUtilization` | **Partial.** Hearth sums physical NICs and skips `lo`, `docker`, `veth`, `br-`, `virbr`, `tailscale`, `tun`, `tap`, `wg`. No power reading |
 
@@ -596,6 +596,22 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 **Risks.** A pool that hides the member disks. The UI keeps listing the members. Creating the pool does not move files; the first create on a non-empty `/DATA` is refused unless the directory is already a mergerfs mount (the migration case).
 
 **Tests.** A shim `mergerfs` and a shim `systemctl` record the arguments. Cargo test checks the option string matches the OpenAPI example. No CI machine formats or mounts a real pool.
+
+**As built.** The storage page's Pool row opens a chooser of the disks mounted in `/mnt/hearth`, and saving sends `SetPool`. `hearthd` reads the current members back from the helper's unit (`What=`), and the unit's text is rendered and parsed in one place (`crates/kit/src/places.rs`). Details beyond the text above:
+
+- The helper's `write_mount` does the whole change, in this order:
+  1. It writes or removes the engines' drop-ins and reloads systemd, so stopping a pool never stops an engine with it.
+  2. It disables pools it no longer names, with `--now`. It disables member units without `--now`, so those disks stay mounted.
+  3. It takes over another pool, if there is one.
+  4. It writes the units and reloads systemd again.
+  5. It enables each member unit, and enables and restarts each pool.
+
+  Restarting a pool restarts the engines that require it. No app is running at that point.
+- Members must be local disks mounted at their folder. Each gets a mount unit by file-system UUID, so it comes back at boot. The pool unit has `RequiresMountsFor=` on its members, so it never joins empty folders on the system disk. A member cannot be unmounted, by `hearthd` or the helper, while it is in a pool.
+- The point must be empty, or already Hearth's own pool. A mergerfs mount someone else made there, such as CasaOS's `/DATA`, is unmounted and taken over: that is the migration case. The new members must include every branch the old pool joined, read from findmnt's source. When that source is not a list of paths, the takeover is refused. A takeover is kept at once: Hearth cannot rebuild the pool it replaced. Anything else mounted at the point is refused.
+- `RequiresMountsFor=` drop-ins (`hearth-pool.conf`) go to `docker.service` and `kiri.service` only, not `hearthd.service`. If the pool fails to mount, `hearthd` must still start, so the admin can fix it from the page. A drop-in of that name that someone else wrote is never replaced.
+- `hearthd` refuses any pool change while an app runs, since the pool is remounted. A member leaving the pool is refused while a managed app has a bind source under the data root that exists on that member's disk; the error names the apps.
+- When a pool change fails partway, the previous pool is written back at once. The helper's error reply lists the steps it finished, so a refusal, which changed nothing, is left alone. A change that works waits for Keep, like a mount, and goes back to the previous members if nobody keeps it. An app whose compose file cannot be read counts as keeping files on every member.
 
 ### Phase 10 — Format a partition
 

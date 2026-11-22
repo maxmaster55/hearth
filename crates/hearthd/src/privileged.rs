@@ -24,14 +24,23 @@ fn socket() -> String {
 /// Sends `request` (`{"op": ..., fields}`) and returns what the helper did,
 /// line by line, or why it refused.
 pub async fn ask(request: Value) -> Result<Vec<String>, String> {
+    ask_how_far(request).await.map_err(|(e, _)| e)
+}
+
+/// As [`ask`], and on failure also whether the helper changed anything
+/// before it stopped: false for a refusal or a helper that could not be
+/// reached, true when it may have (it failed partway, or its answer was
+/// lost or late).
+pub async fn ask_how_far(request: Value) -> Result<Vec<String>, (String, bool)> {
     let path = socket();
     let exchange = async {
         let mut stream = UnixStream::connect(&path).await.map_err(|e| {
-            format!(
+            let text = format!(
                 "Cannot reach Hearth's helper at {path} ({e}). Is hearth-priv.socket installed and running?"
-            )
+            );
+            (text, false)
         })?;
-        let lost = |e: std::io::Error| format!("The helper did not answer: {e}");
+        let lost = |e: std::io::Error| (format!("The helper did not answer: {e}"), true);
         stream
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -44,13 +53,13 @@ pub async fn ask(request: Value) -> Result<Vec<String>, String> {
             .read_to_string(&mut reply)
             .await
             .map_err(lost)?;
-        Ok::<_, String>(reply)
+        Ok::<_, (String, bool)>(reply)
     };
     let reply = tokio::time::timeout(WAIT, exchange)
         .await
-        .map_err(|_| "The helper took too long to answer.".to_owned())??;
+        .map_err(|_| ("The helper took too long to answer.".to_owned(), true))??;
     let reply: Value = serde_json::from_str(reply.trim())
-        .map_err(|_| "The helper's answer was not understood.".to_owned())?;
+        .map_err(|_| ("The helper's answer was not understood.".to_owned(), true))?;
     if reply["ok"] == true {
         Ok(reply["done"]
             .as_array()
@@ -59,9 +68,13 @@ pub async fn ask(request: Value) -> Result<Vec<String>, String> {
             .filter_map(|line| line.as_str().map(str::to_owned))
             .collect())
     } else {
-        Err(reply["error"]
-            .as_str()
-            .unwrap_or("The helper refused without a reason.")
-            .to_owned())
+        let changed = reply["done"].as_array().is_some_and(|d| !d.is_empty());
+        Err((
+            reply["error"]
+                .as_str()
+                .unwrap_or("The helper refused without a reason.")
+                .to_owned(),
+            changed,
+        ))
     }
 }
