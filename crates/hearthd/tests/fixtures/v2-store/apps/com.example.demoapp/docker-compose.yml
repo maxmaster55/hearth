@@ -1,0 +1,15 @@
+# Shaped like a CasaOS v2 build: the runtime x-casaos fields stay here and
+# the descriptive ones moved to meta.json.
+name: demoapp
+services:
+  web:
+    image: example/demoapp:1.0
+    ports:
+      - "8080:80"
+x-casaos:
+  id: com.example.demoapp
+  main: web
+  index: /
+  port_map: "8080"
+  scheme: http
+  title: Demo App

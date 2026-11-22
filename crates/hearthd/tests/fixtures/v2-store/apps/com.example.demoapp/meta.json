@@ -1,0 +1,11 @@
+{
+  "tagline": {"en_US": "A small app to show a v2 store."},
+  "description": {"en_US": "Nothing to see; this is a test fixture."},
+  "category": "Developer",
+  "architectures": ["amd64", "arm64", "arm", "riscv64"],
+  "version": "1.0.0",
+  "port_map": "9999",
+  "tips": {"before_install": {"en_US": "Change the password after the first login."}},
+  "author": "Hearth",
+  "developer": "Example"
+}

@@ -107,8 +107,61 @@ fn category_names(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// A CasaOS v2 store build (`docs/specs/build-output.md` in
+/// IceWhaleTech/CasaOS-AppStore): `store.json` beside `apps/<id>/`, where
+/// each app has its `docker-compose.yml` and a `meta.json`.
+pub fn is_v2(root: &Path) -> bool {
+    root.join("store.json").is_file() && root.join("apps").is_dir()
+}
+
+/// The `store_id` a v2 store's `store.json` gives itself.
+pub fn v2_store_id(root: &Path) -> Option<String> {
+    if !is_v2(root) {
+        return None;
+    }
+    let text = std::fs::read_to_string(root.join("store.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json["store_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// The compose text with a v2 `meta.json` folded into its `x-casaos` block,
+/// for reading only. The v2 build moves the descriptive fields (tagline,
+/// description, category, architectures, version, tips and so on) out of
+/// the compose file into `meta.json`; a field the compose file still has
+/// wins. What gets installed is the store's file, never this.
+fn with_meta(compose: &str, meta: &Path) -> String {
+    let Ok(meta) = std::fs::read_to_string(meta) else {
+        return compose.to_owned();
+    };
+    // JSON is YAML, so one parser reads both.
+    let (Ok(mut doc), Ok(serde_yaml_ng::Value::Mapping(meta))) = (
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(compose),
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&meta),
+    ) else {
+        return compose.to_owned();
+    };
+    let Some(root) = doc.as_mapping_mut() else {
+        return compose.to_owned();
+    };
+    let block = root
+        .entry("x-casaos".into())
+        .or_insert_with(|| serde_yaml_ng::Value::Mapping(Default::default()));
+    if let Some(block) = block.as_mapping_mut() {
+        for (key, value) in meta {
+            block.entry(key).or_insert(value);
+        }
+    }
+    serde_yaml_ng::to_string(&doc).unwrap_or_else(|_| compose.to_owned())
+}
+
 fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
-    let Ok(folders) = std::fs::read_dir(catalog.root.join("Apps")) else {
+    let v2 = is_v2(&catalog.root);
+    let apps_dir = catalog.root.join(if v2 { "apps" } else { "Apps" });
+    let Ok(folders) = std::fs::read_dir(apps_dir) else {
         return Vec::new();
     };
     let picks = recommended(&catalog.root);
@@ -141,8 +194,13 @@ fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
             || folder_id
                 .as_ref()
                 .is_some_and(|folder| picks.contains(folder));
-        let legacy_id = folder_id.filter(|folder| folder != &id);
-        let mut meta = Meta::parse(&text);
+        // Only a v1 folder name was ever an install id in an older Hearth.
+        let legacy_id = folder_id.filter(|folder| !v2 && folder != &id);
+        let mut meta = if v2 {
+            Meta::parse(&with_meta(&text, &path.join("meta.json")))
+        } else {
+            Meta::parse(&text)
+        };
         if let Some(category) = &meta.category {
             if let Some(known) = categories.iter().find(|c| c.eq_ignore_ascii_case(category)) {
                 meta.category = Some(known.clone());
@@ -382,6 +440,30 @@ mod tests {
         let legacy = entry(&one(dir.path()), "notthename").unwrap();
         assert_eq!(legacy.id, "syncthing");
         assert_eq!(legacy.legacy_id.as_deref(), Some("notthename"));
+    }
+
+    #[test]
+    fn a_v2_store_reads_meta_json_and_installs_its_compose_unchanged() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2-store");
+        assert!(is_v2(&root));
+        assert_eq!(v2_store_id(&root).as_deref(), Some("example-apps"));
+        let apps = list(&one(&root), &[], engine::State::default());
+        assert_eq!(apps.len(), 1);
+        let app = &apps[0];
+        assert_eq!(app.id, "demoapp");
+        assert_eq!(app.name, "Demo App");
+        assert_eq!(app.store_id.as_deref(), Some("com.example.demoapp"));
+        // From meta.json.
+        assert_eq!(app.tagline, "A small app to show a v2 store.");
+        assert_eq!(app.category, "Developer");
+        assert_eq!(app.tips, "Change the password after the first login.");
+        // The compose file's own field wins over meta.json.
+        assert_eq!(app.port, Some(8080));
+        let file = root.join("apps/com.example.demoapp/docker-compose.yml");
+        assert_eq!(
+            compose(&one(&root), "demoapp"),
+            std::fs::read_to_string(file).ok()
+        );
     }
 
     #[test]
