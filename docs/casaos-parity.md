@@ -181,7 +181,7 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Share a folder on the LAN | Samba, below | **Have** (phase 11) |
 | Peer-to-peer send (CasaConnect) | `GET /v1/file/ws`, `GET /v1/file/peers`. Changelog 0.3.0 | **Missing.** This plan uses a signed download link instead of a rendezvous protocol. See phase 7 |
 | Share link | Documented for ZimaOS (`ZimaDocs` `source/zimaos/share-via-link.md`). CasaOS's share path is Samba plus CasaConnect | **Have** (phase 7). Decision 17: an unguessable token, an expiry, revocation, read-only unless write is turned on for that link, no login required |
-| Cloud drives (Dropbox, Google Drive, OneDrive) | `GET/DELETE /v1/cloud`, `GET /v1/driver`. The wiki checklist names those three. The official installer does not install rclone; the Arch community instructions add it | **Missing.** Decision 19: OAuth screens in Hearth, rclone underneath |
+| Cloud drives (Dropbox, Google Drive, OneDrive) | `GET/DELETE /v1/cloud`, `GET /v1/driver`. The wiki checklist names those three. The official installer does not install rclone; the Arch community instructions add it | **Have** (phase 14). The Storage page connects them with the admin's own app; rclone mounts each at `/mnt/hearth/cloud/<name>` and Files opens it as a place of its own |
 
 ### Storage
 
@@ -730,6 +730,17 @@ Sessions stay the table kit already queries. The `sessions` rows are created by 
 **Risks.** A token in a log line or in the WebSocket. The callback handler writes the token only into the rclone config and does not emit it. The OAuth `state` parameter is a random value stored in the session, checked on return, so another site cannot finish the redirect. A FUSE mount that outlives a crashed `hearthd` is `rclone@.service`. Without `user_allow_other`, the file browser sees an empty directory; the phase checks the mount as the Hearth user after starting the unit.
 
 **Tests.** `check-server.py` uses a shim `rclone` that records `config create` and `mount` arguments, and a local HTTP stub that plays the token endpoint. The test walks the redirect, asserts the token JSON landed in the config path and not in the SQLite row, and asserts the file mode is `0600`. A real Dropbox login is a manual check. `check-web.py` opens the connect sheet and sees the three providers.
+
+**As built.**
+
+- No `rclone config create`: hearthd writes the `[name]` section of `<data>/rclone.conf` itself (`type`, `client_id`, `client_secret`, `token`, and for OneDrive `drive_id` and `drive_type`), whole and atomically through a temporary file created `0600`. Passing the token as an argument would put it in `ps` for every user on the machine, and `config create` on OneDrive would ask which drive interactively. The token JSON has the shape rclone keeps (`access_token`, `token_type`, `refresh_token`, `expiry`), so rclone refreshes it from there.
+- OneDrive's drive id comes from Microsoft Graph's `/me/drive` with the new access token, which is what rclone's own config wizard asks.
+- The `state` is not kept in the session: the session cookie is `SameSite=Strict`, so the provider's redirect arrives without it. hearthd keeps each `state` (random, from kit's `new_token`) in memory for 10 minutes beside what it needs to finish, and takes it out on first use. A state that is unknown, used, stale, or for another provider does nothing. The callback always redirects to `/#storage`, and an event says how the sign-in went.
+- Cloud drives need `--allow-mount` (and `allow_mount` in `helper.conf`), like the rest of the Storage page. The helper's ops are `fuse_allow_other` and `cloud_mount` (`systemctl enable --now` or `disable --now` of `rclone@<name>.service`), not `restart_unit`, and `restart_unit` does not accept rclone units, so a drive comes back after a reboot and an unmount stays unmounted.
+- `rclone@.service` runs `rclone mount` as `hearth` with `--allow-other` and `--vfs-cache-mode writes`, the cache in `/var/lib/hearth/rclone-cache`. Its `ExecStartPre=+` makes the mount folder as root, owned by `hearth`. The installer adds `rclone` and `fuse3`; the uninstaller stops every `rclone@` unit first.
+- Files takes `?place=cloud/<name>` on every request, and opens it only while `/proc/self/mounts` lists the folder, so an unmounted drive's empty folder on the system disk is never written to. Share links stay in the shared folder.
+- The connect sheet shows the return address to register with the provider, `<page origin>/api/cloud/<provider>/callback`, and the browser goes to the provider's authorize address the server answers with.
+- `check-server.py` plays the token address and Graph with a local server, rclone with a shim and the helper with a stand-in. It checks the files mode, that the token and secret are in `rclone.conf` and nowhere in the database, used and forged states, OneDrive's drive id, Files refusing an unmounted or unknown drive and opening a mounted one (a tmpfs, when the test runs as root), removal, and the message when rclone is missing. A Playwright run drove the sheet: three providers, the return address following the provider, and a sign-in through a stand-in provider page. A real provider login is a manual check.
 
 ### Phase 15 — Scheduled backups and one-click restore
 

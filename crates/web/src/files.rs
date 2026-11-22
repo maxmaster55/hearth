@@ -9,6 +9,17 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::gate::{api, Body};
 use crate::{dom, fmt, sheet, with, Ui};
+use hearth_proto::{ClientMsg, CloudDrive};
+
+/// What a provider is called, from rclone's name for it.
+pub(crate) fn provider_title(id: &str) -> &str {
+    match id {
+        "dropbox" => "Dropbox",
+        "drive" => "Google Drive",
+        "onedrive" => "OneDrive",
+        other => other,
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -38,6 +49,26 @@ fn parent(path: &str) -> &str {
 
 fn encode(text: &str) -> String {
     js_sys::encode_uri_component(text).into()
+}
+
+thread_local! {
+    /// The root showing: empty for the shared folder, `cloud/<name>` for a
+    /// cloud drive. Kept here so every address built below can carry it.
+    static PLACE: std::cell::RefCell<String> = std::cell::RefCell::default();
+}
+
+fn place() -> String {
+    PLACE.with(|p| p.borrow().clone())
+}
+
+/// A file API address in the root showing.
+fn at(url: String) -> String {
+    let place = place();
+    if place.is_empty() {
+        return url;
+    }
+    let join = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{join}place={}", encode(&place))
 }
 
 fn extension(name: &str) -> String {
@@ -100,8 +131,43 @@ fn report(reply: Result<(u16, Value), ()>, failed: &str) -> bool {
 }
 
 impl Ui {
+    /// Offers each mounted cloud drive as a root beside the shared folder.
+    pub(crate) fn files_places(&mut self, drives: &[CloudDrive]) {
+        let mounted: Vec<&CloudDrive> = drives.iter().filter(|d| d.mounted).collect();
+        let showing = place();
+        // A drive that went away takes the browser back to the shared folder.
+        if !showing.is_empty()
+            && !mounted
+                .iter()
+                .any(|d| format!("cloud/{}", d.name) == showing)
+        {
+            PLACE.with(|p| p.borrow_mut().clear());
+            if self.page == "files" {
+                self.open_files();
+            }
+        }
+        let select = dom::id("files-place");
+        select.set_hidden(mounted.is_empty());
+        let mut options = String::from(r#"<option value="">Shared folder</option>"#);
+        for drive in mounted {
+            let value = format!("cloud/{}", drive.name);
+            options.push_str(&format!(
+                r#"<option value="{}"{}>{} ({})</option>"#,
+                dom::esc(&value),
+                if value == place() { " selected" } else { "" },
+                dom::esc(&drive.name),
+                dom::esc(provider_title(&drive.provider)),
+            ));
+        }
+        self.html("files-place", options);
+    }
+
     /// Loads the folder the address names.
     pub(crate) fn open_files(&mut self) {
+        if self.caps.mount {
+            self.load(ClientMsg::Cloud);
+        }
+        dom::id("files-links").set_hidden(!place().is_empty());
         let path = self.arg.trim_matches('/').to_owned();
         if path != self.files.path {
             self.files.picked.clear();
@@ -111,7 +177,7 @@ impl Ui {
         spawn_local(async move {
             let reply = api(
                 "GET",
-                &format!("/api/files?path={}", encode(&path)),
+                &at(format!("/api/files?path={}", encode(&path))),
                 Body::None,
             )
             .await;
@@ -204,7 +270,10 @@ impl Ui {
     fn files_do(&mut self, action: Value, failed: &'static str) {
         spawn_local(async move {
             // Reload either way: in a selection, some may have worked.
-            let worked = report(api("POST", "/api/files", Body::Json(action)).await, failed);
+            let worked = report(
+                api("POST", &at("/api/files".into()), Body::Json(action)).await,
+                failed,
+            );
             with(|ui| {
                 if worked {
                     ui.files.picked.clear();
@@ -218,11 +287,11 @@ impl Ui {
     fn search_files(&mut self, query: String) {
         let path = self.files.path.clone();
         spawn_local(async move {
-            let url = format!(
+            let url = at(format!(
                 "/api/files/search?q={}&path={}",
                 encode(&query),
                 encode(&path)
-            );
+            ));
             let reply = api("GET", &url, Body::None).await;
             let Ok((200, found)) = reply else {
                 report(reply, "The search failed.");
@@ -284,8 +353,8 @@ fn row(
         )
     } else {
         format!(
-            r#"<a href="/api/files/raw?path={}" download>{}</a>"#,
-            encode(&full),
+            r#"<a href="{}" download>{}</a>"#,
+            dom::esc(&at(format!("/api/files/raw?path={}", encode(&full)))),
             dom::esc(name)
         )
     };
@@ -307,16 +376,26 @@ fn row(
         ),
         None => "<span></span>".to_owned(),
     };
+    // Links and network shares are for the shared folder, not a cloud drive.
+    let share = if place().is_empty() {
+        format!(
+            r#"<button class="icon-btn" data-share="{path}"{dir} aria-label="Share {attr}" type="button">{}</button>"#,
+            dom::icon("link"),
+            attr = dom::esc(name),
+            path = dom::esc(&full),
+            dir = if is_dir { r#" data-dir="""# } else { "" },
+        )
+    } else {
+        String::new()
+    };
     format!(
-        r#"<div class="file">{pick}<span class="icon" aria-hidden="true">{}</span>{link}<span class="meta">{size}</span><span class="meta">{}</span><span><button class="icon-btn" data-share="{path}"{dir} aria-label="Share {attr}" type="button">{}</button><button class="icon-btn" data-rename="{path}" aria-label="Rename {attr}" type="button">{}</button><button class="icon-btn" data-delete="{path}" aria-label="Delete {attr}" type="button">{}</button></span></div>"#,
+        r#"<div class="file">{pick}<span class="icon" aria-hidden="true">{}</span>{link}<span class="meta">{size}</span><span class="meta">{}</span><span>{share}<button class="icon-btn" data-rename="{path}" aria-label="Rename {attr}" type="button">{}</button><button class="icon-btn" data-delete="{path}" aria-label="Delete {attr}" type="button">{}</button></span></div>"#,
         dom::icon(icon),
         dom::esc(when),
-        dom::icon("link"),
         dom::icon("pencil"),
         dom::icon("trash-2"),
         attr = dom::esc(name),
         path = dom::esc(&full),
-        dir = if is_dir { r#" data-dir="""# } else { "" },
     )
 }
 
@@ -331,7 +410,10 @@ fn upload(files: web_sys::FileList) {
             let Some(file) = files.get(i) else { continue };
             let name = file.name();
             with(|ui| ui.say(&format!("Uploading {name} ({} of {total})", i + 1), None));
-            let url = format!("/api/files/raw?path={}", encode(&join(&folder, &name)));
+            let url = at(format!(
+                "/api/files/raw?path={}",
+                encode(&join(&folder, &name))
+            ));
             if !report(
                 api("POST", &url, Body::Raw(file.into())).await,
                 "The upload failed.",
@@ -360,7 +442,7 @@ fn download_zip(paths: &[String]) {
         return;
     };
     dom::attr(&form, "method", "post");
-    dom::attr(&form, "action", "/api/files/archive");
+    dom::attr(&form, "action", &at("/api/files/archive".into()));
     // Into a hidden frame, so a refusal does not replace the page.
     dom::attr(&form, "target", "files-zip");
     dom::attr(&form, "hidden", "");
@@ -378,7 +460,7 @@ fn download_zip(paths: &[String]) {
 /// Opens a picture to look at, or a text file to edit.
 fn open(path: String) {
     let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-    let raw = format!("/api/files/raw?path={}", encode(&path));
+    let raw = dom::esc(&at(format!("/api/files/raw?path={}", encode(&path))));
     if is_image(&name) {
         let body = format!(
             r#"<img class="preview" src="{raw}" alt="{}"><p><a href="{raw}" download>Download</a></p>"#,
@@ -387,7 +469,7 @@ fn open(path: String) {
         return sheet::ask(&name, &body, "Close", false, || {});
     }
     spawn_local(async move {
-        let url = format!("/api/files/text?path={}", encode(&path));
+        let url = at(format!("/api/files/text?path={}", encode(&path)));
         match api("GET", &url, Body::None).await {
             Ok((200, body)) => {
                 let text = body["text"].as_str().unwrap_or_default().to_owned();
@@ -415,7 +497,7 @@ fn edit(path: String, text: &str, new: bool) {
             .unchecked_into::<web_sys::HtmlTextAreaElement>()
             .value();
         spawn_local(async move {
-            let url = format!("/api/files/text?path={}", encode(&path));
+            let url = at(format!("/api/files/text?path={}", encode(&path)));
             let reply = api("PUT", &url, Body::Json(json!({ "text": text, "new": new }))).await;
             if report(reply, "The file was not saved.") {
                 with(|ui| {
@@ -463,11 +545,7 @@ fn share(path: String, is_dir: bool) {
         "Make link",
         false,
         move || {
-            let days: u64 = dom::id("share-days")
-                .unchecked_into::<web_sys::HtmlSelectElement>()
-                .value()
-                .parse()
-                .unwrap_or(1);
+            let days: u64 = dom::select("share-days").value().parse().unwrap_or(1);
             let write = is_dir && dom::input("share-write").checked();
             spawn_local(async move {
                 let request = json!({ "path": path, "days": days, "write": write });
@@ -565,6 +643,19 @@ fn copy_or_move(op: &'static str) {
 }
 
 pub(crate) fn wire() {
+    dom::listen_forever(&dom::id("files-place"), "change", |_: web_sys::Event| {
+        PLACE.with(|p| *p.borrow_mut() = dom::select("files-place").value());
+        with(|ui| {
+            ui.files.picked.clear();
+        });
+        // The top of the new root; open it here too, since the address
+        // may already be #files.
+        dom::go("files");
+        with(|ui| {
+            ui.arg.clear();
+            ui.open_files();
+        });
+    });
     let list = dom::id("files-list");
     dom::listen_forever(&list, "click", |e: web_sys::Event| {
         let named =
@@ -613,7 +704,7 @@ pub(crate) fn wire() {
             with(|ui| path = join(&ui.files.path, &name));
             dom::text(&button, "Counting…");
             spawn_local(async move {
-                let url = format!("/api/files/size?path={}", encode(&path));
+                let url = at(format!("/api/files/size?path={}", encode(&path)));
                 let shown = match api("GET", &url, Body::None).await {
                     Ok((200, size)) => {
                         let bytes = fmt::size(size["bytes"].as_u64().unwrap_or(0));
@@ -738,7 +829,7 @@ pub(crate) fn wire() {
             with(|ui| path = join(&ui.files.path, &name));
             // A name already taken opens that file instead of emptying it.
             spawn_local(async move {
-                let url = format!("/api/files/text?path={}", encode(&path));
+                let url = at(format!("/api/files/text?path={}", encode(&path)));
                 match api("GET", &url, Body::None).await {
                     Ok((200, body)) => {
                         with(|ui| ui.say(&format!("{name} is already there, so it opened"), None));

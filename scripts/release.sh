@@ -42,7 +42,7 @@ rm -rf "$stage"
 mkdir -p "$stage/hearth"
 cp "$built/hearthd" "$built/hearth-priv" "$stage/hearth/"
 cp -R web catalog "$stage/hearth/"
-cp scripts/hearthd.service scripts/hearth-priv.socket scripts/hearth-priv@.service \
+cp scripts/hearthd.service scripts/hearth-priv.socket scripts/hearth-priv@.service scripts/rclone@.service \
     scripts/install.sh scripts/uninstall.sh "$stage/hearth/"
 name=hearth-linux-$arch.tar.gz
 tar -czf "dist/$name" -C "$stage" hearth

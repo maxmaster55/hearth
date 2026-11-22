@@ -51,7 +51,11 @@ fi
 
 systemctl disable --now hearthd.service 2>/dev/null || true
 systemctl disable --now hearth-priv.socket 2>/dev/null || true
-rm -f "$UNITS/hearthd.service" "$UNITS/hearth-priv.socket" "$UNITS/hearth-priv@.service"
+# Cloud drives first: their units mount as hearth.
+for unit in $(systemctl list-units --plain --no-legend 'rclone@*.service' 2>/dev/null | awk '{print $1}'); do
+    systemctl disable --now "$unit" 2>/dev/null || true
+done
+rm -f "$UNITS/hearthd.service" "$UNITS/hearth-priv.socket" "$UNITS/hearth-priv@.service" "$UNITS/rclone@.service"
 systemctl daemon-reload 2>/dev/null || true
 rm -f /usr/local/bin/hearthd /usr/local/bin/hearthd.prev /usr/local/bin/hearth-priv
 rm -rf /usr/local/share/hearth /var/lib/hearth-priv

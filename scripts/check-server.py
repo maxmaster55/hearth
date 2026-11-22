@@ -412,6 +412,7 @@ def login(port):
     status, _, set_cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
     cookie = (set_cookie or "").split(";")[0]
     ws = Socket(port, cookie)
+    ws.cookie = cookie
     ws.of("hello")
     return status, ws
 
@@ -1331,6 +1332,181 @@ def self_update(hearthd):
             log.close()
 
 
+def cloud(hearthd):
+    """Cloud drives, against a token address and Graph on this machine, a
+    shim rclone and a helper stand-in: the login goes only into rclone.conf,
+    the callback needs the state this server gave out, and Files opens a
+    drive only while it is mounted."""
+    import http.server
+    import sqlite3
+    asked = []
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def answer(self, body):
+            body = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            asked.append(form)
+            self.answer({"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600, "token_type": "Bearer"})
+
+        def do_GET(self):
+            asked.append({"graph": self.path, "auth": self.headers.get("Authorization")})
+            self.answer({"id": "b!drive42", "driveType": "personal"})
+
+    provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        files, data, base, shims = (os.path.join(tmp, d) for d in ("files", "data", "cloud", "bin"))
+        for d in (files, base, shims):
+            os.makedirs(d)
+        rclone = os.path.join(shims, "rclone")
+        with open(rclone, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(rclone, 0o755)
+        sock = os.path.join(tmp, "priv.sock")
+        seen, listener = helper_stand_in(sock, lambda seen: {"ok": True, "done": [seen[-1]["op"]]})
+        port = free_port()
+        stub = f"http://127.0.0.1:{provider.server_port}"
+        env = os.environ.copy()
+        env.update(PATH=shims + os.pathsep + "/usr/bin:/bin", HEARTH_PRIV_SOCKET=sock,
+                   HEARTH_CLOUD_TOKEN_URL=stub + "/token", HEARTH_CLOUD_GRAPH_URL=stub, HEARTH_CLOUD_BASE=base,
+                   DOCKER_HOST="unix://" + os.path.join(tmp, "no-docker.sock"))
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--data", data, "--files", files, "--allow-mount"], stderr=log, env=env)
+        origin = f"http://127.0.0.1:{port}"
+        conf = os.path.join(data, "rclone.conf")
+        tunneled = None
+        try:
+            _, ws = login(port)
+            ws.send({"type": "cloud"})
+            empty = ws.of("cloud")
+            check("cloud drives start empty, with rclone found", empty and empty["rclone"] and empty["drives"] == [], empty)
+
+            def connect(provider_id, name, secret="app-secret"):
+                ws.send({"type": "connect_cloud", "provider": provider_id, "name": name, "client_id": "app-id",
+                         "client_secret": secret, "origin": origin})
+                return ws.wait(lambda m: m["type"] in ("cloud_authorize", "error"))
+
+            def come_back(provider_id, state, code="the-code"):
+                query = urllib.parse.urlencode({"state": state, "code": code})
+                status, _, _ = request(port, "GET", f"/api/cloud/{provider_id}/callback?{query}")
+                return status, ws.wait(lambda m: m["type"] == "event" and ("connected" in m["text"] or "did not start" in m["text"]), 15)
+
+            sent = connect("dropbox", "photos")
+            url = urllib.parse.urlparse(sent["url"]) if sent and sent["type"] == "cloud_authorize" else None
+            query = urllib.parse.parse_qs(url.query) if url else {}
+            redirect = f"{origin}/api/cloud/dropbox/callback"
+            check("connecting sends the browser to Dropbox with this server's return address",
+                  url and url.netloc == "www.dropbox.com" and query.get("redirect_uri") == [redirect]
+                  and query.get("client_id") == ["app-id"] and query.get("token_access_type") == ["offline"]
+                  and "app-secret" not in sent["url"], sent)
+            state = query.get("state", [""])[0]
+            del seen[:]
+            status, said = come_back("dropbox", state)
+            check("the provider's return goes on to the Storage page", status == 303, status)
+            check("a drive connects and says so", said and "Dropbox is connected as photos" in said["text"], said)
+            check("the code is traded at the token address with the app's own id and secret",
+                  asked and asked[0].get("code") == ["the-code"] and asked[0].get("redirect_uri") == [redirect]
+                  and asked[0].get("client_secret") == ["app-secret"], asked)
+            text = open(conf).read() if os.path.exists(conf) else ""
+            check("the login goes into rclone.conf, readable by Hearth alone",
+                  "[photos]" in text and "type = dropbox" in text and "refresh-1" in text and "app-secret" in text
+                  and os.path.exists(conf) and os.stat(conf).st_mode & 0o777 == 0o600, text)
+            db = sqlite3.connect(os.path.join(data, "hearth.db"))
+            dump = "\n".join(db.iterdump())
+            db.close()
+            check("the database keeps the drive but not its login", "photos" in dump and "refresh-1" not in dump
+                  and "app-secret" not in dump and "access-1" not in dump)
+            check("the helper lets FUSE mounts be shared, then mounts the drive",
+                  seen == [{"op": "fuse_allow_other"}, {"op": "cloud_mount", "name": "photos", "mount": True}], seen)
+            ws.send({"type": "cloud"})
+            listed = ws.of("cloud")
+            check("the drive is listed at its folder", listed and listed["drives"] == [
+                {"name": "photos", "provider": "dropbox", "path": os.path.join(base, "photos"), "mounted": False}], listed)
+
+            status, again = come_back("dropbox", state)
+            check("a state already used is refused", again and "did not start" in again["text"]
+                  and open(conf).read() == text, again)
+            status, forged = come_back("dropbox", "made-up")
+            check("a state this server never gave is refused", forged and "did not start" in forged["text"], forged)
+            error = connect("dropbox", "photos")
+            check("a second drive of the same name is refused", error and error["type"] == "error"
+                  and "already" in error["text"], error)
+            error = connect("drive", "Bad Name")
+            check("a name that is not one is refused", error and error["type"] == "error" and "name" in error["text"], error)
+            error = connect("drive", "spaced", secret="two words")
+            check("a secret that is not one line is refused", error and error["type"] == "error", error)
+
+            sent = connect("onedrive", "work")
+            state = urllib.parse.parse_qs(urllib.parse.urlparse(sent["url"]).query)["state"][0] if sent and sent.get("url") else ""
+            # Arriving under another provider's address does not count.
+            status, wrong = come_back("dropbox", state)
+            check("a state is only good for its own provider", wrong and "did not start" in wrong["text"], wrong)
+            sent = connect("onedrive", "work")
+            state = urllib.parse.parse_qs(urllib.parse.urlparse(sent["url"]).query)["state"][0] if sent and sent.get("url") else ""
+            status, said = come_back("onedrive", state)
+            text = open(conf).read()
+            check("OneDrive's drive id comes from Graph with the new token", said and "connected as work" in said["text"]
+                  and "drive_id = b!drive42" in text and "drive_type = personal" in text
+                  and {"graph": "/me/drive", "auth": "Bearer access-1"} in asked, (said, asked))
+
+            status, body, _ = request(port, "GET", "/api/files?path=&place=cloud/photos", cookie=ws.cookie)
+            check("Files does not open a drive that is not mounted", status == 409 and "not mounted" in body["error"], (status, body))
+            status, body, _ = request(port, "GET", "/api/files?path=&place=cloud/nobody", cookie=ws.cookie)
+            check("Files does not open a drive that is not connected", status == 404, status)
+            tunneled = os.path.join(base, "photos")
+            os.makedirs(tunneled)
+            if subprocess.run(["mount", "-t", "tmpfs", "tmpfs", tunneled], capture_output=True).returncode == 0:
+                with open(os.path.join(tunneled, "in-the-cloud.txt"), "w") as f:
+                    f.write("far away")
+                status, body, _ = request(port, "GET", "/api/files?path=&place=cloud/photos", cookie=ws.cookie)
+                names = [e["name"] for e in body.get("entries", [])] if isinstance(body, dict) else body
+                check("Files opens a mounted drive as its own root", status == 200 and names == ["in-the-cloud.txt"], (status, body))
+                status, body, _ = request(port, "GET", "/api/files/raw?path=../../files&place=cloud/photos", cookie=ws.cookie)
+                check("a drive's root cannot be left", status >= 400, status)
+            else:
+                tunneled = None
+                print("skip  a mounted drive in Files: mounting needs root")
+
+            del seen[:]
+            ws.send({"type": "remove_cloud", "name": "photos"})
+            gone = ws.wait(lambda m: m["type"] in ("cloud", "error") and all(d["name"] != "photos" for d in m.get("drives", [])))
+            check("removing a drive unmounts it and forgets its login",
+                  gone and [d["name"] for d in gone["drives"]] == ["work"] and "[photos]" not in open(conf).read()
+                  and "[work]" in open(conf).read() and seen == [{"op": "cloud_mount", "name": "photos", "mount": False}],
+                  (gone, seen))
+
+            os.unlink(rclone)
+            if shutil.which("rclone", path=env["PATH"]):
+                print("skip  a missing rclone: this machine has one")
+            else:
+                error = connect("drive", "later")
+                check("without rclone, connecting names the packages", error and error["type"] == "error"
+                      and "rclone and fuse3" in error["text"], error)
+            ws.sock.close()
+        finally:
+            if tunneled:
+                subprocess.run(["umount", tunneled])
+            provider.shutdown()
+            listener.close()
+            server.terminate()
+            server.wait()
+            log.close()
+            if failed:
+                print(open(os.path.join(tmp, "hearthd.log")).read()[-3000:])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -1353,6 +1529,7 @@ def main():
     shares(args.hearthd)
     accounts(args.hearthd)
     self_update(args.hearthd)
+    cloud(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -1400,7 +1577,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 10
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 11
           and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------

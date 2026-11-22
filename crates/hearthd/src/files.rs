@@ -41,16 +41,40 @@ fn fail(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
+/// Which root a request is in: the shared folder, or a cloud drive
+/// (`?place=cloud/<name>`).
+#[derive(Default, Deserialize)]
+pub struct Place {
+    #[serde(default)]
+    place: String,
+}
+
 /// The root folder, after checking the feature is on and the caller is
-/// logged in from our own page.
-fn root<'a>(shared: &'a Shared, headers: &HeaderMap) -> Result<&'a Path, Response> {
+/// logged in from our own page. A cloud drive is a root of its own, there
+/// while it is connected and mounted.
+fn root(shared: &Shared, headers: &HeaderMap, at: &Place) -> Result<PathBuf, Response> {
     shared.auth.guard(headers)?;
-    shared.config.files.as_deref().ok_or_else(|| {
+    let files = shared.config.files.clone().ok_or_else(|| {
         fail(
             StatusCode::FORBIDDEN,
             "The file browser is off. Start hearthd with --files DIR to enable it.",
         )
-    })
+    })?;
+    if at.place.is_empty() {
+        return Ok(files);
+    }
+    let name = at.place.strip_prefix("cloud/").unwrap_or_default();
+    crate::cloud::folder(shared, name)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "There is no such cloud drive."))?;
+    let drive = crate::cloud::mounted_folder(shared, name);
+    // A mount whose remote went away fails to read: say so too.
+    match drive.and_then(|d| d.canonicalize().ok()) {
+        Some(real) if real.is_dir() && std::fs::read_dir(&real).is_ok() => Ok(real),
+        _ => Err(fail(
+            StatusCode::CONFLICT,
+            "That cloud drive is not mounted. Mount it on the Storage page.",
+        )),
+    }
 }
 
 /// Turns a path the browser sent into a real one inside `root`. With
@@ -93,7 +117,7 @@ fn resolve(root: &Path, relative: &str, must_exist: bool) -> Result<PathBuf, Str
 /// part is the link itself, not where it leads. Renaming, copying, or
 /// deleting a link then acts on the link.
 fn resolve_entry(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let path = resolve(root, relative, false).or_else(|e| {
+    let path = resolve(&root, relative, false).or_else(|e| {
         // The root itself has no name to keep.
         if relative.trim_matches('/').is_empty() {
             Ok(root.to_owned())
@@ -171,13 +195,14 @@ struct Entry {
 pub async fn list(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Query(query): Query<PathQuery>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    let dir = match resolve(root, &query.path, true) {
+    let dir = match resolve(&root, &query.path, true) {
         Ok(dir) => dir,
         Err(message) => return fail(StatusCode::BAD_REQUEST, message),
     };
@@ -211,7 +236,7 @@ pub async fn list(
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Json(json!({
-        "path": shown(root, &dir),
+        "path": shown(&root, &dir),
         "root": root.display().to_string(),
         "entries": entries,
     }))
@@ -221,13 +246,14 @@ pub async fn list(
 pub async fn download(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Query(query): Query<PathQuery>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    match resolve(root, &query.path, true) {
+    match resolve(&root, &query.path, true) {
         Ok(path) => send_file(&path).await,
         Err(message) => fail(StatusCode::BAD_REQUEST, message),
     }
@@ -272,14 +298,15 @@ fn download_response(file: tokio::fs::File, length: u64, kind: &str, name: &str)
 pub async fn upload(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Query(query): Query<PathQuery>,
     body: Body,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    match resolve(root, &query.path, false) {
+    match resolve(&root, &query.path, false) {
         Ok(path) => save_new(&path, body).await,
         Err(message) => fail(StatusCode::BAD_REQUEST, message),
     }
@@ -381,9 +408,10 @@ pub struct Selection {
 pub async fn act(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Json(action): Json<Action>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root.to_owned(),
         Err(refusal) => return refusal,
     };
@@ -407,7 +435,7 @@ pub async fn act(
 fn apply(root: &Path, action: Action, gone: &mut Vec<String>) -> Result<(), String> {
     match action {
         Action::Mkdir { path } => {
-            let path = resolve(root, &path, false)?;
+            let path = resolve(&root, &path, false)?;
             std::fs::create_dir(&path).map_err(|e| format!("The folder was not created: {e}"))
         }
         Action::Rename { what, to } => each(root, what, Some(&to), gone, |from, to| {
@@ -441,7 +469,7 @@ fn each(
         return Err("Send either path or paths, not both.".into());
     }
     let into = match (to, one) {
-        (Some(to), false) => Some(resolve(root, to, true)?),
+        (Some(to), false) => Some(resolve(&root, to, true)?),
         _ => None,
     };
     if into.as_ref().is_some_and(|dir| !dir.is_dir()) {
@@ -455,11 +483,11 @@ fn each(
             }
             let target = match (&into, to) {
                 (Some(dir), _) => dir.join(from.file_name().unwrap_or_default()),
-                (None, Some(to)) => resolve(root, to, false)?,
+                (None, Some(to)) => resolve(&root, to, false)?,
                 (None, None) => PathBuf::new(),
             };
             work(&from, &target)?;
-            done.push(shown(root, &from));
+            done.push(shown(&root, &from));
             Ok(())
         });
         if let Err(message) = result {
@@ -494,13 +522,14 @@ fn capitalize(text: &str) -> String {
 pub async fn read_text(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Query(query): Query<PathQuery>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    let path = match resolve(root, &query.path, true) {
+    let path = match resolve(&root, &query.path, true) {
         Ok(path) => path,
         Err(message) => return fail(StatusCode::BAD_REQUEST, message),
     };
@@ -540,14 +569,15 @@ pub struct Text {
 pub async fn write_text(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Query(query): Query<PathQuery>,
     Json(body): Json<Text>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    let path = match resolve(root, &query.path, false) {
+    let path = match resolve(&root, &query.path, false) {
         Ok(path) => path,
         Err(message) => return fail(StatusCode::BAD_REQUEST, message),
     };
@@ -604,13 +634,14 @@ pub async fn write_text(
 pub async fn size(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Query(query): Query<PathQuery>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    let path = match resolve(root, &query.path, true) {
+    let path = match resolve(&root, &query.path, true) {
         Ok(path) => path,
         Err(message) => return fail(StatusCode::BAD_REQUEST, message),
     };
@@ -630,9 +661,10 @@ pub struct SearchQuery {
 pub async fn search(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Query(query): Query<SearchQuery>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root.to_owned(),
         Err(refusal) => return refusal,
     };
@@ -680,9 +712,10 @@ pub struct ArchiveForm {
 pub async fn archive(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    Query(at): Query<Place>,
     Form(form): Form<ArchiveForm>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &at) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
@@ -692,12 +725,14 @@ pub async fn archive(
     if paths.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "Nothing was selected.");
     }
-    let resolved: Result<Vec<PathBuf>, String> =
-        paths.iter().map(|path| resolve(root, path, true)).collect();
+    let resolved: Result<Vec<PathBuf>, String> = paths
+        .iter()
+        .map(|path| resolve(&root, path, true))
+        .collect();
     match resolved {
         Ok(resolved) => {
             let name = match resolved.as_slice() {
-                [one] if one != root => format!("{}.zip", header_name(one)),
+                [one] if *one != root => format!("{}.zip", header_name(one)),
                 _ => "files.zip".to_owned(),
             };
             send_zip(resolved, &name).await
@@ -781,11 +816,11 @@ pub async fn create_share(
     headers: HeaderMap,
     Json(request): Json<NewShare>,
 ) -> Response {
-    let root = match root(&shared, &headers) {
+    let root = match root(&shared, &headers, &Place::default()) {
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    let path = match resolve(root, &request.path, true) {
+    let path = match resolve(&root, &request.path, true) {
         Ok(path) => path,
         Err(message) => return fail(StatusCode::BAD_REQUEST, message),
     };
@@ -804,7 +839,7 @@ pub async fn create_share(
     }
     let token = new_token();
     let expires = now() + days * 86_400;
-    let relative = shown(root, &path);
+    let relative = shown(&root, &path);
     let Some(id) = shared
         .db
         .add_share(&hash_token(&token), &relative, expires, request.write)
@@ -819,7 +854,7 @@ pub async fn create_share(
 }
 
 pub async fn list_shares(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = root(&shared, &headers) {
+    if let Err(refusal) = root(&shared, &headers, &Place::default()) {
         return refusal;
     }
     let shares: Vec<ShareInfo> = shared
@@ -841,7 +876,7 @@ pub async fn revoke_share(
     headers: HeaderMap,
     Query(query): Query<ShareId>,
 ) -> Response {
-    if let Err(refusal) = root(&shared, &headers) {
+    if let Err(refusal) = root(&shared, &headers, &Place::default()) {
         return refusal;
     }
     if shared.db.remove_share(query.id) {
@@ -879,7 +914,7 @@ pub async fn open_share(
         return gone();
     };
     // The path is checked again: a link swapped in since must not lead out.
-    let Ok(path) = resolve(root, &share.path, true) else {
+    let Ok(path) = resolve(&root, &share.path, true) else {
         return gone();
     };
     let mut reply = match method {

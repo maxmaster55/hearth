@@ -34,7 +34,7 @@ BIN=/usr/local/bin
 UNITS=/etc/systemd/system
 CONF=/etc/hearth/helper.conf
 # What the disk and share pages run. smartmontools reads disk health.
-PACKAGES="curl ca-certificates tar smartmontools samba cifs-utils udevil mergerfs ntfs-3g"
+PACKAGES="curl ca-certificates tar smartmontools samba cifs-utils udevil mergerfs ntfs-3g rclone fuse3"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
@@ -305,6 +305,7 @@ else
 fi
 install -m 0644 "$release/hearth-priv.socket" "$UNITS/hearth-priv.socket"
 install -m 0644 "$release/hearth-priv@.service" "$UNITS/hearth-priv@.service"
+install -m 0644 "$release/rclone@.service" "$UNITS/rclone@.service"
 systemctl daemon-reload
 systemctl enable --now hearth-priv.socket
 systemctl enable hearthd.service

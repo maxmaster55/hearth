@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -521,6 +521,26 @@ pub enum ServerMsg {
     },
     /// Whether a newer Hearth is out, and whether it can be installed here.
     HearthRelease(HearthRelease),
+    /// The cloud drives, and whether rclone is installed to mount them.
+    Cloud {
+        rclone: bool,
+        drives: Vec<CloudDrive>,
+    },
+    /// Where to send the browser to sign in to a cloud drive's provider.
+    CloudAuthorize {
+        url: String,
+    },
+}
+
+/// A Dropbox, Google Drive or OneDrive account, mounted by rclone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDrive {
+    pub name: String,
+    /// `dropbox`, `drive` or `onedrive`, rclone's names for them.
+    pub provider: String,
+    /// Where it is mounted, when it is.
+    pub path: String,
+    pub mounted: bool,
 }
 
 /// Hearth's own updates, from this repository's GitHub releases.
@@ -714,6 +734,27 @@ pub enum ClientMsg {
     CheckHearth,
     /// Install the downloaded Hearth and restart into it.
     UpdateHearth,
+    /// The cloud drives. Answered with `Cloud`.
+    Cloud,
+    /// Start signing in to a provider; answered with `CloudAuthorize`.
+    /// The client id and secret are the admin's own app's, kept only in
+    /// rclone's config. `origin` is the page's, for the return address.
+    ConnectCloud {
+        provider: String,
+        name: String,
+        client_id: String,
+        client_secret: String,
+        origin: String,
+    },
+    /// Mount or unmount a connected drive.
+    MountCloud {
+        name: String,
+        mount: bool,
+    },
+    /// Unmount a drive and forget its login.
+    RemoveCloud {
+        name: String,
+    },
 }
 
 #[cfg(test)]

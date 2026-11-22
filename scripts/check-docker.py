@@ -430,7 +430,7 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
     if ws.status != 101:
         return
     hello = ws.of("hello")
-    base.check("hello is a real engine, not demo mode", hello and hello["demo"] is False and hello["version"] == 10, hello)
+    base.check("hello is a real engine, not demo mode", hello and hello["demo"] is False and hello["version"] == 11, hello)
 
     ws.send({"type": "store"})
     store = ws.of("store")
