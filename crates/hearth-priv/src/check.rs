@@ -80,6 +80,16 @@ pub enum Request {
     RestartUnit {
         unit: String,
     },
+    /// Makes sure a person has an account Samba can use: creates it, in
+    /// the share group and unable to log in, when there is none.
+    AddPerson {
+        username: String,
+    },
+    /// Takes a person's Samba password and account away, when Hearth made
+    /// the account. Anyone else's account, and its Samba password, stay.
+    RemovePerson {
+        username: String,
+    },
     /// Turns USB auto-mount on or off: devmon, from the udevil package,
     /// running as `hearth` (what CasaOS's installer sets up).
     UsbAutomount {
@@ -122,6 +132,10 @@ pub enum Program {
     MkfsExt4,
     Systemctl,
     Udevadm,
+    Groupadd,
+    Useradd,
+    Userdel,
+    Passwd,
 }
 
 impl Program {
@@ -134,6 +148,10 @@ impl Program {
             Program::MkfsExt4 => "mkfs.ext4",
             Program::Systemctl => "systemctl",
             Program::Udevadm => "udevadm",
+            Program::Groupadd => "groupadd",
+            Program::Useradd => "useradd",
+            Program::Userdel => "userdel",
+            Program::Passwd => "passwd",
         }
     }
 }
@@ -256,6 +274,11 @@ pub struct Machine {
     pub root_only: fn(&Path) -> bool,
     /// Whether `udevil` and `devmon` are installed.
     pub usb_tools: bool,
+    /// Every account in `/etc/passwd`, and those Hearth made.
+    pub accounts: Vec<String>,
+    pub made: Vec<String>,
+    /// The accounts Samba has a password for (`pdbedit -L`).
+    pub samba_users: Vec<String>,
 }
 
 /// One block device from lsblk.
@@ -363,13 +386,9 @@ fn plain(what: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A user name Samba and rclone units may carry.
+/// A user name Samba and rclone units may carry (kit's rule).
 fn username(value: &str) -> Result<(), String> {
-    let mut chars = value.chars();
-    let ok = value.len() <= 31
-        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-    if ok {
+    if places::account_name(value) {
         Ok(())
     } else {
         Err(format!("{value:?} is not a user name Hearth allows"))
@@ -971,6 +990,53 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             }
             vec![run(Program::Systemctl, vec!["restart", "--", &unit])]
         }
+        Request::AddPerson { username: name } => {
+            username(&name)?;
+            if machine.users.contains(&name) {
+                // Already one of the people Samba serves.
+                Vec::new()
+            } else if machine.accounts.contains(&name) {
+                return Err(format!(
+                    "An account named {name} already exists and is not in the {} group, so Hearth does not take it over. Add it to the group by hand to share with it.",
+                    places::SHARE_GROUP
+                ));
+            } else {
+                vec![
+                    run(Program::Groupadd, vec!["-f", places::SHARE_GROUP]),
+                    // A uid of 1000 and up, like any person's: the helper
+                    // never touches a system account.
+                    run(
+                        Program::Useradd,
+                        vec![
+                            "--no-create-home",
+                            "--home-dir",
+                            places::ACCOUNT_HOME,
+                            "--shell",
+                            places::ACCOUNT_SHELL,
+                            "--comment",
+                            places::ACCOUNT_MARK,
+                            "--groups",
+                            places::SHARE_GROUP,
+                            "--",
+                            &name,
+                        ],
+                    ),
+                    // No password to log in with, over SSH or anywhere.
+                    run(Program::Passwd, vec!["-l", "--", &name]),
+                ]
+            }
+        }
+        Request::RemovePerson { username: name } => {
+            person(machine, &name)?;
+            let mut steps = Vec::new();
+            if machine.made.contains(&name) {
+                if machine.samba_users.contains(&name) {
+                    steps.push(run(Program::Smbpasswd, vec!["-x", &name]));
+                }
+                steps.push(run(Program::Userdel, vec!["--", &name]));
+            }
+            steps
+        }
         Request::UsbAutomount { enable } => {
             if !machine.usb_tools {
                 return Err(
@@ -1019,9 +1085,12 @@ mod tests {
             own_units: vec!["mnt-hearth-pool.mount".into()],
             foreign_units: vec!["mnt-admin.mount".into()],
             pools: vec![("mnt-hearth-pool.mount".into(), vec!["/tmp/pooled".into()])],
-            users: vec!["alex".into()],
+            users: vec!["alex".into(), "kim".into()],
             root_only: |path| !path.starts_with("/tmp/open"),
             usb_tools: true,
+            accounts: vec!["root".into(), "alex".into(), "bin".into(), "kim".into()],
+            made: vec!["alex".into()],
+            samba_users: vec!["alex".into(), "kim".into()],
         }
     }
 
@@ -1354,6 +1423,38 @@ mod tests {
         assert!(ask(json!({ "op": "mount", "source": "/dev/sdb1", "target": usb, "fstype": "ext4", "username": "a" })).is_err());
         let _ = std::fs::remove_dir(&target);
         let _ = std::fs::remove_dir(&usb);
+    }
+
+    #[test]
+    fn people_are_added_and_removed_only_as_hearth_made_them() {
+        let steps = ask(json!({ "op": "add_person", "username": "dana" })).unwrap();
+        let described: Vec<String> = steps.iter().map(Step::describe).collect();
+        assert_eq!(
+            described,
+            [
+                "run groupadd -f hearth-share",
+                "run useradd --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment Hearth account --groups hearth-share -- dana",
+                "run passwd -l -- dana",
+            ]
+        );
+        // Someone already served needs nothing; an account outside the
+        // group, or root, is never taken over.
+        assert!(ask(json!({ "op": "add_person", "username": "alex" }))
+            .unwrap()
+            .is_empty());
+        assert!(ask(json!({ "op": "add_person", "username": "bin" })).is_err());
+        assert!(ask(json!({ "op": "add_person", "username": "root" })).is_err());
+        assert!(ask(json!({ "op": "add_person", "username": "-o" })).is_err());
+        let steps = ask(json!({ "op": "remove_person", "username": "alex" })).unwrap();
+        let described: Vec<String> = steps.iter().map(Step::describe).collect();
+        assert_eq!(described, ["run smbpasswd -x alex", "run userdel -- alex"]);
+        // kim's account was there before Hearth: it and its Samba
+        // password stay.
+        assert!(ask(json!({ "op": "remove_person", "username": "kim" }))
+            .unwrap()
+            .is_empty());
+        assert!(ask(json!({ "op": "remove_person", "username": "root" })).is_err());
+        assert!(ask(json!({ "op": "remove_person", "username": "bin" })).is_err());
     }
 
     #[test]

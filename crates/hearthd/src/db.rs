@@ -74,6 +74,10 @@ pub const MIGRATIONS: &[&str] = &[
         credentials TEXT NOT NULL
     ) WITHOUT ROWID;
 ",
+    "
+    CREATE TABLE users (name TEXT PRIMARY KEY, hash TEXT NOT NULL) WITHOUT ROWID;
+    ALTER TABLE sessions ADD COLUMN user TEXT;
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -158,6 +162,27 @@ pub trait Store {
     fn remotes(&self) -> Vec<Remote>;
     fn add_remote(&self, remote: &Remote) -> bool;
     fn remove_remote(&self, target: &str) -> bool;
+    /// The people who can log in, by name.
+    fn users(&self) -> Vec<String>;
+    fn user_hash(&self, name: &str) -> Option<String>;
+    /// Adds a person. False when the name is taken or the write failed.
+    fn add_user(&self, name: &str, hash: &str) -> bool;
+    /// Replaces a person's hash. False when there is no such person.
+    fn set_user_hash(&self, name: &str, hash: &str) -> bool;
+    /// Removes a person, their sessions and their Samba mark.
+    fn remove_user(&self, name: &str) -> bool;
+    /// Gives a session to a person. False when the person is gone.
+    fn bind_session(&self, token_hash: &str, name: &str) -> bool;
+    /// The person a session belongs to, while they still exist.
+    fn session_user(&self, token_hash: &str) -> Option<String>;
+    /// Logs out a person's devices but the one holding `keep`.
+    fn drop_user_sessions_except(&self, name: &str, keep: &str);
+    /// Gives sessions that belong to nobody to the only person, if there is
+    /// one: those from before names existed.
+    fn claim_old_sessions(&self);
+    /// Makes the one password from before names existed the person `name`'s,
+    /// in one step, so a crash cannot lose it.
+    fn adopt_legacy_hash(&self, name: &str);
 }
 
 fn share_row(row: &rusqlite::Row) -> rusqlite::Result<Share> {
@@ -426,6 +451,115 @@ impl Store for Db {
         })
         .is_some_and(|n| n > 0)
     }
+
+    // ---- People
+
+    fn users(&self) -> Vec<String> {
+        self.run("read users", |c| {
+            let mut statement = c.prepare("SELECT name FROM users ORDER BY name")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn user_hash(&self, name: &str) -> Option<String> {
+        self.run("read user", |c| {
+            c.query_row("SELECT hash FROM users WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()
+        })
+        .flatten()
+    }
+
+    fn add_user(&self, name: &str, hash: &str) -> bool {
+        self.run("add user", |c| {
+            c.execute(
+                "INSERT INTO users (name, hash) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                [name, hash],
+            )
+        })
+        .is_some_and(|n| n > 0)
+    }
+
+    fn set_user_hash(&self, name: &str, hash: &str) -> bool {
+        self.run("write user", |c| {
+            c.execute("UPDATE users SET hash = ?2 WHERE name = ?1", [name, hash])
+        })
+        .is_some_and(|n| n > 0)
+    }
+
+    fn remove_user(&self, name: &str) -> bool {
+        self.run("remove user", |c| {
+            let tx = c.unchecked_transaction()?;
+            let gone = tx.execute("DELETE FROM users WHERE name = ?1", [name])?;
+            tx.execute("DELETE FROM sessions WHERE user = ?1", [name])?;
+            tx.execute("DELETE FROM samba_users WHERE name = ?1", [name])?;
+            tx.commit()?;
+            Ok(gone)
+        })
+        .is_some_and(|n| n > 0)
+    }
+
+    fn bind_session(&self, token_hash: &str, name: &str) -> bool {
+        // One statement, so a person removed meanwhile gets no session.
+        self.run("bind session", |c| {
+            c.execute(
+                "UPDATE sessions SET user = ?2 WHERE token_hash = ?1
+                 AND EXISTS (SELECT 1 FROM users WHERE name = ?2)",
+                [token_hash, name],
+            )
+        })
+        .is_some_and(|n| n > 0)
+    }
+
+    fn session_user(&self, token_hash: &str) -> Option<String> {
+        self.run("read session user", |c| {
+            c.query_row(
+                "SELECT users.name FROM sessions JOIN users ON users.name = sessions.user
+                 WHERE sessions.token_hash = ?1",
+                [token_hash],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .flatten()
+    }
+
+    fn drop_user_sessions_except(&self, name: &str, keep: &str) {
+        self.run("drop user sessions", |c| {
+            c.execute(
+                "DELETE FROM sessions WHERE user = ?1 AND token_hash != ?2",
+                [name, keep],
+            )
+        });
+    }
+
+    fn adopt_legacy_hash(&self, name: &str) {
+        self.run("adopt the old password", |c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO users (name, hash) SELECT ?1, value FROM meta WHERE key = ?2",
+                [name, hearth_kit::auth::LEGACY_HASH_KEY],
+            )?;
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                [hearth_kit::auth::LEGACY_HASH_KEY],
+            )?;
+            tx.commit()
+        });
+    }
+
+    fn claim_old_sessions(&self) {
+        self.run("claim sessions", |c| {
+            c.execute(
+                "UPDATE sessions SET user = (SELECT name FROM users)
+                 WHERE user IS NULL AND (SELECT COUNT(*) FROM users) = 1",
+                [],
+            )
+        });
+    }
 }
 
 #[cfg(test)]
@@ -544,5 +678,31 @@ mod tests {
         assert!(db.add_remote(&remote) && !db.add_remote(&remote));
         assert_eq!(db.remotes(), [remote.clone()]);
         assert!(db.remove_remote(&remote.target) && db.remotes().is_empty());
+    }
+
+    #[test]
+    fn people_own_their_sessions() {
+        let db = Db::in_memory(MIGRATIONS);
+        db.add_session("old", 4_000_000_000, 0);
+        assert!(db.add_user("alice", "h1"));
+        db.claim_old_sessions();
+        assert_eq!(db.session_user("old").as_deref(), Some("alice"));
+        assert!(db.add_user("bob", "h2") && !db.add_user("alice", "h3"));
+        assert!(db.set_user_hash("alice", "h3") && !db.set_user_hash("carol", "h4"));
+        assert_eq!(db.users(), ["alice", "bob"]);
+        assert_eq!(db.user_hash("alice").as_deref(), Some("h3"));
+        for (token, user) in [("a2", "alice"), ("b1", "bob")] {
+            db.add_session(token, 4_000_000_000, 0);
+            assert!(db.bind_session(token, user));
+        }
+        db.add_session("c1", 4_000_000_000, 0);
+        assert!(!db.bind_session("c1", "carol"), "nobody named carol");
+        db.drop_user_sessions_except("alice", "a2");
+        assert!(!db.session_is_live("old", 1) && db.session_is_live("a2", 1));
+        assert!(db.session_is_live("b1", 1), "bob stays logged in");
+        db.add_samba_user("bob");
+        assert!(db.remove_user("bob") && !db.remove_user("bob"));
+        assert!(!db.session_is_live("b1", 1) && db.samba_users().is_empty());
+        assert_eq!(db.users(), ["alice"]);
     }
 }

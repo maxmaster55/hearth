@@ -18,6 +18,7 @@
     <h1 id="gate-title">Welcome back.</h1>
     <p id="gate-text"></p>
     <label class="field" id="gate-code-field" hidden>Setup code<input id="gate-code" inputmode="numeric" autocomplete="off" maxlength="6"></label>
+    <label class="field">Name<input id="gate-name" type="text" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
     <label class="field">Password<input id="gate-password" type="password" autocomplete="current-password"></label>
     <p class="gate-error" id="gate-error" role="alert" hidden></p>
     <button class="primary" id="gate-submit" type="submit">Log in</button>
@@ -287,7 +288,12 @@
       <div class="actions"><button class="more" id="check-updates" type="button">Check now</button></div>
     </section>
     <section class="panel" data-enter>
-      <h2>Password</h2>
+      <div class="panel-head"><h2>People</h2><button class="more" id="account-add" type="button">Add a person</button></div>
+      <p id="accounts-text"></p>
+      <div class="devices" id="accounts"></div>
+    </section>
+    <section class="panel" data-enter>
+      <h2>Your password</h2>
       <form class="form" id="password-form">
         <label class="field">Current password<input id="password-current" type="password" autocomplete="current-password"></label>
         <label class="field">New password<input id="password-new" type="password" autocomplete="new-password"></label>

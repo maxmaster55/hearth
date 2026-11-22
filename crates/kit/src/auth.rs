@@ -1,10 +1,13 @@
-//! Login: one admin password and sessions that survive a restart.
+//! Login: passwords and sessions that survive a restart.
 //!
-//! The password is stored as an Argon2 hash. A session is a random token in
-//! an HttpOnly cookie; only its SHA-256 is stored, so the database alone
-//! cannot be used to log in.
+//! Who may log in is an app's [`Accounts`]: Beacon has one admin password
+//! ([`OneHash`]), Hearth has named people. Passwords are stored as Argon2
+//! hashes. A session is a random token in an HttpOnly cookie; only its
+//! SHA-256 is stored, so the database alone cannot be used to log in.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,14 +34,110 @@ const MAX_FAILURES: u32 = 5;
 const LOCKOUT: Duration = Duration::from_secs(60);
 const HASH_KEY: &str = "password_hash";
 
+/// Work that runs after a password is stored, such as setting the same
+/// password elsewhere. An error puts the old one back.
+pub type Follow = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// Who may log in.
+pub trait Accounts: Send + Sync {
+    /// Whether people log in with a name, which changes what the login
+    /// says about a wrong password.
+    fn named(&self) -> bool {
+        false
+    }
+    fn has_any(&self) -> bool;
+    /// The account `name` names, and its hash. An empty name means the
+    /// only account, when there is just one.
+    fn find(&self, name: &str) -> Option<(String, String)>;
+    /// Creates the account `name` with `hash`; an empty name is the app's
+    /// default for the first. Returns the account's name.
+    fn create(&self, name: &str, hash: &str) -> Result<String, String>;
+    /// Replaces an existing account's hash. False when the account is gone,
+    /// so a password change never brings back a removed person.
+    fn replace(&self, name: &str, hash: &str) -> bool;
+    /// Removes an account that was just created, when what follows failed.
+    fn forget(&self, _name: &str) {}
+    /// Records which account a new session belongs to. False when the
+    /// account went away meanwhile; the session is then dropped.
+    fn bind_session(&self, _token_hash: &str, _name: &str) -> bool {
+        true
+    }
+    /// The account a live session belongs to. None ends the session, as
+    /// when its person was removed.
+    fn session_account(&self, _token_hash: &str) -> Option<String> {
+        Some(String::new())
+    }
+    /// Logs out the account's other devices.
+    fn end_other_sessions(&self, keep: &str, name: &str);
+    /// Runs after a password is stored; an error puts the old hash back.
+    fn password_set(&self, _name: String, _password: String) -> Follow {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// One admin password, kept in the settings table.
+pub struct OneHash(pub Arc<Db>);
+
+impl Accounts for OneHash {
+    fn has_any(&self) -> bool {
+        self.0.get(HASH_KEY).is_some()
+    }
+
+    fn find(&self, _name: &str) -> Option<(String, String)> {
+        self.0.get(HASH_KEY).map(|hash| (String::new(), hash))
+    }
+
+    fn create(&self, name: &str, hash: &str) -> Result<String, String> {
+        if self.replace(name, hash) {
+            Ok(String::new())
+        } else {
+            Err("the database could not be written".into())
+        }
+    }
+
+    fn replace(&self, _name: &str, hash: &str) -> bool {
+        self.0.set(HASH_KEY, hash)
+    }
+
+    fn end_other_sessions(&self, keep: &str, _name: &str) {
+        self.0.drop_other_sessions(keep);
+    }
+}
+
+/// The Argon2 hash of a password, to store.
+pub fn hash_password(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|e| format!("cannot hash the password: {e}"))
+}
+
+/// Whether `password` is the one `hash` was made from.
+pub fn verify_hash(password: &str, hash: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|parsed| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok()
+    })
+}
+
+/// The legacy single-password setting, for an app that moves it into its
+/// own accounts.
+pub const LEGACY_HASH_KEY: &str = HASH_KEY;
+
 pub struct Auth {
     db: Arc<Db>,
+    accounts: Arc<dyn Accounts>,
     /// Cookies are shared by every port of a host, so each app names its own.
     cookie: &'static str,
     /// Proves that whoever sets the first password can read the server's
     /// console. Not needed from the machine itself.
     setup_code: String,
     failures: Mutex<(u32, Instant)>,
+    /// Checked against for a name nobody has, so it takes as long as a
+    /// wrong password.
+    decoy: String,
 }
 
 /// A new secret: 32 random bytes, as hex. Store only its `hash_token`.
@@ -58,17 +157,25 @@ pub fn hash_token(token: &str) -> String {
 }
 
 impl Auth {
+    /// One admin password.
     pub fn new(db: Arc<Db>, cookie: &'static str) -> Auth {
+        let accounts = Arc::new(OneHash(db.clone()));
+        Auth::with_accounts(db, cookie, accounts)
+    }
+
+    pub fn with_accounts(db: Arc<Db>, cookie: &'static str, accounts: Arc<dyn Accounts>) -> Auth {
         Auth {
             db,
+            accounts,
             cookie,
             setup_code: format!("{:06}", OsRng.next_u32() % 1_000_000),
             failures: Mutex::new((0, Instant::now())),
+            decoy: hash_password("decoy").expect("Argon2 hashes with the default parameters"),
         }
     }
 
     pub fn has_password(&self) -> bool {
-        self.db.get(HASH_KEY).is_some()
+        self.accounts.has_any()
     }
 
     pub fn setup_code(&self) -> &str {
@@ -78,46 +185,60 @@ impl Auth {
     /// Takes over a hash written by a version that kept it in a JSON file.
     pub fn import_hash(&self, hash: &str) {
         if !self.has_password() && PasswordHash::new(hash).is_ok() {
-            self.db.set(HASH_KEY, hash);
+            let _ = self.accounts.create("", hash);
         }
     }
 
-    fn set_password(&self, password: &str) -> Result<(), String> {
-        let salt = SaltString::generate(&mut OsRng);
-        let hash = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .map_err(|e| format!("cannot hash the password: {e}"))?
-            .to_string();
-        if self.db.set(HASH_KEY, &hash) {
-            Ok(())
-        } else {
-            Err("the database could not be written".into())
+
+    /// The account `name` and `password` log in to. An unknown name costs
+    /// the same time as a wrong password, so names cannot be guessed by it.
+    fn verify(&self, name: &str, password: &str) -> Option<String> {
+        match self.accounts.find(name) {
+            Some((account, hash)) => verify_hash(password, &hash).then_some(account),
+            None => {
+                verify_hash(password, &self.decoy);
+                None
+            }
         }
     }
 
-    fn verify(&self, password: &str) -> bool {
-        let Some(stored) = self.db.get(HASH_KEY) else {
-            return false;
-        };
-        let Ok(parsed) = PasswordHash::new(&stored) else {
-            return false;
-        };
-        Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok()
-    }
-
-    fn new_session(&self) -> String {
+    /// A session for `account`, or None when the account went away while
+    /// its password was being checked.
+    fn new_session(&self, account: &str) -> Option<String> {
         let token = new_token();
+        let hash = hash_token(&token);
         self.db
-            .add_session(&hash_token(&token), now() + SESSION_LIFE.as_secs(), now());
-        token
+            .add_session(&hash, now() + SESSION_LIFE.as_secs(), now());
+        if self.accounts.bind_session(&hash, account) {
+            Some(token)
+        } else {
+            self.db.drop_session(&hash);
+            None
+        }
+    }
+
+    /// The account whose live session these request headers carry.
+    fn account<'a>(&self, headers: &'a HeaderMap) -> Option<(&'a str, String)> {
+        let token = self.session_cookie(headers)?;
+        let hash = hash_token(token);
+        if !self.db.session_is_live(&hash, now()) {
+            return None;
+        }
+        Some((token, self.accounts.session_account(&hash)?))
     }
 
     /// Whether these request headers carry a live session.
     pub fn is_authed(&self, headers: &HeaderMap) -> bool {
-        self.session_cookie(headers)
-            .is_some_and(|token| self.db.session_is_live(&hash_token(token), now()))
+        self.account(headers).is_some()
+    }
+
+    /// What a login says when the password does not match.
+    fn mismatch(&self) -> &'static str {
+        if self.accounts.named() {
+            "That name and password do not match."
+        } else {
+            "That password is not right."
+        }
     }
 
     /// Seconds left of a lockout, if too many wrong passwords came in.
@@ -137,18 +258,19 @@ impl Auth {
     }
 
     /// Checks a password off the async threads (Argon2 is slow on purpose),
-    /// counting failures toward the lockout.
-    async fn check(self: &Arc<Self>, password: String) -> bool {
+    /// counting failures toward the lockout. Returns the account.
+    async fn check(self: &Arc<Self>, name: String, password: String) -> Option<String> {
         let auth = self.clone();
-        let right = tokio::task::spawn_blocking(move || auth.verify(&password))
+        let account = tokio::task::spawn_blocking(move || auth.verify(&name, &password))
             .await
-            .unwrap_or(false);
-        if right {
+            .ok()
+            .flatten();
+        if account.is_some() {
             *self.failures.lock().unwrap() = (0, Instant::now());
         } else {
             self.note_failure();
         }
-        right
+        account
     }
 
     fn session_cookie<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -220,8 +342,10 @@ fn fail(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-fn logged_in(auth: &Auth, headers: &HeaderMap) -> Response {
-    let token = auth.new_session();
+fn logged_in(auth: &Auth, headers: &HeaderMap, account: &str) -> Response {
+    let Some(token) = auth.new_session(account) else {
+        return fail(StatusCode::UNAUTHORIZED, auth.mismatch());
+    };
     let set = cookie(auth.cookie, &token, SESSION_LIFE.as_secs(), headers);
     ([(SET_COOKIE, set)], Json(json!({ "ok": true }))).into_response()
 }
@@ -244,6 +368,9 @@ async fn session(
 
 #[derive(Deserialize)]
 pub struct SetupBody {
+    /// The first account's name; empty for the app's default.
+    #[serde(default)]
+    name: String,
     password: String,
     #[serde(default)]
     code: String,
@@ -286,17 +413,39 @@ async fn setup(
             format!("Use at least {MIN_PASSWORD} characters."),
         );
     }
-    match store_password(&auth, body.password).await {
-        Ok(()) => logged_in(&auth, &headers),
-        Err(message) => fail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("The password was not saved: {message}"),
-        ),
+    let name = body.name.trim().to_owned();
+    let account = match hash_off_thread(body.password.clone())
+        .await
+        .and_then(|hash| auth.accounts.create(&name, &hash))
+    {
+        Ok(account) => account,
+        // Mostly a name the app does not take.
+        Err(message) => {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                format!("The password was not saved: {message}"),
+            )
+        }
+    };
+    if let Err(message) = auth
+        .accounts
+        .password_set(account.clone(), body.password)
+        .await
+    {
+        auth.accounts.forget(&account);
+        return fail(
+            StatusCode::BAD_GATEWAY,
+            format!("The password was not saved, because {message}"),
+        );
     }
+    logged_in(&auth, &headers, &account)
 }
 
 #[derive(Deserialize)]
 pub struct LoginBody {
+    /// Empty when there is one account.
+    #[serde(default)]
+    name: String,
     password: String,
 }
 
@@ -317,10 +466,18 @@ async fn login(
             format!("Too many wrong passwords. Try again in {seconds} seconds."),
         );
     }
-    if auth.check(body.password).await {
-        logged_in(&auth, &headers)
-    } else {
-        fail(StatusCode::UNAUTHORIZED, "That password is not right.")
+    match auth.check(body.name.trim().to_owned(), body.password).await {
+        Some(account) => logged_in(&auth, &headers, &account),
+        None if auth.accounts.named()
+            && body.name.trim().is_empty()
+            && auth.accounts.find("").is_none() =>
+        {
+            fail(
+                StatusCode::UNAUTHORIZED,
+                "Give your name as well as your password.",
+            )
+        }
+        None => fail(StatusCode::UNAUTHORIZED, auth.mismatch()),
     }
 }
 
@@ -342,10 +499,7 @@ async fn change_password(
             "This request came from another site.",
         );
     }
-    let Some(token) = auth
-        .session_cookie(&headers)
-        .filter(|_| auth.is_authed(&headers))
-    else {
+    let Some((token, name)) = auth.account(&headers) else {
         return fail(StatusCode::UNAUTHORIZED, "Log in first.");
     };
     if let Some(seconds) = auth.locked_for() {
@@ -360,27 +514,45 @@ async fn change_password(
             format!("Use at least {MIN_PASSWORD} characters."),
         );
     }
-    if !auth.check(body.current).await {
+    let Some((account, old)) = auth.accounts.find(&name) else {
+        return fail(StatusCode::UNAUTHORIZED, "Log in first.");
+    };
+    if auth.check(account.clone(), body.current).await.is_none() {
         return fail(
             StatusCode::UNAUTHORIZED,
             "The current password is not right.",
         );
     }
-    match store_password(&auth, body.new).await {
-        Ok(()) => {
-            auth.db.drop_other_sessions(&hash_token(token));
-            Json(json!({ "ok": true })).into_response()
-        }
-        Err(message) => fail(
+    let stored = hash_off_thread(body.new.clone())
+        .await
+        .and_then(|hash| {
+            auth.accounts
+                .replace(&account, &hash)
+                .then_some(())
+                .ok_or_else(|| "the account is gone or the database could not be written".to_owned())
+        });
+    if let Err(message) = stored {
+        return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("The password was not saved: {message}"),
-        ),
+        );
     }
+    // Both change, or neither does.
+    if let Err(message) = auth.accounts.password_set(account.clone(), body.new).await {
+        auth.accounts.replace(&account, &old);
+        return fail(
+            StatusCode::BAD_GATEWAY,
+            format!("Neither password was changed, because {message}"),
+        );
+    }
+    auth.accounts
+        .end_other_sessions(&hash_token(token), &account);
+    Json(json!({ "ok": true })).into_response()
 }
 
-async fn store_password(auth: &Arc<Auth>, password: String) -> Result<(), String> {
-    let auth = auth.clone();
-    tokio::task::spawn_blocking(move || auth.set_password(&password))
+/// Hashes off the async threads, since Argon2 is slow on purpose.
+async fn hash_off_thread(password: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(|_| "the server was interrupted".to_owned())?
 }
@@ -426,10 +598,10 @@ mod tests {
     fn password_round_trip() {
         let auth = auth();
         assert!(!auth.has_password());
-        assert!(!auth.verify("correct horse"));
-        auth.set_password("correct horse").unwrap();
-        assert!(auth.verify("correct horse"));
-        assert!(!auth.verify("correct horsf"));
+        assert!(auth.verify("", "correct horse").is_none());
+        auth.accounts.create("", &hash_password("correct horse").unwrap()).unwrap();
+        assert!(auth.verify("", "correct horse").is_some());
+        assert!(auth.verify("", "correct horsf").is_none());
         // The hash, not the password, is what is stored.
         let stored = auth.db.get(HASH_KEY).unwrap();
         assert!(stored.starts_with("$argon2") && !stored.contains("correct horse"));
@@ -438,19 +610,19 @@ mod tests {
     #[test]
     fn a_legacy_hash_is_imported_once() {
         let old = auth();
-        old.set_password("from the json file").unwrap();
+        old.accounts.create("", &hash_password("from the json file").unwrap()).unwrap();
         let hash = old.db.get(HASH_KEY).unwrap();
         let new = auth();
         new.import_hash("not a hash");
         assert!(!new.has_password());
         new.import_hash(&hash);
-        assert!(new.verify("from the json file"));
+        assert!(new.verify("", "from the json file").is_some());
     }
 
     #[test]
     fn sessions_are_checked_by_cookie_and_stored_hashed() {
         let auth = auth();
-        let token = auth.new_session();
+        let token = auth.new_session("").unwrap();
         assert!(auth.is_authed(&with_cookie(&format!("theme=dark; {COOKIE_NAME}={token}"))));
         assert!(!auth.is_authed(&with_cookie(&format!("{COOKIE_NAME}=not-a-session"))));
         assert!(!auth.is_authed(&with_cookie(&format!("other_{COOKIE_NAME}={token}"))));

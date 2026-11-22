@@ -21,7 +21,7 @@ use hearth_kit::stage::Staged;
 use hearth_proto::{Person, RemoteShare, SambaPassword, Shares, SmbShare};
 use serde_json::{json, Value};
 
-use crate::db::{Remote, Store};
+use crate::db::{Db, Remote, Store};
 use crate::disks::{self, Touched};
 use crate::privileged::ask;
 use crate::Shared;
@@ -93,7 +93,7 @@ fn etc(name: &str) -> String {
     std::fs::read_to_string(dir.join(name)).unwrap_or_default()
 }
 
-fn people() -> Vec<String> {
+pub fn people() -> Vec<String> {
     places::share_people(&etc("group"), &etc("passwd"))
 }
 
@@ -170,14 +170,14 @@ fn samba_ready() -> Result<(), String> {
 /// Sets `user`'s Samba password through the helper, which sends it to
 /// `smbpasswd` on standard input. The one way Hearth sets one: accounts
 /// call it too.
-pub async fn set_samba_password(shared: &Shared, user: &str, password: &str) -> Result<(), String> {
+pub async fn set_samba_password(db: &Db, user: &str, password: &str) -> Result<(), String> {
     if password.is_empty() {
         return Err(format!("Type a password for {user}."));
     }
     ask(json!({ "op": "smbpasswd", "username": user, "password": password }))
         .await
         .map_err(|e| format!("{user}'s Samba password was not set: {e}"))?;
-    shared.db.add_samba_user(user);
+    db.add_samba_user(user);
     Ok(())
 }
 
@@ -327,7 +327,7 @@ pub async fn save(
         if !people.contains(&typed.user) {
             return Err(format!("{} cannot be given a Samba password.", typed.user));
         }
-        set_samba_password(shared, &typed.user, &typed.password)
+        set_samba_password(&shared.db, &typed.user, &typed.password)
             .await
             .map_err(|e| format!("{e} The share was not saved."))?;
     }

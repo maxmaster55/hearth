@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Shares a folder through the real hearth-priv and real Samba, then reads
-it back with smbclient.
+it back with smbclient, and makes and removes a person's account.
 
 This changes the machine: it writes /etc/samba/hearth.conf, adds the
-include line to /etc/samba/smb.conf, creates the account `hearthcheck` in
-the hearth-share group, and starts smbd if it is not running. It undoes all
-of that but the include line, which is harmless. Where the kernel has cifs,
-it also connects to the share as a remote one, through the helper. Run it as root on a test
-machine, with --yes. Without root, Samba, smbclient or --yes it skips.
+include line to /etc/samba/smb.conf, creates the accounts `hearthcheck` and
+`hearthcheck2` in the hearth-share group, and starts smbd if it is not
+running. It undoes all of that but the include line, which is harmless.
+Where the kernel has cifs, it also connects to the share as a remote one,
+through the helper. Run it as root on a test machine, with --yes. Without
+root, Samba, smbclient or --yes it skips.
 
 Build the helper first: cargo build -p hearth-priv.
 """
@@ -17,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
 PRIV = os.path.join(TARGET, "debug", "hearth-priv")
 USER, PASSWORD = "hearthcheck", "check samba 42"
+PERSON = "hearthcheck2"
 FOLDER = "/mnt/hearth/hearth-check"
 failed = False
 
@@ -54,6 +56,26 @@ def remote_share():
     finally:
         helper({"op": "umount", "target": target})
         shutil.rmtree(target, ignore_errors=True)
+
+
+def person_lifecycle():
+    """A Hearth person's account, made and removed by the helper."""
+    name = PERSON
+    reply = helper({"op": "add_person", "username": name})
+    check("the helper makes a person's account", reply.get("ok"), reply)
+    entry = subprocess.run(["getent", "passwd", name], capture_output=True, text=True).stdout.strip().split(":")
+    group = subprocess.run(["getent", "group", "hearth-share"], capture_output=True, text=True).stdout
+    status = subprocess.run(["passwd", "-S", name], capture_output=True, text=True).stdout.split()
+    check("it is a person's account that cannot log in, in hearth-share", len(entry) == 7 and int(entry[2]) >= 1000
+          and entry[4] == "Hearth account" and entry[6] == "/usr/sbin/nologin" and name in group
+          and status[1:2] == ["L"], (entry, group, status))
+    reply = helper({"op": "smbpasswd", "username": name, "password": PASSWORD})
+    check("it takes a Samba password", reply.get("ok"), reply)
+    reply = helper({"op": "remove_person", "username": name})
+    gone = subprocess.run(["getent", "passwd", name], capture_output=True).returncode != 0
+    samba = subprocess.run(["pdbedit", "-L"], capture_output=True, text=True).stdout
+    check("removing the person takes the account and the Samba password away", reply.get("ok") and gone
+          and f"{name}:" not in samba, (reply, samba))
 
 
 def main():
@@ -100,6 +122,7 @@ def main():
                                  capture_output=True, text=True, timeout=60)
             check("a people's share does not let a guest in", "hello.txt" not in out.stdout, out.stdout)
             remote_share()
+        person_lifecycle()
     finally:
         helper({"op": "samba_conf", "shares": []})
         if not started:
@@ -108,6 +131,8 @@ def main():
             subprocess.run(["pkill", "-x", "smbd"])
         subprocess.run(["smbpasswd", "-x", USER], capture_output=True)
         subprocess.run(["userdel", USER], capture_output=True)
+        subprocess.run(["smbpasswd", "-x", PERSON], capture_output=True)
+        subprocess.run(["userdel", PERSON], capture_output=True)
         shutil.rmtree(FOLDER, ignore_errors=True)
     sys.exit(1 if failed else 0)
 

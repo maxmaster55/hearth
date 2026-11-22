@@ -3,6 +3,7 @@
 //! One task samples the machine every second, others poll Docker, and every
 //! browser tab gets its own WebSocket fed from them all.
 
+mod accounts;
 mod adopt;
 mod alerts;
 mod apps;
@@ -593,7 +594,12 @@ async fn main() {
         std::process::exit(import_casaos(&args, root, &stacks, &data_root, owner, &db).await);
     }
 
-    let auth = Arc::new(auth::Auth::new(db.clone(), "hearth_session"));
+    let people = Arc::new(accounts::People::new(db.clone(), args.mount));
+    let auth = Arc::new(auth::Auth::with_accounts(
+        db.clone(),
+        "hearth_session",
+        people,
+    ));
     // Only for the default data folder: a custom one is a separate install.
     if args.data == data_dir("hearth") {
         import_legacy_password(&auth);
