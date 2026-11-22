@@ -10,6 +10,8 @@ hearth-proto.workspace = true
 hearth-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Query strings; already in the tree through axum.
+serde_urlencoded = "0.7"
 serde_yaml_ng.workspace = true
 ureq.workspace = true
 zip.workspace = true

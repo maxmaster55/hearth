@@ -165,7 +165,7 @@ pub trait Store {
     fn remotes(&self) -> Vec<Remote>;
     fn add_remote(&self, remote: &Remote) -> bool;
     fn remove_remote(&self, target: &str) -> bool;
-    /// Cloud drives, as (name, provider). Their logins are in rclone.conf.
+    /// Cloud drives, as (name, provider). Their logins are in rclone's config files.
     fn clouds(&self) -> Vec<(String, String)>;
     fn add_cloud(&self, name: &str, provider: &str) -> bool;
     fn remove_cloud(&self, name: &str) -> bool;

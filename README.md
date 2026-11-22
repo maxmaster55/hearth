@@ -244,7 +244,7 @@ needs `cifs-utils`. A remote share's login is kept in a 0600 file in the
 data folder, not in the database. Cloud drives need `rclone` and `fuse3`, and
 an app you make with the provider (the Storage page shows the return address
 to give it); its client id, secret and token are kept only in
-`/var/lib/hearth/rclone.conf` (0600). Samba shares and passwords are only for accounts you add to the
+`/var/lib/hearth/rclone/<name>.conf` (0600), one file per drive. Samba shares and passwords are only for accounts you add to the
 `hearth-share` group (uid 1000 and up), never root, so Hearth cannot reset
 anyone else's password. Shares, pools and mount points on a network or FUSE
 file system are refused for pool members and mount points, since a server

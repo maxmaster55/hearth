@@ -117,7 +117,7 @@ fn resolve(root: &Path, relative: &str, must_exist: bool) -> Result<PathBuf, Str
 /// part is the link itself, not where it leads. Renaming, copying, or
 /// deleting a link then acts on the link.
 fn resolve_entry(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let path = resolve(&root, relative, false).or_else(|e| {
+    let path = resolve(root, relative, false).or_else(|e| {
         // The root itself has no name to keep.
         if relative.trim_matches('/').is_empty() {
             Ok(root.to_owned())
@@ -435,7 +435,7 @@ pub async fn act(
 fn apply(root: &Path, action: Action, gone: &mut Vec<String>) -> Result<(), String> {
     match action {
         Action::Mkdir { path } => {
-            let path = resolve(&root, &path, false)?;
+            let path = resolve(root, &path, false)?;
             std::fs::create_dir(&path).map_err(|e| format!("The folder was not created: {e}"))
         }
         Action::Rename { what, to } => each(root, what, Some(&to), gone, |from, to| {
@@ -469,7 +469,7 @@ fn each(
         return Err("Send either path or paths, not both.".into());
     }
     let into = match (to, one) {
-        (Some(to), false) => Some(resolve(&root, to, true)?),
+        (Some(to), false) => Some(resolve(root, to, true)?),
         _ => None,
     };
     if into.as_ref().is_some_and(|dir| !dir.is_dir()) {
@@ -483,11 +483,11 @@ fn each(
             }
             let target = match (&into, to) {
                 (Some(dir), _) => dir.join(from.file_name().unwrap_or_default()),
-                (None, Some(to)) => resolve(&root, to, false)?,
+                (None, Some(to)) => resolve(root, to, false)?,
                 (None, None) => PathBuf::new(),
             };
             work(&from, &target)?;
-            done.push(shown(&root, &from));
+            done.push(shown(root, &from));
             Ok(())
         });
         if let Err(message) = result {
@@ -914,7 +914,7 @@ pub async fn open_share(
         return gone();
     };
     // The path is checked again: a link swapped in since must not lead out.
-    let Ok(path) = resolve(&root, &share.path, true) else {
+    let Ok(path) = resolve(root, &share.path, true) else {
         return gone();
     };
     let mut reply = match method {

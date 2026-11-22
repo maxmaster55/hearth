@@ -1334,7 +1334,8 @@ def self_update(hearthd):
 
 def cloud(hearthd):
     """Cloud drives, against a token address and Graph on this machine, a
-    shim rclone and a helper stand-in: the login goes only into rclone.conf,
+    shim rclone and a helper stand-in: the login goes only into the drive's
+    own rclone config,
     the callback needs the state this server gave out, and Files opens a
     drive only while it is mounted."""
     import http.server
@@ -1385,7 +1386,7 @@ def cloud(hearthd):
         server = subprocess.Popen([hearthd, "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
                                    "--data", data, "--files", files, "--allow-mount"], stderr=log, env=env)
         origin = f"http://127.0.0.1:{port}"
-        conf = os.path.join(data, "rclone.conf")
+        conf = os.path.join(data, "rclone", "photos.conf")
         tunneled = None
         try:
             _, ws = login(port)
@@ -1398,10 +1399,10 @@ def cloud(hearthd):
                          "client_secret": secret, "origin": origin})
                 return ws.wait(lambda m: m["type"] in ("cloud_authorize", "error"))
 
-            def come_back(provider_id, state, code="the-code"):
+            def come_back(provider_id, state, code="the-code", said=True):
                 query = urllib.parse.urlencode({"state": state, "code": code})
                 status, _, _ = request(port, "GET", f"/api/cloud/{provider_id}/callback?{query}")
-                return status, ws.wait(lambda m: m["type"] == "event" and ("connected" in m["text"] or "did not start" in m["text"]), 15)
+                return status, ws.wait(lambda m: m["type"] == "event" and "connected" in m["text"], 15 if said else 1.5)
 
             sent = connect("dropbox", "photos")
             url = urllib.parse.urlparse(sent["url"]) if sent and sent["type"] == "cloud_authorize" else None
@@ -1420,9 +1421,9 @@ def cloud(hearthd):
                   asked and asked[0].get("code") == ["the-code"] and asked[0].get("redirect_uri") == [redirect]
                   and asked[0].get("client_secret") == ["app-secret"], asked)
             text = open(conf).read() if os.path.exists(conf) else ""
-            check("the login goes into rclone.conf, readable by Hearth alone",
-                  "[photos]" in text and "type = dropbox" in text and "refresh-1" in text and "app-secret" in text
-                  and os.path.exists(conf) and os.stat(conf).st_mode & 0o777 == 0o600, text)
+            check("the login goes into the drive's own rclone config, readable by Hearth alone",
+                  text.startswith("[photos]\ntype = dropbox\n") and "refresh-1" in text and "app-secret" in text
+                  and os.stat(conf).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(conf)).st_mode & 0o777 == 0o700, text)
             db = sqlite3.connect(os.path.join(data, "hearth.db"))
             dump = "\n".join(db.iterdump())
             db.close()
@@ -1435,11 +1436,11 @@ def cloud(hearthd):
             check("the drive is listed at its folder", listed and listed["drives"] == [
                 {"name": "photos", "provider": "dropbox", "path": os.path.join(base, "photos"), "mounted": False}], listed)
 
-            status, again = come_back("dropbox", state)
-            check("a state already used is refused", again and "did not start" in again["text"]
+            status, again = come_back("dropbox", state, said=False)
+            check("a state already used does nothing and says nothing", status == 303 and again is None
                   and open(conf).read() == text, again)
-            status, forged = come_back("dropbox", "made-up")
-            check("a state this server never gave is refused", forged and "did not start" in forged["text"], forged)
+            status, forged = come_back("dropbox", "made-up", said=False)
+            check("a state this server never gave does nothing and says nothing", status == 303 and forged is None, forged)
             error = connect("dropbox", "photos")
             check("a second drive of the same name is refused", error and error["type"] == "error"
                   and "already" in error["text"], error)
@@ -1451,12 +1452,13 @@ def cloud(hearthd):
             sent = connect("onedrive", "work")
             state = urllib.parse.parse_qs(urllib.parse.urlparse(sent["url"]).query)["state"][0] if sent and sent.get("url") else ""
             # Arriving under another provider's address does not count.
-            status, wrong = come_back("dropbox", state)
-            check("a state is only good for its own provider", wrong and "did not start" in wrong["text"], wrong)
+            status, wrong = come_back("dropbox", state, said=False)
+            check("a state is only good for its own provider", wrong is None
+                  and not os.path.exists(os.path.join(data, "rclone", "work.conf")), wrong)
             sent = connect("onedrive", "work")
             state = urllib.parse.parse_qs(urllib.parse.urlparse(sent["url"]).query)["state"][0] if sent and sent.get("url") else ""
             status, said = come_back("onedrive", state)
-            text = open(conf).read()
+            text = open(os.path.join(data, "rclone", "work.conf")).read()
             check("OneDrive's drive id comes from Graph with the new token", said and "connected as work" in said["text"]
                   and "drive_id = b!drive42" in text and "drive_type = personal" in text
                   and {"graph": "/me/drive", "auth": "Bearer access-1"} in asked, (said, asked))
@@ -1483,8 +1485,8 @@ def cloud(hearthd):
             ws.send({"type": "remove_cloud", "name": "photos"})
             gone = ws.wait(lambda m: m["type"] in ("cloud", "error") and all(d["name"] != "photos" for d in m.get("drives", [])))
             check("removing a drive unmounts it and forgets its login",
-                  gone and [d["name"] for d in gone["drives"]] == ["work"] and "[photos]" not in open(conf).read()
-                  and "[work]" in open(conf).read() and seen == [{"op": "cloud_mount", "name": "photos", "mount": False}],
+                  gone and [d["name"] for d in gone["drives"]] == ["work"] and not os.path.exists(conf)
+                  and os.path.exists(os.path.join(data, "rclone", "work.conf")) and seen == [{"op": "cloud_mount", "name": "photos", "mount": False}],
                   (gone, seen))
 
             os.unlink(rclone)

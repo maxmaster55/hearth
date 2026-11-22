@@ -5,8 +5,8 @@
 //! which only the session that asked has. The provider sends it back to
 //! `/api/cloud/<provider>/callback` with a code, which hearthd trades for a
 //! token with `ureq`. The token, and the client id and secret the admin
-//! pasted for their own app, go only into `<data>/rclone.conf` (mode
-//! 0600), never into SQLite, a log line or the WebSocket. SQLite keeps the
+//! pasted for their own app, go only into `<data>/rclone/<name>.conf`
+//! (mode 0600), never into SQLite, a log line or the WebSocket. SQLite keeps the
 //! drive's name and provider. The helper then mounts it with
 //! `rclone@<name>.service` at `/mnt/hearth/cloud/<name>`.
 //!
@@ -117,10 +117,6 @@ pub fn base() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(places::CLOUD_BASE))
 }
 
-fn conf_path(shared: &Shared) -> PathBuf {
-    shared.config.data.join("rclone.conf")
-}
-
 /// The folder a connected drive shows as in the file browser, if `name`
 /// is one.
 pub fn folder(shared: &Shared, name: &str) -> Option<PathBuf> {
@@ -186,7 +182,7 @@ fn broadcast(shared: &Shared) {
     let _ = shared.wire.send(state(shared));
 }
 
-/// A value that becomes one line of rclone.conf.
+/// A value that becomes one line of rclone's config.
 fn one_line(what: &str, value: &str) -> Result<(), String> {
     if value.is_empty()
         || value.len() > 1024
@@ -234,7 +230,7 @@ pub fn connect(
     if !places::account_name(&name) {
         return Err("A drive's name is up to 31 lowercase letters, digits, - and _, starting with a letter.".into());
     }
-    if folder(shared, &name).is_some() || rclone_conf::has(&conf_path(shared), &name) {
+    if folder(shared, &name).is_some() || rclone_conf::path(shared, &name).exists() {
         return Err(format!("There is already a drive called {name}."));
     }
     let (client_id, client_secret) = (client_id.trim().to_owned(), client_secret.trim().to_owned());
@@ -271,24 +267,8 @@ fn authorize_url(provider: &Provider, client_id: &str, redirect: &str, state: &s
         ("state", state),
     ];
     params.extend(provider.extra.iter().copied());
-    let query: Vec<String> = params
-        .iter()
-        .map(|(key, value)| format!("{key}={}", encode(value)))
-        .collect();
-    format!("{}?{}", provider.authorize, query.join("&"))
-}
-
-/// Percent-encoding for a query value.
-fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+    let query = serde_urlencoded::to_string(&params).unwrap_or_default();
+    format!("{}?{}", provider.authorize, query)
 }
 
 #[derive(Deserialize)]
@@ -303,27 +283,26 @@ pub struct Callback {
 
 /// The provider sends the browser back here. Whatever happens, the
 /// browser goes on to the Storage page, where the event says how it went.
+/// A state this server did not give out, or no longer holds, does nothing
+/// and says nothing: anyone can reach this address.
 pub async fn callback(
     AxumState(shared): AxumState<Arc<Shared>>,
     UrlPath(provider_id): UrlPath<String>,
     Query(back): Query<Callback>,
 ) -> Response {
     let pending = shared.cloud.pending.lock().unwrap().remove(&back.state);
-    let said = match pending {
-        Some(p) if p.provider.id == provider_id && p.started.elapsed() < SIGN_IN => {
-            let title = p.provider.title;
-            let name = p.name.clone();
-            match finish(&shared, p, back).await {
-                Ok(()) => format!("{title} is connected as {name}."),
-                Err(e) => format!("{title} was not connected: {e}"),
-            }
-        }
-        // Unknown, used or stale: nothing is done, and nothing is said
-        // that another site could learn from.
-        _ => "A cloud sign-in came back that this server did not start, or that took too long. Connect again.".to_owned(),
-    };
-    shared.emit(None, said);
-    broadcast(&shared);
+    if let Some(p) =
+        pending.filter(|p| p.provider.id == provider_id && p.started.elapsed() < SIGN_IN)
+    {
+        let title = p.provider.title;
+        let name = p.name.clone();
+        let said = match finish(&shared, p, back).await {
+            Ok(()) => format!("{title} is connected as {name}."),
+            Err(e) => format!("{title} was not connected: {e}"),
+        };
+        shared.emit(None, said);
+        broadcast(&shared);
+    }
     Redirect::to("/#storage").into_response()
 }
 
@@ -332,14 +311,14 @@ async fn finish(shared: &Arc<Shared>, pending: Pending, back: Callback) -> Resul
         return Err("the provider did not allow it".into());
     }
     let name = pending.name.clone();
-    let conf = conf_path(shared);
+    let conf = rclone_conf::path(shared, &name);
     let section = tokio::task::spawn_blocking(move || login(&pending, &back.code))
         .await
         .map_err(|_| "the server was interrupted".to_owned())??;
     rclone_conf::add(&conf, &name, &section)?;
     let provider = section[0].1.clone();
     if !shared.db.add_cloud(&name, &provider) {
-        rclone_conf::remove(&conf, &name)?;
+        rclone_conf::remove(&conf)?;
         return Err("the database could not be written".into());
     }
     mount(shared, &name, true)
@@ -347,7 +326,7 @@ async fn finish(shared: &Arc<Shared>, pending: Pending, back: Callback) -> Resul
         .map_err(|e| format!("it is connected, but not mounted: {e}"))
 }
 
-/// Trades the code for a token, and returns the rclone.conf section.
+/// Trades the code for a token, and returns its rclone config section.
 /// Blocking.
 fn login(pending: &Pending, code: &str) -> Result<Vec<(String, String)>, String> {
     let provider = pending.provider;
@@ -459,7 +438,7 @@ pub async fn remove(shared: &Arc<Shared>, name: String) -> Reply {
     mount(shared, &name, false)
         .await
         .map_err(|e| format!("{name} was not removed, because it could not be unmounted: {e}"))?;
-    rclone_conf::remove(&conf_path(shared), &name)?;
+    rclone_conf::remove(&rclone_conf::path(shared, &name))?;
     shared.db.remove_cloud(&name);
     shared.emit(
         None,
@@ -470,81 +449,65 @@ pub async fn remove(shared: &Arc<Shared>, name: String) -> Reply {
     Ok(vec![message])
 }
 
-/// rclone's config: `[name]` sections of `key = value` lines, written whole
-/// with mode 0600, since it holds tokens and app secrets.
+/// rclone's config, one file per drive (`<data>/rclone/<name>.conf`, mode
+/// 0600, since it holds tokens and app secrets), so adding or removing one
+/// drive never rewrites another's, and the rclone mounting a drive, which
+/// writes its refreshed token back, only ever writes its own.
 mod rclone_conf {
     use super::*;
 
-    fn read(path: &Path) -> String {
-        std::fs::read_to_string(path).unwrap_or_default()
+    pub fn path(shared: &Shared, name: &str) -> PathBuf {
+        shared
+            .config
+            .data
+            .join("rclone")
+            .join(format!("{name}.conf"))
     }
 
-    pub fn has(path: &Path, name: &str) -> bool {
-        let header = format!("[{name}]");
-        read(path).lines().any(|l| l.trim() == header)
-    }
-
+    /// Writes a new drive's file; fails if it is there already.
     pub fn add(path: &Path, name: &str, section: &[(String, String)]) -> Result<(), String> {
-        if has(path, name) {
-            return Err(format!("rclone already has a remote called {name}"));
-        }
-        let mut text = read(path);
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&format!("[{name}]\n"));
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let mut text = format!("[{name}]\n");
         for (key, value) in section {
             text.push_str(&format!("{key} = {value}\n"));
         }
-        write(path, &text)
-    }
-
-    pub fn remove(path: &Path, name: &str) -> Result<(), String> {
-        let header = format!("[{name}]");
-        let mut inside = false;
-        let text = read(path);
-        let kept: Vec<&str> = text
-            .lines()
-            .filter(|line| {
-                let trimmed = line.trim();
-                if trimmed.starts_with('[') {
-                    inside = trimmed == header;
-                }
-                !inside
-            })
-            .collect();
-        let mut text = kept.join("\n").trim().to_owned();
-        if !text.is_empty() {
-            text.push('\n');
+        let failed = |e: std::io::Error| format!("rclone's config could not be written: {e}");
+        if let Some(dir) = path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(failed)?;
         }
-        write(path, &text)
+        // Mode 0600 from the start: the secret is never readable by others,
+        // not even for a moment.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    format!("rclone already has a remote called {name}")
+                }
+                _ => failed(e),
+            })?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(path);
+                failed(e)
+            })
     }
 
-    /// Mode 0600 from the start: the secret is never readable by others,
-    /// not even for a moment.
-    fn write(path: &Path, text: &str) -> Result<(), String> {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let temp = path.with_extension("conf.new");
-        let _ = std::fs::remove_file(&temp);
-        let written = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&temp, path)
-        })();
-        written.map_err(|e| {
-            let _ = std::fs::remove_file(&temp);
-            format!("rclone's config could not be written: {e}")
-        })
+    pub fn remove(path: &Path) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("rclone's config could not be removed: {e}"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -560,7 +523,7 @@ mod tests {
             "http://box:8787/api/cloud/dropbox/callback",
             "s",
         );
-        assert!(url.starts_with("https://www.dropbox.com/oauth2/authorize?client_id=id%201&"));
+        assert!(url.starts_with("https://www.dropbox.com/oauth2/authorize?client_id=id+1&"));
         assert!(
             url.contains("redirect_uri=http%3A%2F%2Fbox%3A8787%2Fapi%2Fcloud%2Fdropbox%2Fcallback")
         );
@@ -585,12 +548,11 @@ mod tests {
     }
 
     #[test]
-    fn rclone_conf_sections_are_added_and_removed_whole() {
+    fn each_drive_has_its_own_private_config() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("hearth-rclone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("rclone.conf");
+        let path = dir.join("rclone").join("photos.conf");
         let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
         rclone_conf::add(
             &path,
@@ -598,18 +560,16 @@ mod tests {
             &[pair("type", "dropbox"), pair("token", "{\"a\":1}")],
         )
         .unwrap();
-        rclone_conf::add(&path, "work", &[pair("type", "drive")]).unwrap();
-        assert!(rclone_conf::add(&path, "work", &[]).is_err());
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        rclone_conf::remove(&path, "photos").unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "[work]\ntype = drive\n"
+            "[photos]\ntype = dropbox\ntoken = {\"a\":1}\n"
         );
-        assert!(!rclone_conf::has(&path, "photos") && rclone_conf::has(&path, "work"));
+        assert!(rclone_conf::add(&path, "photos", &[]).is_err());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
+        rclone_conf::remove(&path).unwrap();
+        assert!(!path.exists());
+        rclone_conf::remove(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
