@@ -294,15 +294,26 @@ async fn save_new(path: &Path, body: Body) -> Response {
         );
     }
     // Write under a temporary name, so a broken upload leaves no half file.
-    let temp = temp_beside(path, "uploading");
+    let (temp, mut file) = match temp_beside(path, "uploading").await {
+        Ok(made) => made,
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("The upload was not saved: {e}"),
+            )
+        }
+    };
     let written = async {
-        let mut file = tokio::fs::File::create(&temp).await?;
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(std::io::Error::other)?;
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
+        // Never over something that arrived meanwhile.
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
         tokio::fs::rename(&temp, path).await
     }
     .await;
@@ -318,12 +329,21 @@ async fn save_new(path: &Path, body: Body) -> Response {
     }
 }
 
-/// A hidden name next to `path` for a file being written.
-fn temp_beside(path: &Path, what: &str) -> PathBuf {
-    path.with_file_name(format!(
-        ".{}.{what}",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ))
+/// A new hidden file next to `path` for a file being written. The name is
+/// random and the file must not exist, so two writes never share one and a
+/// link planted under the name is not followed.
+async fn temp_beside(path: &Path, what: &str) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+    let temp = path.with_file_name(format!(
+        ".{}.{}.{what}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        &new_token()[..8]
+    ));
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .await?;
+    Ok((temp, file))
 }
 
 /// A change to the files. `Rename` and `Copy` take one `path` and the new
@@ -367,36 +387,49 @@ pub async fn act(
         Ok(root) => root.to_owned(),
         Err(refusal) => return refusal,
     };
-    match blocking(move || apply(&root, action)).await {
+    let (done, gone) = blocking(move || {
+        let mut gone = Vec::new();
+        (apply(&root, action, &mut gone), gone)
+    })
+    .await;
+    // A link follows what was shared: once that moves or goes, so does the link.
+    for path in gone {
+        shared.db.remove_shares_under(&path);
+    }
+    match done {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(message) => fail(StatusCode::BAD_REQUEST, message),
     }
 }
 
-fn apply(root: &Path, action: Action) -> Result<(), String> {
+/// Applies `action`, adding to `gone` each path (relative to `root`) that
+/// was moved away or deleted.
+fn apply(root: &Path, action: Action, gone: &mut Vec<String>) -> Result<(), String> {
     match action {
         Action::Mkdir { path } => {
             let path = resolve(root, &path, false)?;
             std::fs::create_dir(&path).map_err(|e| format!("The folder was not created: {e}"))
         }
-        Action::Rename { what, to } => each(root, what, Some(&to), |from, to| {
+        Action::Rename { what, to } => each(root, what, Some(&to), gone, |from, to| {
             fileops::move_path(from, to).map_err(|e| format!("it was not moved: {e}"))
         }),
-        Action::Copy { what, to } => each(root, what, Some(&to), |from, to| {
+        Action::Copy { what, to } => each(root, what, Some(&to), &mut Vec::new(), |from, to| {
             fileops::copy(from, to).map_err(|e| format!("it was not copied: {e}"))
         }),
-        Action::Delete { what } => each(root, what, None, |path, _| {
+        Action::Delete { what } => each(root, what, None, gone, |path, _| {
             fileops::remove(path).map_err(|e| format!("it was not deleted: {e}"))
         }),
     }
 }
 
 /// Does `work` for each selected path, with its target when there is a
-/// `to`, and reports every one that failed.
+/// `to`, notes each source that worked in `done`, and reports every one
+/// that failed.
 fn each(
     root: &Path,
     what: Selection,
     to: Option<&str>,
+    done: &mut Vec<String>,
     work: impl Fn(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let one = what.path.is_some();
@@ -416,7 +449,7 @@ fn each(
     }
     let mut failed = Vec::new();
     for path in &paths {
-        let done = resolve_entry(root, path).and_then(|from| {
+        let result = resolve_entry(root, path).and_then(|from| {
             if from == root {
                 return Err("the shared folder itself cannot be changed".into());
             }
@@ -425,21 +458,26 @@ fn each(
                 (None, Some(to)) => resolve(root, to, false)?,
                 (None, None) => PathBuf::new(),
             };
-            work(&from, &target)
+            work(&from, &target)?;
+            done.push(shown(root, &from));
+            Ok(())
         });
-        if let Err(message) = done {
-            failed.push(format!("{path}: {message}"));
+        if let Err(message) = result {
+            failed.push((path, message));
         }
     }
-    match failed.len() {
-        0 => Ok(()),
-        _ if one => Err(capitalize(
-            failed[0].split_once(": ").map_or(&failed[0], |(_, m)| m),
-        )),
-        n => Err(format!(
-            "{n} of {} did not work. {}",
+    match failed.as_slice() {
+        [] => Ok(()),
+        [(_, message)] if one => Err(capitalize(message)),
+        _ => Err(format!(
+            "{} of {} did not work. {}",
+            failed.len(),
             paths.len(),
-            failed.join("; ")
+            failed
+                .iter()
+                .map(|(path, message)| format!("{path}: {message}"))
+                .collect::<Vec<_>>()
+                .join("; ")
         )),
     }
 }
@@ -492,6 +530,9 @@ pub async fn read_text(
 #[derive(Deserialize)]
 pub struct Text {
     text: String,
+    /// Only create the file: refuse if something already has the name.
+    #[serde(default)]
+    new: bool,
 }
 
 /// Writes a text file, new or existing, in one step: the new text goes to a
@@ -514,13 +555,35 @@ pub async fn write_text(
         return fail(StatusCode::BAD_REQUEST, "The text is over 1 MiB.");
     }
     // Writing through a link would change whatever it points at.
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => return fail(StatusCode::BAD_REQUEST, "That is not a file."),
+    let old = std::fs::symlink_metadata(&path).ok();
+    match &old {
+        Some(_) if body.new => {
+            return fail(
+                StatusCode::CONFLICT,
+                "Something with that name is already there.",
+            )
+        }
+        Some(meta) if !meta.is_file() => {
+            return fail(StatusCode::BAD_REQUEST, "That is not a file.")
+        }
         _ => {}
     }
-    let temp = temp_beside(&path, "saving");
+    let (temp, mut file) = match temp_beside(&path, "saving").await {
+        Ok(made) => made,
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("The file was not saved: {e}"),
+            )
+        }
+    };
     let written = async {
-        tokio::fs::write(&temp, body.text.as_bytes()).await?;
+        file.write_all(body.text.as_bytes()).await?;
+        file.flush().await?;
+        // The edited file keeps the mode it had.
+        if let Some(meta) = &old {
+            tokio::fs::set_permissions(&temp, meta.permissions()).await?;
+        }
         tokio::fs::rename(&temp, &path).await
     }
     .await;
@@ -643,9 +706,16 @@ pub async fn archive(
     }
 }
 
+/// How many zips are built at once; more wait their turn. A folder link
+/// needs no login, so this keeps it from filling the disk with builds.
+static ZIP_BUILDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// Builds a zip in a temporary file and streams it. The file is unlinked as
 /// soon as it is open, so nothing is left behind however the download ends.
 async fn send_zip(paths: Vec<PathBuf>, name: &str) -> Response {
+    let Ok(_turn) = ZIP_BUILDS.acquire().await else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Try again in a moment.");
+    };
     let built = blocking(move || -> Result<(std::fs::File, u64), String> {
         let temp = std::env::temp_dir().join(format!("hearth-zip-{}", &new_token()[..16]));
         let mut file = std::fs::OpenOptions::new()
@@ -813,7 +883,9 @@ pub async fn open_share(
         return gone();
     };
     let mut reply = match method {
-        Method::GET | Method::HEAD if path.is_dir() => {
+        // The size of a zip is only known once it is built.
+        Method::HEAD if path.is_dir() => [(CONTENT_TYPE, "application/zip")].into_response(),
+        Method::GET if path.is_dir() => {
             let name = format!("{}.zip", header_name(&path));
             send_zip(vec![path], &name).await
         }

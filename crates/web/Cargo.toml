@@ -26,7 +26,7 @@ version = "0.3"
 features = [
     "Clipboard", "CloseEvent", "CssStyleDeclaration", "Document", "DomRect", "DomTokenList", "Element",
     "Event", "EventTarget", "File", "FileList", "Blob", "Headers", "HtmlCollection",
-    "HtmlDialogElement", "HtmlElement", "HtmlFormElement", "HtmlInputElement", "HtmlSelectElement",
+    "HtmlDialogElement", "HtmlElement", "HtmlFormElement", "HtmlIFrameElement", "HtmlInputElement", "HtmlSelectElement",
     "HtmlTextAreaElement", "KeyboardEvent", "Location",
     "MediaQueryList", "MessageEvent", "MouseEvent", "Navigator", "Node", "NodeList", "PointerEvent",
     "Request", "RequestInit", "Response", "Storage", "Text", "WebSocket", "Window",

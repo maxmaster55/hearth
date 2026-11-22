@@ -200,12 +200,14 @@ impl Ui {
     /// Runs one change on the server, then reloads the folder.
     fn files_do(&mut self, action: Value, failed: &'static str) {
         spawn_local(async move {
-            if report(api("POST", "/api/files", Body::Json(action)).await, failed) {
-                with(|ui| {
+            // Reload either way: in a selection, some may have worked.
+            let worked = report(api("POST", "/api/files", Body::Json(action)).await, failed);
+            with(|ui| {
+                if worked {
                     ui.files.picked.clear();
-                    ui.open_files();
-                });
-            }
+                }
+                ui.open_files();
+            });
         });
     }
 
@@ -356,6 +358,8 @@ fn download_zip(paths: &[String]) {
     };
     dom::attr(&form, "method", "post");
     dom::attr(&form, "action", "/api/files/archive");
+    // Into a hidden frame, so a refusal does not replace the page.
+    dom::attr(&form, "target", "files-zip");
     dom::attr(&form, "hidden", "");
     let field: web_sys::HtmlInputElement = dom::el("input", "").unchecked_into();
     field.set_type("hidden");
@@ -384,7 +388,7 @@ fn open(path: String) {
         match api("GET", &url, Body::None).await {
             Ok((200, body)) => {
                 let text = body["text"].as_str().unwrap_or_default().to_owned();
-                edit(path, &text);
+                edit(path, &text, false);
             }
             other => {
                 report(other, "That file could not be opened.");
@@ -393,8 +397,9 @@ fn open(path: String) {
     });
 }
 
-/// The text editor. `path` may be a file that does not exist yet.
-fn edit(path: String, text: &str) {
+/// The text editor. With `new`, `path` is a file to create, and saving
+/// refuses to replace one that appeared meanwhile.
+fn edit(path: String, text: &str, new: bool) {
     let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     let body = format!(
         r#"<p class="path"><code>{}</code></p><textarea id="sheet-text" spellcheck="false" aria-label="Text of {}">{}</textarea>"#,
@@ -408,7 +413,7 @@ fn edit(path: String, text: &str) {
             .value();
         spawn_local(async move {
             let url = format!("/api/files/text?path={}", encode(&path));
-            let reply = api("PUT", &url, Body::Json(json!({ "text": text }))).await;
+            let reply = api("PUT", &url, Body::Json(json!({ "text": text, "new": new }))).await;
             if report(reply, "The file was not saved.") {
                 with(|ui| {
                     ui.say(&format!("Saved {name}"), None);
@@ -698,11 +703,45 @@ pub(crate) fn wire() {
             });
         });
     });
+    // The zip frame loads only when the server answered with an error
+    // instead of a download.
+    dom::listen_forever(&dom::id("files-zip"), "load", |_: web_sys::Event| {
+        let text = dom::id("files-zip")
+            .unchecked_into::<web_sys::HtmlIFrameElement>()
+            .content_document()
+            .and_then(|d| d.body())
+            .map(|b| b.text_content().unwrap_or_default())
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            return;
+        }
+        let reply = serde_json::from_str::<Value>(&text).map(|body| (400, body));
+        report(reply.map_err(drop), "The zip was not made.");
+    });
     dom::listen_forever(&dom::id("files-new"), "click", |_: web_sys::Event| {
         sheet::ask_text("New text file", "Name", "notes.txt", "Create", |name| {
             let mut path = String::new();
             with(|ui| path = join(&ui.files.path, &name));
-            edit(path, "");
+            // A name already taken opens that file instead of emptying it.
+            spawn_local(async move {
+                let url = format!("/api/files/text?path={}", encode(&path));
+                match api("GET", &url, Body::None).await {
+                    Ok((200, body)) => {
+                        with(|ui| ui.say(&format!("{name} is already there, so it opened"), None));
+                        edit(path, body["text"].as_str().unwrap_or_default(), false);
+                    }
+                    Ok((400, body))
+                        if body["error"]
+                            .as_str()
+                            .is_some_and(|e| e.contains("does not exist")) =>
+                    {
+                        edit(path, "", true)
+                    }
+                    other => {
+                        report(other, "That name cannot be used.");
+                    }
+                }
+            });
         });
     });
     dom::listen_forever(&dom::id("files-links"), "click", |_: web_sys::Event| {

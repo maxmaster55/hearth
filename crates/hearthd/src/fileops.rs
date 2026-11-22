@@ -18,8 +18,13 @@ pub const MAX_RESULTS: usize = 200;
 /// which must not exist yet. A copy that fails halfway is removed again.
 pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     check_target(from, to, "copied")?;
-    copy_tree(from, to).inspect_err(|_| {
-        let _ = remove(to);
+    let mut created = false;
+    copy_tree(from, to, &mut created).inspect_err(|_| {
+        // Only what this copy made is removed, never something that got
+        // the name first.
+        if created {
+            let _ = remove(to);
+        }
     })
 }
 
@@ -39,23 +44,40 @@ fn check_target(from: &Path, to: &Path, verb: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Copies `from` to `to`, creating each entry only if the name is free.
+/// `created` turns true once `to` itself exists because of this call.
+fn copy_tree(from: &Path, to: &Path, created: &mut bool) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
         #[cfg(unix)]
-        return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
         #[cfg(not(unix))]
         return Err(std::io::Error::other("links cannot be copied here"));
-    }
-    if meta.is_dir() {
+        *created = true;
+        Ok(())
+    } else if meta.is_dir() {
         std::fs::create_dir(to)?;
+        *created = true;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()), &mut false)?;
         }
         Ok(())
+    } else if meta.is_file() {
+        let mut source = std::fs::File::open(from)?;
+        let mut target = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        *created = true;
+        std::io::copy(&mut source, &mut target)?;
+        target.set_permissions(meta.permissions())
     } else {
-        std::fs::copy(from, to).map(drop)
+        // A pipe or a device would block or never end.
+        Err(std::io::Error::other(format!(
+            "{} is not a regular file",
+            from.display()
+        )))
     }
 }
 
@@ -186,12 +208,20 @@ pub fn zip(paths: &[PathBuf], out: impl Write + std::io::Seek) -> zip::result::Z
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .large_file(true);
+    let mut used = std::collections::HashSet::new();
     for path in paths {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "files".into());
-        add(&mut writer, path, &name, options)?;
+        // Two selections with one name, from different folders, get "name (2)".
+        let mut unique = name.clone();
+        let mut n = 1;
+        while !used.insert(unique.clone()) {
+            n += 1;
+            unique = format!("{name} ({n})");
+        }
+        add(&mut writer, path, &unique, options)?;
     }
     writer.finish()?;
     Ok(())
@@ -216,10 +246,11 @@ fn add<W: Write + std::io::Seek>(
             let child_name = format!("{name}/{}", child.file_name().to_string_lossy());
             add(writer, &child.path(), &child_name, options)?;
         }
-    } else {
+    } else if meta.is_file() {
         writer.start_file(name, options)?;
         std::io::copy(&mut std::fs::File::open(path)?, writer)?;
     }
+    // Anything else (a pipe, a device) is left out: reading it could block.
     Ok(())
 }
 
@@ -293,7 +324,15 @@ mod tests {
     fn a_zip_holds_each_selection_under_its_name() {
         let dir = scratch("zip");
         let mut out = std::io::Cursor::new(Vec::new());
-        zip(&[dir.0.join("a"), dir.0.join("a/one.txt")], &mut out).unwrap();
+        zip(
+            &[
+                dir.0.join("a"),
+                dir.0.join("a/one.txt"),
+                dir.0.join("a/one.txt"),
+            ],
+            &mut out,
+        )
+        .unwrap();
         let mut archive = zip::ZipArchive::new(out).unwrap();
         let mut names: Vec<String> = archive
             .file_names()
@@ -302,7 +341,14 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            vec!["a/", "a/b/", "a/b/two.txt", "a/one.txt", "one.txt"]
+            vec![
+                "a/",
+                "a/b/",
+                "a/b/two.txt",
+                "a/one.txt",
+                "one.txt",
+                "one.txt (2)"
+            ]
         );
         let mut text = String::new();
         std::io::Read::read_to_string(&mut archive.by_name("a/b/two.txt").unwrap(), &mut text)

@@ -53,6 +53,10 @@ const SOURCE_REFRESH: Duration = Duration::from_secs(12 * 3600);
 const SMART_CHECK: Duration = Duration::from_secs(30 * 60);
 /// Largest file the browser may upload in one request.
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
+/// File actions, share requests and zip selections: a few paths in JSON.
+const SMALL_BODY: usize = 1024 * 1024;
+/// A text file the editor saves (1 MiB) as JSON, with room for escapes.
+const TEXT_BODY: usize = 8 * 1024 * 1024;
 
 pub struct Config {
     pub demo: bool,
@@ -667,20 +671,31 @@ async fn main() {
     let router = Router::new()
         .route("/ws", get(ws::upgrade))
         .route("/ws/term", get(term::upgrade))
-        .route("/api/files", get(files::list).post(files::act))
+        .route(
+            "/api/files",
+            get(files::list)
+                .post(files::act)
+                .layer(DefaultBodyLimit::max(SMALL_BODY)),
+        )
         .route("/api/files/raw", get(files::download).post(files::upload))
         .route(
             "/api/files/text",
-            get(files::read_text).put(files::write_text),
+            get(files::read_text)
+                .put(files::write_text)
+                .layer(DefaultBodyLimit::max(TEXT_BODY)),
         )
         .route("/api/files/size", get(files::size))
         .route("/api/files/search", get(files::search))
-        .route("/api/files/archive", post(files::archive))
+        .route(
+            "/api/files/archive",
+            post(files::archive).layer(DefaultBodyLimit::max(SMALL_BODY)),
+        )
         .route(
             "/api/files/share",
             get(files::list_shares)
                 .post(files::create_share)
-                .delete(files::revoke_share),
+                .delete(files::revoke_share)
+                .layer(DefaultBodyLimit::max(SMALL_BODY)),
         )
         .route("/s/{token}", any(files::open_share))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))

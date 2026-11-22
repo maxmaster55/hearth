@@ -119,6 +119,8 @@ pub trait Store {
     fn share_by_hash(&self, token_hash: &str, now: u64) -> Option<Share>;
     /// Revokes a link; false when there was none with that id.
     fn remove_share(&self, id: i64) -> bool;
+    /// Revokes the links to `path` and to anything inside it.
+    fn remove_shares_under(&self, path: &str);
 }
 
 fn share_row(row: &rusqlite::Row) -> rusqlite::Result<Share> {
@@ -289,6 +291,16 @@ impl Store for Db {
         })
         .is_some_and(|n| n > 0)
     }
+
+    fn remove_shares_under(&self, path: &str) {
+        self.run("remove shares", |c| {
+            // substr, not LIKE, so a name with % or _ matches only itself.
+            c.execute(
+                "DELETE FROM shares WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
+                [path],
+            )
+        });
+    }
 }
 
 #[cfg(test)]
@@ -361,5 +373,16 @@ mod tests {
         assert!(!db.remove_share(id));
         db.add_share("old", "x", 10, true);
         assert!(db.shares(20).is_empty());
+        for (hash, path) in [
+            ("a", "music"),
+            ("b", "music/one.mp3"),
+            ("c", "music2"),
+            ("d", "m_sic/x"),
+        ] {
+            db.add_share(hash, path, 100, false);
+        }
+        db.remove_shares_under("music");
+        let left: Vec<_> = db.shares(50).into_iter().map(|s| s.path).collect();
+        assert_eq!(left, ["music2", "m_sic/x"]);
     }
 }
