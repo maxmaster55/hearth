@@ -1039,22 +1039,24 @@ async fn power(shared: &Arc<Shared>, action: PowerAction) -> Reply {
             text: format!("{text}. In demo mode nothing really happens."),
         }]);
     }
-    shared.emit(None, text);
-    let out = Command::new("systemctl")
-        .arg(verb)
-        .output()
+    // Root's work goes through the helper, which also checks that
+    // /etc/hearth/helper.conf allows power (decision 23).
+    crate::privileged::ask(serde_json::json!({ "op": "power", "action": verb }))
         .await
-        .map_err(|e| format!("Cannot run systemctl: {e}"))?;
-    if out.status.success() {
-        Ok(vec![ServerMsg::Notice {
-            text: format!("{text}."),
-        }])
-    } else {
-        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(format!(
-            "The system refused: {reason}. hearthd may need permission to run `systemctl {verb}`."
-        ))
-    }
+        .map_err(|e| {
+            format!(
+                "The server was not {}: {e}",
+                if verb == "reboot" {
+                    "restarted"
+                } else {
+                    "shut down"
+                }
+            )
+        })?;
+    shared.emit(None, text);
+    Ok(vec![ServerMsg::Notice {
+        text: format!("{text}."),
+    }])
 }
 
 #[cfg(test)]

@@ -544,6 +544,8 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 
 **Tests.** Cargo tests of the validator with no privileges. `check-server.py` points `HEARTH_PRIV_SOCKET` at a stand-in that records one JSON request and rejects a second op. Beacon's checks stay green because kit's behavior did not change.
 
+**As built.** `crates/hearth-priv` checks every op of decision 23 (`src/check.rs`) and runs them (`src/main.rs`); `hearthd`'s client is `crates/hearthd/src/privileged.rs`, and power is its first caller. Three details differ from the text above. With `Accept=yes` systemd needs a template unit, so the service is `scripts/hearth-priv@.service`. Pool units are told apart by their first line (`# Written by hearth-priv.`) rather than a file-name prefix, because a pool at the data root (`/DATA`) escapes to `DATA.mount`, so the helper deletes its own marked `.mount` units that a `write_mount` no longer names instead of calling kit's `sync_units`. The helper refuses to unmount the data root and the stacks folder at all; whether apps are running is `hearthd`'s check (phase 8), since only it knows its apps. The helper trusts `/etc/hearth/helper.conf` only when root owns it and nobody else can write it.
+
 ### Phase 8 — Disks, mount, USB
 
 **Scope.** List free disks. Mount and unmount a filesystem that already has a type. Toggle USB auto-mount. No formatting and no mergerfs yet. Mount and unmount go through phase 7c. `hearthd` does not run `mount`. `--allow-power` is the same helper's `power` op, still off unless the unit and `/etc/hearth/helper.conf` both allow it.

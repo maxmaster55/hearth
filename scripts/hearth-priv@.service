@@ -1,0 +1,14 @@
+# One request to Hearth's privileged helper. Started by hearth-priv.socket.
+[Unit]
+Description=Hearth privileged helper request
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hearth-priv
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+# Formatting a large disk takes a while; nothing else comes close.
+TimeoutStartSec=30min

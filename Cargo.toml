@@ -5,6 +5,7 @@ members = [
     "crates/kit",
     "crates/ui",
     "crates/hearthd",
+    "crates/hearth-priv",
     "crates/fake-docker",
     "crates/web",
     "crates/beacond",

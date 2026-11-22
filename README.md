@@ -70,6 +70,7 @@ time; the plan and what each phase covers are in
 | `crates/ui` | Shared by the pages: springs, mascot, toast, sheet, palette, login |
 | `crates/hearthd`, `crates/web`, `web/` | Hearth: server, frontend, page |
 | `crates/beacond`, `crates/beacon-web`, `web-net/` | Beacon: server, frontend, page |
+| `crates/hearth-priv` | Hearth's privileged helper: the one way it changes the machine as root |
 | `crates/fake-docker` | A stand-in `docker` for Hearth's demo mode and tests |
 | `catalog/` | Hearth's bundled app catalog, in CasaOS app-store layout |
 | `scripts/` | Build, check and screenshot scripts |
@@ -157,7 +158,7 @@ light or dark setting.
 | `--import-casaos DIR` | off | Report how CasaOS's apps would be adopted, then exit; with `--apply`, adopt them |
 | `--allow-terminal` | off | Web terminal on the host and in containers |
 | `--files DIR` | off | File browser confined to `DIR` |
-| `--allow-power` | off | Restart and shut down from the UI |
+| `--allow-power` | off | Restart and shut down from the UI, through `hearth-priv` (below) |
 
 A new install uses the compose file's `name` as the stack folder, the Compose
 project name, and `AppID`. An app installed by an older Hearth used the
@@ -182,6 +183,25 @@ file, is skipped with the reason (use `--adopt-in-place` for the latter).
 Store URLs from `/etc/casaos/app-management.conf` are added. Run it again
 with `--apply` to do it. The exit code is 1 when anything was skipped. Leave
 CasaOS installed but stopped until `/DATA` mounts at boot without it.
+
+**Root work goes through `hearth-priv`.** `hearthd` itself never runs as
+root. Restarting the machine (and, as they arrive, mounts, pools and
+Samba) is asked of a small helper that systemd starts as root for each
+request on `/run/hearth/priv.sock`, a socket only the `hearth` group can
+open. The helper takes a typed request, never a program or unit text,
+checks it against the machine as it is now, and refuses anything else. To
+set it up, install the binary as `/usr/local/bin/hearth-priv`, copy
+`scripts/hearth-priv.socket` and `scripts/hearth-priv@.service` to
+`/etc/systemd/system/`, run `systemctl enable --now hearth-priv.socket`,
+and write `/etc/hearth/helper.conf` as root (mode `0644`):
+
+```
+data_root = /DATA
+stacks = /var/lib/hearth/stacks
+allow_power = true
+```
+
+Power works only when both `--allow-power` and `allow_power = true` are set.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's
@@ -282,6 +302,9 @@ Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
   proxy with TLS in front, or the password crosses the network in the clear.
 - **Hearth's risky features are opt-in.** A web terminal is a shell as the
   user running `hearthd`; with Docker access that is as good as root.
+- **Hearth's root work is one narrow door.** `hearth-priv` takes a fixed
+  list of operations, re-reads the disks and mounts itself, refuses `..`,
+  option-like names and unknown fields, and never logs a password.
 - **Beacon runs as root**, and so do the dnsmasq and hostapd it starts.
   Its page is reachable from the home network and the VPN, never from the
   internet side.

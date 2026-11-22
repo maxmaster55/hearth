@@ -525,6 +525,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hearth-priv"
+version = "0.1.0"
+dependencies = [
+ "hearth-kit",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "hearth-proto"
 version = "0.1.0"
 dependencies = [
