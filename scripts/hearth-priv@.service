@@ -1,4 +1,6 @@
 # One request to Hearth's privileged helper. Started by hearth-priv.socket.
+# No ProtectHome, PrivateTmp or ProtectSystem: each gives the helper its own
+# mount namespace, and its mounts would then never reach the machine.
 [Unit]
 Description=Hearth privileged helper request
 CollectMode=inactive-or-failed
@@ -10,11 +12,9 @@ StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 User=root
-# Formatting a large disk takes a while; the helper stops anything else
-# after two minutes and a silent client after ten seconds.
-TimeoutStartSec=30min
+# Formatting a large disk takes up to 25 minutes; the helper stops any
+# other program after two and a silent client after ten seconds.
+TimeoutStartSec=27min
 NoNewPrivileges=yes
-ProtectHome=yes
-PrivateTmp=yes
 TasksMax=64
 MemoryMax=512M

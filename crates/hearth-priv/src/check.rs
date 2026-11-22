@@ -23,9 +23,14 @@ const FILESYSTEMS: [&str; 8] = [
     "ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs", "nfs", "cifs",
 ];
 const MOUNT_OPTIONS: [&str; 6] = ["defaults", "ro", "rw", "noexec", "nosuid", "nodev"];
-/// What a pool is mounted with: mergerfs's own defaults for a home pool.
+/// What a pool is mounted with: mergerfs's defaults for a home pool, and,
+/// like every Hearth mount, nothing setuid and no devices. A FUSE mount
+/// does not inherit those from its branches' mounts.
 const POOL_OPTIONS: &str =
-    "defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M";
+    "defaults,nosuid,nodev,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M";
+/// File systems whose folders a server elsewhere controls: their owner and
+/// mode say nothing about who can swap them.
+const REMOTE: [&str; 5] = ["nfs", "nfs4", "cifs", "smb3", "fuse"];
 
 /// One request. Unknown operations and unknown fields are refused; the
 /// operations without fields are empty struct variants so that holds for
@@ -200,8 +205,9 @@ pub struct Machine {
     pub own_units: Vec<String>,
     /// The `.mount` units in [`UNIT_DIR`] that someone else wrote.
     pub foreign_units: Vec<String>,
-    /// People's accounts (uid 1000 and up, not `nobody`): the only names
-    /// Samba may grant or set a password for.
+    /// Accounts in the `hearth-share` group with uid 1000 and up: the only
+    /// names Samba may grant or set a password for. The admin decides who
+    /// is in the group; `hearth` cannot reset anyone else's password.
     pub users: Vec<String>,
     /// Whether a folder can be changed by root alone: not a link, owned by
     /// root, writable by nobody else. Every folder above a path the
@@ -248,6 +254,21 @@ impl Machine {
         out
     }
 
+    /// Whether `path` lies on a file system a remote server controls.
+    fn on_remote(&self, path: &Path) -> bool {
+        self.findmnt["filesystems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|fs| fs["target"].as_str().is_some_and(|t| path.starts_with(t)))
+            .max_by_key(|fs| fs["target"].as_str().map_or(0, str::len))
+            .and_then(|fs| fs["fstype"].as_str())
+            .is_some_and(|kind| {
+                let base = kind.split('.').next().unwrap_or(kind);
+                REMOTE.contains(&base)
+            })
+    }
+
     fn mounted_at(&self, target: &Path) -> bool {
         self.findmnt["filesystems"]
             .as_array()
@@ -283,15 +304,17 @@ fn username(value: &str) -> Result<(), String> {
     }
 }
 
-/// A person's account that Samba may use: a valid name, uid 1000 or up.
-/// Root and system accounts are refused, so a share or a Samba password
-/// never grants what they can reach.
+/// An account Samba may use: a valid name in [`Machine::users`]. Root,
+/// system accounts and people outside the group are refused, so a share or
+/// a Samba password never grants what they can reach.
 fn person(machine: &Machine, name: &str) -> Result<(), String> {
     username(name)?;
     if machine.users.iter().any(|u| u == name) {
         Ok(())
     } else {
-        Err(format!("{name} is not a person's account on this machine"))
+        Err(format!(
+            "{name} is not in the hearth-share group, so Hearth does not share with it"
+        ))
     }
 }
 
@@ -328,8 +351,15 @@ fn mount_place(conf: &Conf, path: &Path) -> bool {
 }
 
 /// Refuses `path` unless every folder above it can be changed by root
-/// alone, so what was checked is what gets used.
+/// alone, so what was checked is what gets used, and unless it is on a
+/// local file system, where owner and mode mean that.
 fn safe_place(machine: &Machine, path: &Path) -> Result<(), String> {
+    if path.parent().is_some_and(|above| machine.on_remote(above)) {
+        return Err(format!(
+            "{} is on a network or FUSE file system, so Hearth cannot check it",
+            path.display()
+        ));
+    }
     for above in path.ancestors().skip(1) {
         if !(machine.root_only)(above) {
             return Err(format!(
@@ -463,6 +493,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 ));
             }
             safe_place(machine, &target)?;
+            file_safe("the mount point", &target)?;
             if machine.mounted_at(&target) {
                 return Err(format!(
                     "something is already mounted at {}",
@@ -526,6 +557,13 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 safe_place(machine, &point)?;
                 file_safe("the pool's mount point", &point)?;
                 let name = unit_name(&point);
+                let ours = machine.own_units.contains(&name);
+                if machine.mounted_at(&point) && !ours {
+                    return Err(format!(
+                        "something else is mounted at {}, so no pool goes there",
+                        point.display()
+                    ));
+                }
                 if machine.foreign_units.contains(&name) {
                     return Err(format!(
                         "{UNIT_DIR}/{name} was written by someone else, so it is not replaced"
@@ -542,10 +580,18 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     if !path.is_dir() || text.contains([':', ',', '=', ' ']) {
                         return Err(format!("{member} cannot be a pool member"));
                     }
-                    if !mount_place(conf, &path) || path.starts_with(&point) {
+                    if !mount_place(conf, &path)
+                        || path.starts_with(&point)
+                        || point.starts_with(&path)
+                    {
                         return Err(format!("{member} cannot be a member of this pool"));
                     }
                     safe_place(machine, &path)?;
+                    if machine.on_remote(&path) {
+                        return Err(format!(
+                            "{member} is on a network or FUSE file system, so it cannot be pooled"
+                        ));
+                    }
                     file_safe("a pool member", &path)?;
                     members.push(path);
                 }
@@ -588,6 +634,9 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 }
                 safe_place(machine, &path)?;
                 file_safe("a share's folder", &path)?;
+                if share.users.is_empty() {
+                    return Err(format!("Say who may use the share {}.", share.name));
+                }
                 for user in &share.users {
                     person(machine, user)?;
                 }
@@ -688,7 +737,8 @@ mod tests {
             ]}),
             findmnt: json!({ "filesystems": [
                 { "target": "/", "source": "/dev/sda1", "fstype": "ext4" },
-                { "target": "/tmp", "source": "tmpfs", "fstype": "tmpfs" }
+                { "target": "/tmp", "source": "tmpfs", "fstype": "tmpfs" },
+                { "target": "/tmp/nas", "source": "nas:/x", "fstype": "nfs4" }
             ]}),
             conf: Conf {
                 data_root: Some("/tmp".into()),
@@ -764,8 +814,9 @@ mod tests {
             panic!()
         };
         assert_eq!(args[3], "ro,nosuid,nodev", "nosuid and nodev are always on");
-        // Under a folder hearth could swap for a link.
+        // Under a folder hearth could swap for a link, or on a server.
         assert!(mount(json!([]), "/tmp/open/usb", "ext4").is_err());
+        assert!(mount(json!([]), "/tmp/nas/usb", "ext4").is_err());
         assert!(mount(json!([]), "/etc", "ext4").is_err());
         assert!(mount(json!([]), "/tmp/../etc", "ext4").is_err());
         assert!(mount(json!([]), "/tmp/usb", "proc").is_err());
@@ -806,6 +857,7 @@ mod tests {
         assert_eq!(units[0].0, unit_name(&dir.join("pool")));
         assert!(units[0].1.starts_with(UNIT_MARK));
         assert!(units[0].1.contains(&format!("What={}:{}", p("a"), p("b"))));
+        assert!(units[0].1.contains("Options=defaults,nosuid,nodev,"));
         assert!(ask(json!({ "op": "write_mount", "pools": [
             { "mount_point": p("pool"), "members": [p("a"), "/etc"] }
         ]}))
@@ -840,14 +892,12 @@ mod tests {
         };
         assert!(text.contains("invalid users = root") && text.contains("wide links = no"));
         // Only folders Hearth manages, and only people's accounts.
-        assert!(share("r", "/", json!([])).is_err());
+        assert!(share("r", "/", json!(["alex"])).is_err());
+        assert!(share("r", "/tmp", json!([])).is_err(), "nobody named");
         assert!(share("r", "/tmp", json!(["root"])).is_err());
         assert!(ask(json!({ "op": "smbpasswd", "username": "root", "password": "x" })).is_err());
         for name in ["global", "homes", "x]\n[evil", ""] {
-            assert!(ask(
-                json!({ "op": "samba_conf", "shares": [{ "name": name, "path": "/tmp" }] })
-            )
-            .is_err());
+            assert!(share(name, "/tmp", json!(["alex"])).is_err());
         }
         assert!(ask(json!({ "op": "samba_conf", "shares": [{ "name": "m", "path": "/tmp", "users": ["Root"] }] })).is_err());
         let steps =

@@ -207,8 +207,11 @@ helper mounts, shares and pools only under `/mnt/hearth` and the data root,
 and only where every folder above is owned by root and writable by nobody
 else, so keep the data root itself `root:root 0755` and give `hearth` the
 folders inside it (such as `AppData`). Mounts always get `nosuid,nodev`.
-Samba shares and passwords are for people's accounts (uid 1000 and up),
-never root.
+Samba shares and passwords are only for accounts you add to the
+`hearth-share` group (uid 1000 and up), never root, so Hearth cannot reset
+anyone else's password. Shares, pools and mount points on a network or FUSE
+file system are refused for pool members and mount points, since a server
+elsewhere controls those folders.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's

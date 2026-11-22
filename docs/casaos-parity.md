@@ -549,8 +549,11 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 - Every folder above a path the helper mounts at, unmounts, pools, or shares must be root-owned, not a link, and writable by nobody else. Otherwise `hearth` could swap a checked folder for a link before it is used.
 - Mounts always get `nosuid,nodev`, so a disk or a server cannot carry a setuid root program. A local source must be an unmounted partition, LUKS volume, or LVM volume.
 - `mkfs_ext4` refuses a partition that lsblk shows with any signature, including a file system, LUKS, RAID, LVM, or swap.
-- Samba shares must sit under `/mnt/hearth` or the data root. Their users, and `smbpasswd`, must be people's accounts (uid 1000 and up). Each share is written with `invalid users = root`, `guest ok = no`, `follow symlinks = no`, and `wide links = no`. The share names `homes`, `printers`, `print$`, and `ipc$` are refused.
-- A pool unit never replaces a `.mount` unit someone else wrote.
+- Samba shares must sit under `/mnt/hearth` or the data root and name at least one user. Their users, and `smbpasswd`, must be accounts in the `hearth-share` group with uid 1000 and up. The admin decides who is in the group. Each share is written with `invalid users = root`, `guest ok = no`, `follow symlinks = no`, and `wide links = no`. The share names `homes`, `printers`, `print$`, and `ipc$` are refused.
+- A pool unit never replaces a `.mount` unit someone else wrote, in any folder systemd reads. It never goes where something else is already mounted. Pools are mounted `nosuid,nodev` too, since a FUSE mount does not inherit those from its branches.
+- Pool members, and anything under a path being mounted, must be on a local file system. On NFS, CIFS, or FUSE, a server elsewhere decides what a folder's owner and mode mean.
+- The service unit uses no `ProtectHome`, `PrivateTmp`, or `ProtectSystem`. Each of those gives the helper its own mount namespace, and its mounts would then never reach the machine.
+- The lock is `/run/hearth-priv.lock`, mode `0600`, outside the folder `hearth` can enter, and a request waits at most a minute for it. The helper exits as soon as it has replied, so a client that sent nothing does not keep it alive.
 - One request runs at a time, under a lock. Files are written through a temporary file and a rename (kit's `write`).
 - A client has 10 seconds to send its request. A program has 2 minutes, except `mkfs.ext4`, which has 25.
 - `fuse_allow_other` is dropped. Root runs mergerfs and does not need `user_allow_other`, while adding it would let any user, `hearth` included, make `allow_other` FUSE mounts.

@@ -28,9 +28,12 @@ const READ_WAIT: Duration = Duration::from_secs(10);
 /// How long a program may run; formatting a large disk is the exception.
 const RUN_WAIT: Duration = Duration::from_secs(120);
 const MKFS_WAIT: Duration = Duration::from_secs(25 * 60);
-/// Held while a request changes anything, so two helpers never write the
-/// same file at once.
-const LOCK: &str = "/run/hearth/priv.lock";
+/// Held while a request is checked and done, so two helpers never write the
+/// same file at once. Outside /run/hearth, which `hearth` can enter, and
+/// readable by root alone: a lock anyone can open, anyone can hold.
+const LOCK: &str = "/run/hearth-priv.lock";
+/// How long a request waits for the one before it.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -45,6 +48,9 @@ async fn main() {
     let mut out = tokio::io::stdout();
     let _ = out.write_all(format!("{reply}\n").as_bytes()).await;
     let _ = out.flush().await;
+    // A client that never sent anything leaves a blocked read on standard
+    // input, which the runtime would wait for on the way out. Leave now.
+    std::process::exit(0);
 }
 
 async fn serve() -> Result<Vec<String>, String> {
@@ -71,7 +77,7 @@ async fn serve() -> Result<Vec<String>, String> {
     })?;
     // One request at a time from the check to the last step, so what was
     // checked is still true and no two write the same file.
-    let _lock = lock()?;
+    let _lock = lock().await?;
     let machine = read_machine().await;
     let steps = check::plan(request, &machine)?;
     let mut done = Vec::new();
@@ -84,17 +90,29 @@ async fn serve() -> Result<Vec<String>, String> {
     Ok(done)
 }
 
-fn lock() -> Result<std::fs::File, String> {
-    let _ = std::fs::create_dir_all(Path::new(LOCK).parent().unwrap_or(Path::new("/run")));
+async fn lock() -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
         .open(LOCK)
         .map_err(|e| format!("cannot open {LOCK}: {e}"))?;
-    file.lock()
-        .map_err(|e| format!("cannot lock {LOCK}: {e}"))?;
-    Ok(file)
+    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await
+            }
+            Err(e) => {
+                return Err(format!(
+                    "another request is still running ({e:?}); try again"
+                ))
+            }
+        }
+    }
 }
 
 /// The machine as it is now: disks, mounts, the conf file, own units.
@@ -137,16 +155,29 @@ fn root_only(path: &Path) -> bool {
         .is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
-/// People's accounts from `/etc/passwd`: uid 1000 and up, not `nobody`.
+/// The group whose members Samba may serve. The admin adds people to it.
+const SHARE_GROUP: &str = "hearth-share";
+
+/// Members of [`SHARE_GROUP`] whose accounts have uid 1000 and up and are
+/// not `nobody`, by `/etc/group` and `/etc/passwd`.
 fn people() -> Vec<String> {
-    std::fs::read_to_string("/etc/passwd")
-        .unwrap_or_default()
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let group = read("/etc/group");
+    let members: Vec<&str> = group
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.len() == 4 && fields[0] == SHARE_GROUP).then(|| fields[3])
+        })
+        .map(|list| list.split(',').filter(|m| !m.is_empty()).collect())
+        .unwrap_or_default();
+    read("/etc/passwd")
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(':');
             let name = fields.next()?;
             let uid: u32 = fields.nth(1)?.parse().ok()?;
-            (uid >= 1000 && uid != 65534).then(|| name.to_owned())
+            (uid >= 1000 && uid != 65534 && members.contains(&name)).then(|| name.to_owned())
         })
         .collect()
 }
@@ -165,11 +196,28 @@ fn read_conf() -> Conf {
     conf
 }
 
+/// Where else systemd finds mount units: fstab's generated ones, the
+/// runtime folder, and the distribution's.
+const OTHER_UNIT_DIRS: [&str; 5] = [
+    "/run/systemd/generator",
+    "/run/systemd/system",
+    "/run/systemd/transient",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
 /// The units in the unit folder that the helper wrote (`own`), or the
-/// `.mount` units someone else wrote.
+/// `.mount` units someone else wrote, in any folder systemd reads.
 fn units(own: bool) -> Vec<String> {
-    std::fs::read_dir(check::UNIT_DIR)
-        .into_iter()
+    let dirs: Vec<&str> = if own {
+        vec![check::UNIT_DIR]
+    } else {
+        std::iter::once(check::UNIT_DIR)
+            .chain(OTHER_UNIT_DIRS)
+            .collect()
+    };
+    dirs.into_iter()
+        .flat_map(std::fs::read_dir)
         .flatten()
         .flatten()
         .filter(|entry| {
