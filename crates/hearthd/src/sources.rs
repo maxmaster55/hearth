@@ -16,7 +16,7 @@ use hearth_proto::Source;
 use rusqlite::params;
 
 use crate::db::Db;
-use crate::store::Catalog;
+use crate::store::{self, Catalog};
 
 /// Largest zip download.
 const MAX_ZIP: u64 = 50 * 1024 * 1024;
@@ -178,15 +178,26 @@ fn current_copy(cache: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-/// The directory that holds `Apps/`: `dir` itself, or the first one found
-/// up to [`ROOT_DEPTH`] folders below it, shallowest first and in name order. This is CasaOS's
-/// `StoreRoot` walk, which is how a GitHub archive's top folder is skipped.
+/// The root of the store in `dir`: `dir` itself, or the first one found up
+/// to [`ROOT_DEPTH`] folders below it, shallowest first and in name order.
+/// This is CasaOS's `StoreRoot` walk, which is how a GitHub archive's top
+/// folder is skipped.
+///
+/// A v2 build output (`store.json` beside `apps/`, see
+/// [`store::is_v2`]) wins over a v1 `Apps/` anywhere in the tree: a store
+/// repository that publishes both has the same apps in each, and listing
+/// both would show every app twice.
 pub fn store_root(dir: &Path) -> Option<PathBuf> {
+    find_dir(dir, store::is_v2).or_else(|| find_dir(dir, |d| d.join("Apps").is_dir()))
+}
+
+/// The first folder, breadth first, that `wanted` accepts.
+fn find_dir(dir: &Path, wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let mut level = vec![dir.to_owned()];
     for depth in 0..=ROOT_DEPTH {
         let mut next = Vec::new();
         for dir in level {
-            if dir.join("Apps").is_dir() {
+            if wanted(&dir) {
                 return Some(dir);
             }
             if depth == ROOT_DEPTH {
@@ -249,9 +260,12 @@ fn listed(db: &Db, bundled: &Path, data: &Path) -> Vec<(Source, Option<PathBuf>)
             Kind::Dir => Some(PathBuf::from(&row.location)),
             Kind::Zip => current_copy(&cache_dir(data, row.id)),
         };
+        let root = dir.and_then(|dir| store_root(&dir));
+        // A v2 store names itself; otherwise the URL or folder does.
+        let named = root.as_deref().and_then(store::v2_store_id);
+        let mut name = named.unwrap_or_else(|| display_name(row.kind, &row.location));
         // Two stores can look alike: two folders named `store`, or one named
         // after the bundled catalog. The id tells them apart.
-        let mut name = display_name(row.kind, &row.location);
         if out.iter().any(|(s, _)| s.name == name) {
             name = format!("{name} #{}", row.id);
         }
@@ -265,7 +279,7 @@ fn listed(db: &Db, bundled: &Path, data: &Path) -> Vec<(Source, Option<PathBuf>)
                 error: row.error.unwrap_or_default(),
                 apps: 0,
             },
-            dir.and_then(|dir| store_root(&dir)),
+            root,
         ));
     }
     out
@@ -539,6 +553,22 @@ mod tests {
         let newer = current_copy(&dest).unwrap();
         assert_ne!(newer, copy);
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_store_with_both_layouts_is_read_as_v2_once() {
+        let dir = scratch("both");
+        let bytes = zip_of(&[
+            ("repo-main/Apps/Demo/docker-compose.yml", APP),
+            ("repo-main/dist/store.json", "{\"store_id\": \"both\"}"),
+            ("repo-main/dist/apps/demoapp/docker-compose.yml", APP),
+        ]);
+        let dest = dir.join("1");
+        install_zip(&bytes, &dest).unwrap();
+        let copy = current_copy(&dest).unwrap();
+        // The v2 `dist/` wins even though `Apps/` sits higher up.
+        assert_eq!(store_root(&copy), Some(copy.join("repo-main/dist")));
         let _ = std::fs::remove_dir_all(dir);
     }
 

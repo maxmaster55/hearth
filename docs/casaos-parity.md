@@ -128,7 +128,7 @@ Hearth's own "Not built" list (`README.md`) is the start: several servers in one
 | Feature | CasaOS | Hearth |
 | --- | --- | --- |
 | Bundled catalog of compose apps | Official store, published as a zip | **Have.** `catalog/Apps/*/docker-compose.yml`, twelve apps. `crates/hearthd/src/store.rs` |
-| CasaOS on-disk layout `Apps/<name>/docker-compose.yml` | `service/appstore.go` `BuildCatalog` walks that tree and accepts `.yaml` as a fallback | **Partial.** `store::entries` reads `Apps/` and `apps::compose_file` accepts `compose.yaml`, `compose.yml`, `docker-compose.yml`, `docker-compose.yaml`. It does not read `category-list.json`, `recommend-list.json`, `featured-apps.json`, or a v2 `dist/` |
+| CasaOS on-disk layout `Apps/<name>/docker-compose.yml` | `service/appstore.go` `BuildCatalog` walks that tree and accepts `.yaml` as a fallback | **Have.** `store::entries` reads `Apps/` and `apps::compose_file` accepts `compose.yaml`, `compose.yml`, `docker-compose.yml`, `docker-compose.yaml`. It reads `category-list.json` and `recommend-list.json`, and a v2 `dist/` (`store.json`, `apps/<id>/` with `meta.json`) wins over `Apps/` when both exist (`sources::store_root`, `store::is_v2`). It does not read `featured-apps.json` |
 | Third-party store sources | `POST /appstore` with a zip URL. The sample config registers the official `store/main.zip` and `bigbeartechworld/big-bear-casaos` (`app-management.conf.sample`). `UpdateCatalog` downloads the zip and finds the `Apps/` directory inside | **Missing.** `--catalog DIR` is one local folder (`crates/hearthd/src/main.rs`) |
 | Categories, recommendations, author filter, architecture filter | `GET /categories`, `GET /apps` filters, `category-list.json`, `recommend-list.json`. `ComposeAppStoreInfoList` drops apps whose `architectures` omit the host | **Partial.** Category is a free string on the app. Filters are client-side in `crates/web/src/lib.rs` (`sync_filters`). No architecture filter, no recommended row, no per-store grouping |
 | `x-casaos` title, tagline, description, icon, category, `port_map` | Top-level block. See the field matrix below | **Have** for those fields. `apps::Meta::parse`. Icon must be `http://` or `https://` |
@@ -428,7 +428,7 @@ v2 `dist/` is phase 2b only if phase 2's zip of a v1 store is not enough to inst
 
 **Contract.** `meta.json` fills the fields the v2 build removed from the compose file (`docs/specs/compose-and-x-casaos.md`, the "moves to meta.json" list). The bytes written to the stack folder are the store's `docker-compose.yml`, not a file Hearth assembled. `store.json`'s `store_id` is the source name.
 
-**Reuse.** The phase 2 source table. `kind` gains `v2`.
+**Reuse.** The phase 2 source table. Its `kind` stays the transport (folder or zip); v1 or v2 is read from the layout each time, since a source can change layout between refreshes.
 
 **Risks.** A store that publishes both `Apps/` and `dist/` must be detected as v2 when `store.json` exists, so Hearth does not list every app twice.
 
