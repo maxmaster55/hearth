@@ -1359,6 +1359,16 @@ def backups_and_restore(ws, tmp, on_disk):
     ws.send({"type": "set_backup_schedule", "id": "uptimekuma", "every": "daily"})
     daily = backups_state(lambda m: m["every"] == "daily")
     check("a daily schedule is kept, and nothing is taken at once", daily is not None and archives() == [first], daily)
+    db = sqlite3.connect(os.path.join(tmp, "data", "hearth.db"))
+    since = db.execute("SELECT last FROM backup_schedules WHERE app = 'uptimekuma'").fetchone()
+    db.close()
+    time.sleep(1.1)
+    ws.send({"type": "set_backup_schedule", "id": "uptimekuma", "every": "daily"})
+    backups_state(lambda m: m["every"] == "daily")
+    db = sqlite3.connect(os.path.join(tmp, "data", "hearth.db"))
+    again = db.execute("SELECT last FROM backup_schedules WHERE app = 'uptimekuma'").fetchone()
+    db.close()
+    check("choosing the same schedule again does not start the wait over", since and again == since, (since, again))
 
     time.sleep(1.1)  # A second apart, so the archives get different names.
     make_due()
@@ -1419,6 +1429,14 @@ def backups_and_restore(ws, tmp, on_disk):
     state, lines = ws.job("Restoring Uptime Kuma")
     check("an archive holding another folder is not restored", state == "failed" and any("more than this app" in l for l in lines)
           and open(on_disk).read() == before and not os.path.exists(os.path.join(stacks, "intruder")), lines[-1:])
+
+    with tempfile.TemporaryDirectory() as work:
+        os.symlink(stacks, os.path.join(work, "uptimekuma"))
+        subprocess.run(["tar", "-czf", os.path.join(folder, "uptimekuma-20200101-000003.tar.gz"), "-C", work, "uptimekuma"], check=True)
+    ws.send({"type": "restore", "id": "uptimekuma", "file": "uptimekuma-20200101-000003.tar.gz"})
+    state, lines = ws.job("Restoring Uptime Kuma")
+    check("an archive whose folder is a link is not restored", state == "failed" and any("not a folder" in l for l in lines)
+          and open(on_disk).read() == before and not os.path.islink(os.path.dirname(on_disk)), lines[-1:])
 
     broken = original.replace("louislam/uptime-kuma:1", "example/will-fail")
     archive("uptimekuma-20200101-000002.tar.gz", {"uptimekuma/compose.yaml": broken})
@@ -2006,7 +2024,9 @@ def after_restart(port):
     ws = Socket(port, COOKIE)
     hello = ws.of("hello")
     texts = [e["text"] for e in hello["events"]] if hello else []
-    check("the activity log survives a restart", "Jellyfin stopped" in texts and any("installed" in t for t in texts), texts[-3:])
+    # The page gets the newest 30; these come late in the run.
+    check("the activity log survives a restart", "The server is restarting (simulated)" in texts
+          and any("was restored from" in t for t in texts), texts[-3:])
     apps = ws.apps(lambda a: len(a) >= 8)
     check("pins survive a restart", apps and apps["jellyfin"]["pinned"])
     ws.sock.close()

@@ -40,22 +40,6 @@ fn period(every: BackupEvery) -> Option<u64> {
     }
 }
 
-fn every_name(every: BackupEvery) -> Option<&'static str> {
-    match every {
-        BackupEvery::Off => None,
-        BackupEvery::Daily => Some("daily"),
-        BackupEvery::Weekly => Some("weekly"),
-    }
-}
-
-fn every_from(name: &str) -> BackupEvery {
-    match name {
-        "daily" => BackupEvery::Daily,
-        "weekly" => BackupEvery::Weekly,
-        _ => BackupEvery::Off,
-    }
-}
-
 /// A Unix time as "20261115-003012" (UTC), for file names.
 fn stamp(unix: u64) -> String {
     let (days, secs) = (unix / 86_400, unix % 86_400);
@@ -133,7 +117,9 @@ fn every_for(shared: &Shared, id: &str) -> BackupEvery {
         .backup_schedules()
         .into_iter()
         .find(|(app, ..)| app == id)
-        .map_or(BackupEvery::Off, |(_, every, _)| every_from(&every))
+        .map_or(BackupEvery::Off, |(_, every, _)| {
+            BackupEvery::from_name(&every)
+        })
 }
 
 fn state(shared: &Shared, id: &str) -> ServerMsg {
@@ -157,9 +143,14 @@ pub fn page(shared: &Shared, id: &str) -> Reply {
 pub fn set_schedule(shared: &Shared, id: &str, every: BackupEvery) -> Reply {
     managed_file(shared, id)?;
     let name = find(shared, id).map_or_else(|_| apps::display_name(id), |a| a.name);
+    if every == every_for(shared, id) {
+        // Chosen again, say from another tab: the wait is not started over.
+        return Ok(vec![state(shared, id)]);
+    }
     // The first one comes a period from now, not at once: switching it on
     // does not stop the app straight away.
-    shared.db.set_backup_schedule(id, every_name(every), now());
+    let stored = (every != BackupEvery::Off).then(|| every.name());
+    shared.db.set_backup_schedule(id, stored, now());
     let text = match every {
         BackupEvery::Off => format!("{name} is no longer backed up on its own"),
         BackupEvery::Daily => format!("{name} is backed up every day from now on"),
@@ -238,17 +229,16 @@ pub fn backup(shared: &Arc<Shared>, id: &str) -> Result<String, String> {
 pub fn take_due(shared: &Arc<Shared>) {
     let at = now();
     for (id, every, last) in shared.db.backup_schedules() {
-        let Some(period) = period(every_from(&every)) else {
+        let Some(period) = period(BackupEvery::from_name(&every)) else {
             continue;
         };
         if at < last.saturating_add(period) {
             continue;
         }
-        match backup(shared, &id) {
-            Ok(_) => shared.db.set_backup_schedule(&id, Some(&every), at),
-            // Removed by hand, or never started: nothing to back up.
-            Err(_) if managed_file(shared, &id).is_err() => forget(shared, &id),
-            Err(_) => {}
+        // A failure (busy, or its folder away during a restore) is tried
+        // again on the next look; removing the app forgets its schedule.
+        if backup(shared, &id).is_ok() {
+            shared.db.set_backup_schedule(&id, Some(&every), at);
         }
     }
 }
@@ -281,7 +271,7 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
     };
     let (shared, id, name) = (shared.clone(), id.to_owned(), app.name.clone());
     let notice =
-        format!("Restoring {name} from {file}. It is stopped while its folder is replaced.");
+        format!("Restoring {name} from {file}. It is stopped while its folder is replaced, then started from the backup.");
     tokio::spawn(async move {
         let Ok(claim) = shared.jobs.claim(&id) else {
             return;
@@ -310,6 +300,29 @@ fn aside_of(shared: &Shared, id: &str) -> PathBuf {
     shared.config.stacks.join(format!("{id}.before-restore"))
 }
 
+/// Deletes the folder a restore replaced. Files an app's containers own
+/// can stop that; the folder is then renamed out of the way, so the next
+/// restore is not refused, and the admin is told where it is.
+fn set_aside(shared: &Shared, id: &str, aside: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(aside) {
+        let kept = shared
+            .config
+            .stacks
+            .join(format!("{id}.before-restore-{}", stamp(now())));
+        let place = match std::fs::rename(aside, &kept) {
+            Ok(()) => kept,
+            Err(_) => aside.to_owned(),
+        };
+        shared.emit(
+            Some(&apps::display_name(id)),
+            format!(
+                "The folder the restore replaced could not be deleted ({e}); it is kept at {}",
+                place.display()
+            ),
+        );
+    }
+}
+
 /// Runs a command, failing with the end of what it printed to stderr.
 async fn run(mut command: Command) -> Result<(), String> {
     let out = command
@@ -325,7 +338,8 @@ async fn run(mut command: Command) -> Result<(), String> {
 }
 
 /// The restore job: stop, swap the folder, start. Any failure leaves the
-/// old folder in place and the app as it was.
+/// old folder in place and the app as it was: running again if it was, and
+/// stopped if it was not.
 async fn put_back(
     shared: &Shared,
     id: &str,
@@ -340,7 +354,7 @@ async fn put_back(
     let dir = shared.config.stacks.join(id);
     let started = match &swapped {
         Ok(()) => match apps::compose_file(&dir) {
-            Some(file) => run(shared.compose(id, &file, &["up", "--detach", "--remove-orphans"]))
+            Some(file) => run(shared.compose_up(id, &file))
                 .await
                 .map_err(|e| format!("The restored app did not start: {e}")),
             None => Err("The backup has no compose file.".to_owned()),
@@ -349,10 +363,15 @@ async fn put_back(
     };
     let aside = aside_of(shared, id);
     let Err(reason) = started else {
-        let _ = std::fs::remove_dir_all(&aside);
+        set_aside(shared, id, &aside);
         return Ok(());
     };
     if swapped.is_ok() {
+        // What the failed `up` did start is stopped before the old folder
+        // comes back.
+        if let Some(file) = apps::compose_file(&dir) {
+            let _ = run(shared.compose(id, &file, &["stop"])).await;
+        }
         // The restored folder goes; the archive still has it.
         std::fs::remove_dir_all(&dir)
             .and_then(|()| std::fs::rename(&aside, &dir))
@@ -364,8 +383,7 @@ async fn put_back(
             })?;
         if !running.is_empty() {
             if let Some(file) = apps::compose_file(&dir) {
-                let _ =
-                    run(shared.compose(id, &file, &["up", "--detach", "--remove-orphans"])).await;
+                let _ = run(shared.compose_up(id, &file)).await;
             }
         }
     } else if !running.is_empty() {
@@ -405,6 +423,11 @@ async fn swap_in(shared: &Shared, id: &str, archive: &Path) -> Result<(), String
     .await;
     let (dir, aside) = (shared.config.stacks.join(id), aside_of(shared, id));
     let swapped = unpack.and_then(|_| {
+        // The one entry named `<id>` must be a real folder, not a link.
+        let real = std::fs::symlink_metadata(unpacked.join(id)).is_ok_and(|m| m.is_dir());
+        if !real {
+            return Err("The backup's folder is not a folder, so it was not restored.".to_owned());
+        }
         std::fs::rename(&dir, &aside)
             .map_err(|e| format!("Cannot move the app's folder aside: {e}"))?;
         std::fs::rename(unpacked.join(id), &dir).map_err(|e| {

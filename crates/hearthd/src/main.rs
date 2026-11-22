@@ -177,6 +177,12 @@ impl Shared {
         self.compose_on(self.side_for(id), id, file, args)
     }
 
+    /// `docker compose up` for one app, recreating what changed and
+    /// removing services the file no longer has.
+    pub fn compose_up(&self, id: &str, file: &Path) -> Command {
+        self.compose(id, file, &["up", "--detach", "--remove-orphans"])
+    }
+
     /// `docker compose` for one app on a chosen engine, for an install that
     /// has not recorded its engine yet.
     pub fn compose_on(&self, side: Side, id: &str, file: &Path, args: &[&str]) -> Command {

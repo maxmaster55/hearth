@@ -548,6 +548,26 @@ pub enum BackupEvery {
     Weekly,
 }
 
+impl BackupEvery {
+    /// Its name on the wire, as kept in the database.
+    pub fn name(self) -> &'static str {
+        match self {
+            BackupEvery::Off => "off",
+            BackupEvery::Daily => "daily",
+            BackupEvery::Weekly => "weekly",
+        }
+    }
+
+    /// The schedule a name stands for; anything else is off.
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "daily" => BackupEvery::Daily,
+            "weekly" => BackupEvery::Weekly,
+            _ => BackupEvery::Off,
+        }
+    }
+}
+
 /// One archive of an app's folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupFile {

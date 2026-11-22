@@ -172,12 +172,12 @@ pub trait Store {
     fn remotes(&self) -> Vec<Remote>;
     fn add_remote(&self, remote: &Remote) -> bool;
     fn remove_remote(&self, target: &str) -> bool;
-    /// Cloud drives, as (name, provider). Their logins are in rclone's config files.
     /// Apps backed up on their own: (app, `daily` or `weekly`, when the
     /// period last began, Unix seconds).
     fn backup_schedules(&self) -> Vec<(String, String, u64)>;
     /// Sets an app's schedule, counting from `since`; `None` turns it off.
     fn set_backup_schedule(&self, app: &str, every: Option<&str>, since: u64);
+    /// Cloud drives, as (name, provider). Their logins are in rclone's config files.
     fn clouds(&self) -> Vec<(String, String)>;
     fn add_cloud(&self, name: &str, provider: &str) -> bool;
     fn remove_cloud(&self, name: &str) -> bool;
@@ -475,9 +475,8 @@ impl Store for Db {
         self.run("read backup schedules", |c| {
             let mut statement =
                 c.prepare("SELECT app, every, last FROM backup_schedules ORDER BY app")?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
             rows.collect()
         })
         .unwrap_or_default()

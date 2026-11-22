@@ -133,6 +133,8 @@ impl Ui {
         if first {
             self.app_page.shown_for.clone_from(&app.id);
             dom::id("app-backups-panel").set_hidden(!app.managed);
+            self.html("app-backups", String::new());
+            dom::select("app-backup-every").set_value("off");
             if app.managed {
                 self.load(ClientMsg::Backups { id: app.id.clone() });
             }
@@ -286,11 +288,7 @@ impl Ui {
         if self.page != "app" || id != self.arg {
             return;
         }
-        dom::select("app-backup-every").set_value(match every {
-            BackupEvery::Off => "off",
-            BackupEvery::Daily => "daily",
-            BackupEvery::Weekly => "weekly",
-        });
+        dom::select("app-backup-every").set_value(every.name());
         let mut rows: String = files
             .iter()
             .map(|b| {
@@ -391,17 +389,17 @@ impl Ui {
 }
 
 pub(crate) fn wire() {
-    dom::listen_forever(&dom::id("app-backup-every"), "change", |_: web_sys::Event| {
-        let every = match dom::select("app-backup-every").value().as_str() {
-            "daily" => BackupEvery::Daily,
-            "weekly" => BackupEvery::Weekly,
-            _ => BackupEvery::Off,
-        };
-        with(|ui| {
-            let id = ui.arg.clone();
-            ui.request(ClientMsg::SetBackupSchedule { id, every });
-        });
-    });
+    dom::listen_forever(
+        &dom::id("app-backup-every"),
+        "change",
+        |_: web_sys::Event| {
+            let every = BackupEvery::from_name(&dom::select("app-backup-every").value());
+            with(|ui| {
+                let id = ui.arg.clone();
+                ui.request(ClientMsg::SetBackupSchedule { id, every });
+            });
+        },
+    );
     dom::listen_forever(&dom::id("app-backups"), "click", |e: web_sys::Event| {
         let Some(button) = dom::hit(&e, "[data-restore]") else {
             return;
@@ -414,7 +412,7 @@ pub(crate) fn wire() {
             return;
         };
         let body = format!(
-            "<p>{} is stopped, and its folder (compose file and data) is replaced by the backup from {}. Changes since then are lost. If it does not start, its folder is put back as it was.</p>",
+            "<p>{} is stopped, its folder (compose file and data) is replaced by the backup from {}, and it is started from that. Changes since then are lost. If it does not start, its folder is put back as it was.</p>",
             dom::esc(&name),
             dom::esc(&when),
         );

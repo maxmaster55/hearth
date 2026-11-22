@@ -11,7 +11,8 @@ use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
 use crate::{
-    accounts, apps, backups, cloud, disks, notify, now, preflight, runline, shares, store, update, Shared,
+    accounts, apps, backups, cloud, disks, notify, now, preflight, runline, shares, store, update,
+    Shared,
 };
 
 pub const NOTIFY_KEY: &str = "notify_url";
@@ -243,7 +244,9 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         }
         ClientMsg::SaveCompose { id, text } => save_compose(shared, id, text),
         ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
-        ClientMsg::Backup { id } => backups::backup(shared, &id).map(|text| vec![ServerMsg::Notice { text }]),
+        ClientMsg::Backup { id } => {
+            backups::backup(shared, &id).map(|text| vec![ServerMsg::Notice { text }])
+        }
         ClientMsg::Backups { id } => backups::page(shared, &id),
         ClientMsg::SetBackupSchedule { id, every } => backups::set_schedule(shared, &id, every),
         ClientMsg::Restore { id, file } => backups::restore(shared, &id, &file),
@@ -463,7 +466,7 @@ async fn set_app(shared: &Arc<Shared>, id: &str, running: bool) -> Reply {
         // A managed app that was taken down has no containers to start.
         let file = managed_file(shared, id)?;
         let name = app.name.clone();
-        let steps = vec![shared.compose(id, &file, &["up", "--detach", "--remove-orphans"])];
+        let steps = vec![shared.compose_up(id, &file)];
         spawn_job(
             shared,
             id,
@@ -508,7 +511,7 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     };
     let steps = vec![
         shared.compose(&app.id, &file, &["pull"]),
-        shared.compose(&app.id, &file, &["up", "--detach", "--remove-orphans"]),
+        shared.compose_up(&app.id, &file),
     ];
     let (name, id) = (app.name.clone(), app.id.clone());
     let images: Vec<String> = app.containers.iter().map(|c| c.image.clone()).collect();
@@ -872,7 +875,7 @@ fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     let name = find(shared, &id)
         .map(|a| a.name)
         .unwrap_or_else(|_| apps::display_name(&id));
-    let steps = vec![shared.compose(&id, &file, &["up", "--detach", "--remove-orphans"])];
+    let steps = vec![shared.compose_up(&id, &file)];
     let title = name.clone();
     spawn_job(
         shared,
