@@ -3,6 +3,7 @@
 //! One task samples the machine every second, others poll Docker, and every
 //! browser tab gets its own WebSocket fed from them all.
 
+mod adopt;
 mod alerts;
 mod apps;
 mod db;
@@ -171,12 +172,7 @@ impl Shared {
 
     /// The variables every compose command for app `id` gets.
     pub fn compose_vars(&self, id: &str) -> Vec<(&'static str, String)> {
-        vec![
-            ("AppID", id.to_owned()),
-            ("PUID", self.config.owner.0.to_string()),
-            ("PGID", self.config.owner.1.to_string()),
-            ("TZ", timezone()),
-        ]
+        compose_vars(id, self.config.owner)
     }
 
     /// Asks Docker for its containers and publishes the app list.
@@ -286,6 +282,74 @@ impl Shared {
     }
 }
 
+/// `--import-casaos`: prints the report, and with `--apply` carries it out.
+/// Returns the exit code: 0 when nothing was skipped or failed.
+async fn import_casaos(
+    args: &Args,
+    root: &Path,
+    stacks: &Path,
+    data_root: &Path,
+    owner: (u32, u32),
+    db: &Db,
+) -> i32 {
+    let options = adopt::Options {
+        root: root.to_owned(),
+        conf: args.casaos_conf.clone(),
+        stacks: if args.in_place {
+            root.join("apps")
+        } else {
+            stacks.to_owned()
+        },
+        data_root: data_root.to_owned(),
+        data: args.data.clone(),
+        owner,
+        in_place: args.in_place,
+    };
+    let plan = adopt::plan(&options, |id| {
+        apps::compose_file(&options.stacks.join(id)).is_some()
+    });
+    for line in &plan.lines {
+        println!("{line}");
+    }
+    if !args.apply {
+        println!(
+            "Dry run: nothing was changed. Run again with --apply to adopt {} {}.",
+            plan.apps.len(),
+            if plan.apps.len() == 1 { "app" } else { "apps" }
+        );
+        return i32::from(plan.skipped > 0);
+    }
+    // A CasaOS install is dockerd: its containers and project names are
+    // there, not on Kiri.
+    let docker = Docker::new(args.docker.clone(), Vec::new()).with_host(
+        args.docker_host
+            .as_deref()
+            .unwrap_or("unix:///var/run/docker.sock"),
+    );
+    let (lines, failed) = adopt::apply(&plan, &options, db, &docker).await;
+    for line in &lines {
+        println!("{line}");
+    }
+    if args.in_place {
+        println!(
+            "Start hearthd with --stacks {} so it manages the files in place.",
+            options.stacks.display()
+        );
+    }
+    i32::from(plan.skipped + failed > 0)
+}
+
+/// The variables every compose command for app `id` gets, for a data
+/// folder owned by `owner`.
+pub fn compose_vars(id: &str, owner: (u32, u32)) -> Vec<(&'static str, String)> {
+    vec![
+        ("AppID", id.to_owned()),
+        ("PUID", owner.0.to_string()),
+        ("PGID", owner.1.to_string()),
+        ("TZ", timezone()),
+    ]
+}
+
 /// The zone name apps should use, as the system has it configured.
 fn timezone() -> String {
     std::env::var("TZ")
@@ -310,6 +374,10 @@ struct Args {
     demo: bool,
     terminal: bool,
     power: bool,
+    import_casaos: Option<PathBuf>,
+    casaos_conf: PathBuf,
+    apply: bool,
+    in_place: bool,
 }
 
 const HELP: &str = "\
@@ -333,6 +401,13 @@ hearthd [options]
                     main engine is Kiri (default: unix:///var/run/docker.sock)
   --demo            simulate Docker with the bundled fake-docker
 
+Moving from CasaOS (prints a report and exits; nothing starts without --apply):
+  --import-casaos DIR  adopt the apps in DIR/apps, usually /var/lib/casaos,
+                    on Docker Engine (or the engine --docker-host names)
+  --casaos-conf FILE  CasaOS's store list (default /etc/casaos/app-management.conf)
+  --apply           do what the report said: copy, create folders, compose up
+  --adopt-in-place  manage the files where CasaOS keeps them instead of copying
+
 Off unless asked for, because each is as powerful as a root shell:
   --allow-terminal  a web terminal on the host and inside containers
   --files DIR       a file browser confined to DIR
@@ -353,6 +428,10 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         terminal: false,
         power: false,
+        import_casaos: None,
+        casaos_conf: PathBuf::from("/etc/casaos/app-management.conf"),
+        apply: false,
+        in_place: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -372,6 +451,10 @@ fn parse_args() -> Result<Args, String> {
             "--docker-fallback-host" => args.fallback_host = value("a socket URI")?,
             "--files" => args.files = Some(value("a folder")?.into()),
             "--demo" => args.demo = true,
+            "--import-casaos" => args.import_casaos = Some(value("a folder")?.into()),
+            "--casaos-conf" => args.casaos_conf = value("a file")?.into(),
+            "--apply" => args.apply = true,
+            "--adopt-in-place" => args.in_place = true,
             "--allow-terminal" => args.terminal = true,
             "--allow-power" => args.power = true,
             "-h" | "--help" => {
@@ -388,6 +471,9 @@ fn parse_args() -> Result<Args, String> {
 async fn main() {
     hearth_kit::init("hearthd");
     let args = parse_args().unwrap_or_else(|message| die(message));
+    if args.demo && args.import_casaos.is_some() {
+        die("--import-casaos works on a real engine; it cannot be combined with --demo");
+    }
     if !args.web.join("index.html").is_file() {
         die(format!(
             "no index.html in {}; pass --web or run from the project root",
@@ -480,6 +566,10 @@ async fn main() {
     };
     #[cfg(not(unix))]
     let owner = (1000, 1000);
+
+    if let Some(root) = &args.import_casaos {
+        std::process::exit(import_casaos(&args, root, &stacks, &data_root, owner, &db).await);
+    }
 
     let auth = Arc::new(auth::Auth::new(db.clone(), "hearth_session"));
     // Only for the default data folder: a custom one is a separate install.

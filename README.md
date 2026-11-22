@@ -119,8 +119,12 @@ light or dark setting.
 - **Store.** One-click installs from a catalog of compose files. You see,
   and can change, the file before it is written. Add more stores by URL
   (a CasaOS app store zip, such as the official one or Big Bear's) or by a
-  folder on the server; they are downloaded again twice a day.
-- **Updates.** Compares each image with its registry without pulling.
+  folder on the server; they are downloaded again twice a day. Custom
+  install takes a pasted compose file or `docker run` line, and Clone
+  copies an installed app under a new name.
+- **Updates.** Compares each image with its registry without pulling, and
+  offers a store's new compose file for an app installed from it (never
+  over a file you edited).
 - **Alerts.** A disk filling up, a failing drive, high temperature, an app
   that crashed. Shown on Home and, if you give an address, pushed through
   ntfy or a webhook.
@@ -144,6 +148,7 @@ light or dark setting.
 | `--docker-host URI` | the CLI's own | Engine socket, set as `DOCKER_HOST`; `unix:///run/kiri/docker.sock` is Kiri |
 | `--docker-fallback-host URI` | `unix:///var/run/docker.sock` | Docker Engine for files Kiri refuses; only used when the main engine is Kiri |
 | `--demo` | off | Simulate Docker with `fake-docker` |
+| `--import-casaos DIR` | off | Report how CasaOS's apps would be adopted, then exit; with `--apply`, adopt them |
 | `--allow-terminal` | off | Web terminal on the host and in containers |
 | `--files DIR` | off | File browser confined to `DIR` |
 | `--allow-power` | off | Restart and shut down from the UI |
@@ -162,6 +167,15 @@ than local, a GPU). Such a file is installed on Docker Engine at
 `--docker-fallback-host` instead, and the store says so before you install;
 if Docker Engine is not answering there, it cannot be installed. An app stays
 on the engine it was installed on.
+
+**Moving from CasaOS.** `hearthd --import-casaos /var/lib/casaos` prints
+what it would adopt and changes nothing. Each app keeps its Compose project
+name, so its running containers are taken over rather than recreated; an app
+whose project name Hearth cannot use, or which keeps data next to its compose
+file, is skipped with the reason (use `--adopt-in-place` for the latter).
+Store URLs from `/etc/casaos/app-management.conf` are added. Run it again
+with `--apply` to do it. The exit code is 1 when anything was skipped. Leave
+CasaOS installed but stopped until `/DATA` mounts at boot without it.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's

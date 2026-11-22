@@ -1,0 +1,4 @@
+name: _bad
+services:
+  web:
+    image: example/bad:1

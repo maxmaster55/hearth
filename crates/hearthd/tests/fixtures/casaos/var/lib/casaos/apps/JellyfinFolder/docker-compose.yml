@@ -1,0 +1,12 @@
+name: jellyfin
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:10.9
+    volumes:
+      - /DATA/AppData/$AppID/config:/config
+      - /DATA/Media:/media
+x-casaos:
+  id: com.example.jellyfin
+  title:
+    en_us: Jellyfin
+  port_map: "8096"
