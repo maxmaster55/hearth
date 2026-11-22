@@ -64,7 +64,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
                 if draft {
                     stage.draft.clone()
                 } else {
-                    stage.applied.clone()
+                    stage.applied().clone()
                 }
             };
             let (name, text) = file(&config, kind, &shared.run);
@@ -184,7 +184,7 @@ fn wake(shared: &Shared, mac: &str) -> Result<Vec<ServerMsg>, String> {
             .stage
             .lock()
             .unwrap()
-            .applied
+            .applied()
             .lan
             .address
             .parse()
@@ -207,7 +207,7 @@ fn add_peer(shared: &Shared, name: String) -> Result<Vec<ServerMsg>, String> {
     let name = name.trim().to_owned();
     let (mut config, running) = {
         let stage = shared.stage.lock().unwrap();
-        (stage.draft.clone(), stage.applied.clone())
+        (stage.draft.clone(), stage.applied().clone())
     };
     if config.vpn.private_key.is_empty() {
         config.vpn.private_key = keys::pair().0;

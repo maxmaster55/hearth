@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+pub use hearth_kit::host::is_root;
+use hearth_kit::host::{find, output, write};
+
 use hearth_proto::net::{Band, Config, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -127,31 +130,6 @@ const TOOLS: [(&str, &str); 7] = [
     ("tc", "fair sharing"),
 ];
 
-/// The full path of a program on `PATH`.
-fn find(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .chain([PathBuf::from("/usr/sbin"), PathBuf::from("/sbin")])
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Runs a program and returns what it printed, or why it failed.
-async fn output(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(find(program).unwrap_or_else(|| program.into()))
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("{program}: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!("{program} {}: {}", args.join(" "), err.trim()))
-    }
-}
-
 /// A program Beacon keeps running, and the settings it was started with.
 #[derive(Default)]
 struct Service {
@@ -215,27 +193,11 @@ struct Children {
     pppd: Service,
 }
 
-/// Whether this process may change the network.
-pub fn is_root() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid() == 0)
-        .unwrap_or(false)
-}
-
 pub struct Real {
     /// Beacon's own folder for generated files, leases and the DNS log.
     run: PathBuf,
     root: bool,
     children: Mutex<Children>,
-}
-
-fn write(path: &Path, text: &str, secret: bool) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let describe = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    std::fs::write(path, text).map_err(describe)?;
-    let mode = if secret { 0o640 } else { 0o644 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(describe)
 }
 
 impl Real {
@@ -555,32 +517,21 @@ impl Real {
     /// no longer has.
     fn sync_units(&self, rendered: &Rendered, log: &mut Vec<String>) -> Result<(), String> {
         let dir = Path::new(NETWORKD_DIR);
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {NETWORKD_DIR}: {e}"))?;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let ours = name.starts_with(UNIT_PREFIX);
-                if ours && !rendered.networkd.iter().any(|(wanted, _)| *wanted == name) {
-                    let _ = std::fs::remove_file(entry.path());
-                    log.push(format!("Removed {name}."));
-                }
-            }
-        }
-        for (name, text) in &rendered.networkd {
-            let path = dir.join(name);
-            let secret = render::secret_file(name);
-            write(&path, text, secret)?;
-            if secret {
+        let done = hearth_kit::host::sync_units(
+            dir,
+            UNIT_PREFIX,
+            &rendered.networkd,
+            render::secret_file,
+        )?;
+        for (name, _) in &rendered.networkd {
+            if render::secret_file(name) {
                 // networkd runs as its own user and must read the key.
                 let _ = std::process::Command::new("chgrp")
-                    .args(["systemd-network", &path.to_string_lossy()])
+                    .args(["systemd-network", &dir.join(name).to_string_lossy()])
                     .status();
             }
         }
-        log.push(format!(
-            "Wrote {} units to {NETWORKD_DIR}.",
-            rendered.networkd.len()
-        ));
+        log.extend(done);
         Ok(())
     }
 

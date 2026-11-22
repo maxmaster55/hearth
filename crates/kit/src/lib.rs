@@ -1,11 +1,14 @@
 //! What Hearth's servers share: the database, login, the job runner,
-//! notifications and the plumbing around an axum server.
+//! notifications, the machine's programs and files, the apply-then-confirm
+//! shape of risky changes, and the plumbing around an axum server.
 
 pub mod alerts;
 pub mod auth;
 pub mod db;
+pub mod host;
 pub mod jobs;
 pub mod notify;
+pub mod stage;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

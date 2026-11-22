@@ -225,7 +225,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     let mut was_up: Option<bool> = None;
     let mut connected: Vec<u32> = Vec::new();
     loop {
-        let config = shared.stage.lock().unwrap().applied.clone();
+        let config = shared.stage.lock().unwrap().applied().clone();
         let mut seen: Observed = shared.system.observe(&config).await;
         let dt = last.elapsed().as_secs_f64().max(0.001);
         last = Instant::now();
@@ -468,14 +468,14 @@ pub async fn latency_loop(shared: Arc<Shared>) {
         let (active, target) = {
             let stage = shared.stage.lock().unwrap();
             let target = stage
-                .applied
+                .applied()
                 .dns
                 .upstream
                 .iter()
                 .find(|server| server.parse::<std::net::Ipv4Addr>().is_ok())
                 .cloned()
                 .unwrap_or_else(|| "1.1.1.1".into());
-            (render::active(&stage.applied), target)
+            (render::active(stage.applied()), target)
         };
         if active {
             let reply = shared.system.ping(&target).await;
@@ -487,7 +487,7 @@ pub async fn latency_loop(shared: Arc<Shared>) {
 
 /// Fetches the blocklists now. Says what happened as an event.
 pub async fn update_lists(shared: &Arc<Shared>) {
-    let config = shared.stage.lock().unwrap().applied.clone();
+    let config = shared.stage.lock().unwrap().applied().clone();
     let file = shared.run.join("blocklist.conf");
     let wanted = !blocklist::sources(&config).is_empty();
     if shared.system.is_demo() {
@@ -541,7 +541,7 @@ pub async fn lists_loop(shared: Arc<Shared>) {
 pub async fn ddns_loop(shared: Arc<Shared>) {
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
-        let ddns = shared.stage.lock().unwrap().applied.ddns.clone();
+        let ddns = shared.stage.lock().unwrap().applied().ddns.clone();
         let address = shared.snapshot.borrow().internet.address.clone();
         let stale = shared.db.get(DDNS_KEY).as_deref() != Some(address.as_str());
         if ddns.enabled && !address.is_empty() && stale && !shared.system.is_demo() {

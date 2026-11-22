@@ -6,9 +6,9 @@
 //! undoes itself.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use hearth_proto::net::{Config, ServerMsg, Staged};
+use hearth_kit::stage::{apply_or_restore, confirm_time, Staged};
+use hearth_proto::net::{Config, ServerMsg};
 
 use crate::db::Store;
 use crate::{blocklist, demo, keys, validate, Shared};
@@ -16,30 +16,13 @@ use crate::{blocklist, demo, keys, validate, Shared};
 const APPLIED_KEY: &str = "applied";
 const DRAFT_KEY: &str = "draft";
 
-struct Pending {
-    previous: Config,
-    deadline: Instant,
-    /// What changed, for the record once it is kept.
-    note: String,
-    generation: u64,
-}
+/// Tests shorten the wait for Keep with this.
+const CONFIRM_VAR: &str = "BEACON_CONFIRM_SECS";
 
 pub struct Stage {
-    /// What the system is running now.
-    pub applied: Config,
+    /// What the system is running now, and the change waiting for Keep.
+    staged: Staged<Config>,
     pub draft: Config,
-    pending: Option<Pending>,
-    generation: u64,
-}
-
-/// How long an applied change waits to be kept.
-fn confirm_time() -> Duration {
-    // Tests shorten it.
-    let seconds = std::env::var("BEACON_CONFIRM_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
-    Duration::from_secs(seconds)
 }
 
 impl Stage {
@@ -65,16 +48,19 @@ impl Stage {
         });
         let draft = read(DRAFT_KEY).unwrap_or_else(|| applied.clone());
         Stage {
-            applied,
+            staged: Staged::new(applied),
             draft,
-            pending: None,
-            generation: 0,
         }
+    }
+
+    /// What the system is running now.
+    pub fn applied(&self) -> &Config {
+        self.staged.applied()
     }
 
     /// The configuration that is known to be good: what was last kept.
     pub fn kept(&self) -> &Config {
-        self.pending.as_ref().map_or(&self.applied, |p| &p.previous)
+        self.staged.kept()
     }
 }
 
@@ -88,16 +74,11 @@ fn redact(mut config: Config) -> Config {
 pub fn message(shared: &Shared) -> ServerMsg {
     let stage = shared.stage.lock().unwrap();
     let registry = shared.registry.lock().unwrap();
-    ServerMsg::Staged(Staged {
-        changes: validate::changes(&stage.applied, &stage.draft, &|mac| registry.name_of(mac)),
-        applied: redact(stage.applied.clone()),
+    ServerMsg::Staged(hearth_proto::net::Staged {
+        changes: validate::changes(stage.applied(), &stage.draft, &|mac| registry.name_of(mac)),
+        applied: redact(stage.applied().clone()),
         draft: redact(stage.draft.clone()),
-        confirm: stage.pending.as_ref().map(|pending| {
-            pending
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs() as u32
-        }),
+        confirm: stage.staged.waiting().map(|left| left.as_secs() as u32),
     })
 }
 
@@ -136,7 +117,7 @@ pub fn set_draft(shared: &Shared, mut config: Config) -> Result<(), String> {
 pub fn discard(shared: &Shared) {
     {
         let mut stage = shared.stage.lock().unwrap();
-        stage.draft = stage.applied.clone();
+        stage.draft = stage.applied().clone();
         let json = serde_json::to_string(&stage.draft).expect("configurations serialise");
         shared.db.set(DRAFT_KEY, &json);
     }
@@ -146,7 +127,7 @@ pub fn discard(shared: &Shared) {
 /// Puts the saved configuration on the system when the server starts, so
 /// the router routes after a reboot without anyone opening the page.
 pub async fn start(shared: &Arc<Shared>) {
-    let config = shared.stage.lock().unwrap().applied.clone();
+    let config = shared.stage.lock().unwrap().applied().clone();
     let _guard = shared.applying.lock().await;
     match shared.system.apply(&config).await {
         Ok(_) => {}
@@ -159,52 +140,44 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
     let _guard = shared.applying.lock().await;
     let (draft, previous, note) = {
         let stage = shared.stage.lock().unwrap();
-        if stage.pending.is_some() {
+        if stage.staged.waiting().is_some() {
             return Err("Press Keep or go back first: the last change is still waiting.".into());
         }
-        if stage.draft == stage.applied {
+        if stage.draft == *stage.applied() {
             return Err("There is nothing to apply.".into());
         }
         let registry = shared.registry.lock().unwrap();
-        let changes = validate::changes(&stage.applied, &stage.draft, &|mac| registry.name_of(mac));
+        let changes =
+            validate::changes(stage.applied(), &stage.draft, &|mac| registry.name_of(mac));
         (
             stage.draft.clone(),
-            stage.applied.clone(),
+            stage.applied().clone(),
             changes.join("; "),
         )
     };
-    if let Err(message) = shared.system.apply(&draft).await {
-        // Whatever half-happened, put the earlier settings back.
-        let _ = shared.system.apply(&previous).await;
+    // Whatever half-happened on a failure, the earlier settings go back.
+    if let Err(message) = apply_or_restore(shared.system.apply(&draft), || {
+        shared.system.apply(&previous)
+    })
+    .await
+    {
         return Err(format!(
             "That could not be applied, so the earlier settings are still in place. {message}"
         ));
     }
-    let wait = confirm_time();
-    let generation = {
-        let mut stage = shared.stage.lock().unwrap();
-        stage.generation += 1;
-        stage.applied = draft;
-        stage.pending = Some(Pending {
-            previous,
-            deadline: Instant::now() + wait,
-            note,
-            generation: stage.generation,
-        });
-        stage.generation
-    };
+    let wait = confirm_time(CONFIRM_VAR);
+    let generation = shared
+        .stage
+        .lock()
+        .unwrap()
+        .staged
+        .applied_now(draft, note, wait);
     *shared.asleep_sent.lock().unwrap() = None;
     broadcast(shared);
     let shared = shared.clone();
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
-        let still_waiting = shared
-            .stage
-            .lock()
-            .unwrap()
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation == generation);
+        let still_waiting = shared.stage.lock().unwrap().staged.expired(generation);
         if still_waiting {
             let why = "Nobody pressed Keep in time, so the earlier settings are back.";
             let _ = revert(&shared, why).await;
@@ -218,17 +191,16 @@ pub async fn keep(shared: &Arc<Shared>) -> Result<(), String> {
     let _guard = shared.applying.lock().await;
     let lists_changed = {
         let mut stage = shared.stage.lock().unwrap();
-        let pending = stage
-            .pending
-            .take()
+        let (note, previous) = stage
+            .staged
+            .keep()
             .ok_or("There is nothing waiting to be kept.")?;
-        let json = serde_json::to_string(&stage.applied).expect("configurations serialise");
+        let applied = stage.applied();
+        let json = serde_json::to_string(applied).expect("configurations serialise");
         shared.db.set(APPLIED_KEY, &json);
-        shared
-            .db
-            .add_revision(hearth_kit::now(), &pending.note, &json);
-        blocklist::sources(&stage.applied) != blocklist::sources(&pending.previous)
-            || stage.applied.dns.allow != pending.previous.dns.allow
+        shared.db.add_revision(hearth_kit::now(), &note, &json);
+        blocklist::sources(applied) != blocklist::sources(&previous)
+            || applied.dns.allow != previous.dns.allow
     };
     shared.emit("New settings were applied and kept.");
     if lists_changed {
@@ -242,15 +214,13 @@ pub async fn keep(shared: &Arc<Shared>) -> Result<(), String> {
 /// so the change can be corrected and tried again.
 pub async fn revert(shared: &Arc<Shared>, why: &str) -> Result<(), String> {
     let _guard = shared.applying.lock().await;
-    let previous = {
-        let mut stage = shared.stage.lock().unwrap();
-        let pending = stage
-            .pending
-            .take()
-            .ok_or("There is nothing to go back from.")?;
-        stage.applied = pending.previous.clone();
-        pending.previous
-    };
+    let previous = shared
+        .stage
+        .lock()
+        .unwrap()
+        .staged
+        .take_back()
+        .ok_or("There is nothing to go back from.")?;
     let result = shared.system.apply(&previous).await;
     *shared.asleep_sent.lock().unwrap() = None;
     shared.emit(why);
