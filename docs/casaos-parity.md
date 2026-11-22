@@ -194,7 +194,7 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | List block devices that are not mounted | `GET /v1/disks` | **Have** with `--allow-mount` (phase 8): every disk and what is on it, from `lsblk` (`crates/hearthd/src/disks.rs`) |
 | Mount and unmount an existing filesystem | `POST/DELETE /v2/local_storage/mount`, `DELETE /v1/disks` | **Have** (phase 8), through `hearth-priv`, undone unless kept within a minute |
 | Format, create a storage volume, remove it | `PUT /v1/storage` format, `POST /v1/storage`, `DELETE /v1/storage` | **Missing** |
-| Merge disks with mergerfs ("CasaOS HD" at `/DATA`) | `GET/POST /v2/local_storage/merge`, `POST /merge/init`. OpenAPI `Merge` defaults `fstype` to `fuse.mergerfs`, `mount_point` example `/DATA`, options `defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M` | **Missing** |
+| Merge disks with mergerfs ("CasaOS HD" at `/DATA`) | `GET/POST /v2/local_storage/merge`, `POST /merge/init`. OpenAPI `Merge` defaults `fstype` to `fuse.mergerfs`, `mount_point` example `/DATA`, options `defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M` | **Have** (phase 9): a pool at the data root from disks mounted in `/mnt/hearth`, with those options plus `nosuid,nodev` |
 | USB auto-mount | `GET/PUT /v1/usb/usb-auto-mount`. Installer enables `devmon@devmon` and points udevil at `/DATA` (`get` `casaos.sh` `Configuration_Addons`) | **Have** (phase 8): `devmon@hearth` from the udevil package, turned on and off through `hearth-priv` |
 | Per-interface network, CPU power | `GetSystemUtilization` | **Partial.** Hearth sums physical NICs and skips `lo`, `docker`, `veth`, `br-`, `virbr`, `tailscale`, `tun`, `tap`, `wg`. No power reading |
 
@@ -596,6 +596,14 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 **Risks.** A pool that hides the member disks. The UI keeps listing the members. Creating the pool does not move files; the first create on a non-empty `/DATA` is refused unless the directory is already a mergerfs mount (the migration case).
 
 **Tests.** A shim `mergerfs` and a shim `systemctl` record the arguments. Cargo test checks the option string matches the OpenAPI example. No CI machine formats or mounts a real pool.
+
+**As built.** The storage page's Pool row opens a chooser of the disks mounted in `/mnt/hearth`, and saving sends `SetPool`. `hearthd` reads the current members back from the helper's unit (`What=`), and the unit's text is rendered and parsed in one place (`crates/kit/src/places.rs`). Details beyond the text above:
+
+- The helper's `write_mount` now does the whole change. It stops and disables pools it no longer names, writes the units and drop-ins, runs `daemon-reload`, then enables and restarts each pool. Members must be disks mounted at their folder, not plain folders.
+- The point must be empty, or Hearth's own pool. A mergerfs mount someone else made there, such as CasaOS's `/DATA`, is unmounted and taken over: that is the migration case. Anything else mounted there is refused.
+- `RequiresMountsFor=` drop-ins (`hearth-pool.conf`) go to `docker.service` and `kiri.service` only, not `hearthd.service`. If the pool fails to mount, `hearthd` must still start, so the admin can fix it from the page.
+- `hearthd` refuses any pool change while an app runs, since the pool is remounted. A member leaving the pool is refused while a managed app has a bind source under the data root that exists on that member's disk; the error names the apps.
+- A pool change that fails is put back at once (kit's `apply_or_restore`). One that works waits for Keep, like a mount, and goes back to the previous members if nobody keeps it.
 
 ### Phase 10 — Format a partition
 

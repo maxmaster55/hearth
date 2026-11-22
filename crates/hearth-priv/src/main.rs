@@ -247,8 +247,22 @@ async fn run(step: Step) -> Result<(), String> {
         Step::Mkdir(path) => std::fs::create_dir_all(&path)
             .map_err(|e| format!("cannot create {}: {e}", path.display())),
         Step::Write { path, text } => write(&path, &text, false),
-        Step::SyncPools { units } => {
+        Step::SyncPools { units, requires } => {
             let dir = Path::new(check::UNIT_DIR);
+            for engine in check::ENGINE_UNITS {
+                let folder = dir.join(format!("{engine}.d"));
+                let path = folder.join(check::POOL_DROPIN);
+                match &requires {
+                    Some(text) => {
+                        std::fs::create_dir_all(&folder)
+                            .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+                        write(&path, text, false)?;
+                    }
+                    None if is_own_unit(&path) => std::fs::remove_file(&path)
+                        .map_err(|e| format!("cannot remove {}: {e}", path.display()))?,
+                    None => {}
+                }
+            }
             for (name, text) in &units {
                 write(&dir.join(name), text, false)?;
             }

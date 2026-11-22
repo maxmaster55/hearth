@@ -159,7 +159,7 @@ light or dark setting.
 | `--allow-terminal` | off | Web terminal on the host and in containers |
 | `--files DIR` | off | File browser confined to `DIR` |
 | `--allow-power` | off | Restart and shut down from the UI, through `hearth-priv` (below) |
-| `--allow-mount` | off | List disks, mount and unmount them (each change undone unless kept within a minute), and turn USB auto-mount on or off, through `hearth-priv` |
+| `--allow-mount` | off | List disks, mount and unmount them, join them into a mergerfs pool at the data root (each change undone unless kept within a minute), and turn USB auto-mount on or off, through `hearth-priv` |
 
 A new install uses the compose file's `name` as the stack folder, the Compose
 project name, and `AppID`. An app installed by an older Hearth used the
@@ -186,7 +186,7 @@ with `--apply` to do it. The exit code is 1 when anything was skipped. Leave
 CasaOS installed but stopped until `/DATA` mounts at boot without it.
 
 **Root work goes through `hearth-priv`.** `hearthd` itself never runs as
-root. Restarting the machine, mounting disks (and, as they arrive, pools and
+root. Restarting the machine, mounting disks, pooling them (and, as it arrives,
 Samba) is asked of a small helper that systemd starts as root for each
 request on `/run/hearth/priv.sock`, a socket only the `hearth` group can
 open. The helper takes a typed request, never a program or unit text,
@@ -203,7 +203,9 @@ allow_power = true
 ```
 
 Power works only when both `--allow-power` and `allow_power = true` are set.
-USB auto-mount needs the `udevil` package, which brings `devmon`.
+USB auto-mount needs the `udevil` package, which brings `devmon`. A pool
+needs `mergerfs`, and the data root must be empty (or already a mergerfs
+pool, such as CasaOS's) when it is first made.
 `/etc/hearth` must be `root:root 0755`, or the helper ignores the file. The
 helper mounts, shares and pools only under `/mnt/hearth` and the data root,
 and only where every folder above is owned by root and writable by nobody

@@ -376,6 +376,10 @@ pub struct Storage {
     pub usb_automount: Option<bool>,
     /// Where a new mount goes by default.
     pub mount_base: String,
+    /// `--data-root`, where the pool goes.
+    pub data_root: String,
+    /// The disks the pool at the data root joins; empty when there is none.
+    pub pool: Vec<String>,
     pub change: Option<StorageChange>,
 }
 
@@ -560,6 +564,11 @@ pub enum ClientMsg {
     },
     SetUsbAutomount {
         on: bool,
+    },
+    /// Join these mount points into one pool at the data root (mergerfs),
+    /// or remove the pool when the list is empty. Waits for Keep.
+    SetPool {
+        members: Vec<String>,
     },
 }
 

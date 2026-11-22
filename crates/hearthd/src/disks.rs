@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hearth_kit::host::output;
-use hearth_kit::places::{self, LOCAL_FS, MOUNT_BASE};
-use hearth_kit::stage::{confirm_time, Staged};
+use hearth_kit::places::{self, LOCAL_FS, MOUNT_BASE, UNIT_DIR};
+use hearth_kit::stage::{apply_or_restore, confirm_time, Staged};
 use hearth_proto::{AppState, BlockDev, MountPoint, ServerMsg, Storage, StorageChange};
 use serde_json::{json, Value};
 
 use crate::privileged::ask;
-use crate::Shared;
+use crate::{apps, preflight, Shared};
 
 /// Seconds a change waits for Keep; tests shorten it.
 const CONFIRM_VAR: &str = "HEARTH_CONFIRM_SECS";
@@ -28,14 +28,47 @@ const DEVMON_TEMPLATES: [&str; 2] = [
 ];
 const WAITING: &str = "Keep or undo the last disk change first.";
 
-/// What a staged change mounted or unmounted, by mount point: the source
-/// and its file system type.
+/// Mounts by mount point: the source and its file system type.
 pub type Mounts = BTreeMap<String, (String, String)>;
+
+/// What a staged change touched: the mounts it made or took away, and the
+/// pool's members when it changed the pool.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Touched {
+    pub mounts: Mounts,
+    pub pool: Option<Vec<String>>,
+}
+
 /// The disk change waiting for Keep, if any.
-pub type Staging = tokio::sync::Mutex<Staged<Mounts>>;
+pub type Staging = tokio::sync::Mutex<Staged<Touched>>;
 
 pub fn staging() -> Staging {
-    tokio::sync::Mutex::new(Staged::new(Mounts::new()))
+    tokio::sync::Mutex::new(Staged::new(Touched::default()))
+}
+
+/// Where the helper's units are; `HEARTH_UNIT_DIR` points elsewhere, for
+/// tests.
+fn unit_dir() -> PathBuf {
+    std::env::var_os("HEARTH_UNIT_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| PathBuf::from(UNIT_DIR), PathBuf::from)
+}
+
+/// The pool's members, from the unit the helper wrote for the data root.
+fn pool_members(data_root: &Path) -> Vec<String> {
+    let unit = unit_dir().join(places::unit_name(&real(data_root)));
+    places::pool_members(&std::fs::read_to_string(unit).unwrap_or_default())
+}
+
+/// The helper request that makes the pool at `data_root` hold `members`,
+/// or removes it when there are none.
+fn pool_request(data_root: &Path, members: &[String]) -> Value {
+    let pools = if members.is_empty() {
+        json!([])
+    } else {
+        json!([{ "mount_point": data_root, "members": members }])
+    };
+    json!({ "op": "write_mount", "pools": pools })
 }
 
 type Reply = Result<Vec<ServerMsg>, String>;
@@ -128,24 +161,31 @@ pub fn mounted_at(json: &Value, target: &str) -> Option<(String, String)> {
         })
 }
 
-/// The helper requests that take the machine from mounts `from` to `to`:
-/// unmount what `to` lacks, then mount what `from` lacks.
-pub fn requests(from: &Mounts, to: &Mounts) -> Vec<Value> {
+/// The helper requests that take the machine from `from` to `to`:
+/// unmount what `to` lacks, mount what `from` lacks, then set the pool.
+pub fn requests(from: &Touched, to: &Touched, data_root: &Path) -> Vec<Value> {
     let gone = from
+        .mounts
         .iter()
-        .filter(|(target, mount)| to.get(*target) != Some(mount))
+        .filter(|(target, mount)| to.mounts.get(*target) != Some(mount))
         .map(|(target, _)| json!({ "op": "umount", "target": target }));
     let new = to
+        .mounts
         .iter()
-        .filter(|(target, mount)| from.get(*target) != Some(mount))
+        .filter(|(target, mount)| from.mounts.get(*target) != Some(mount))
         .map(|(target, (source, fstype))| {
             json!({ "op": "mount", "source": source, "target": target, "fstype": fstype })
         });
-    gone.chain(new).collect()
+    let pool = to
+        .pool
+        .as_ref()
+        .filter(|members| from.pool.as_ref() != Some(*members))
+        .map(|members| pool_request(data_root, members));
+    gone.chain(new).chain(pool).collect()
 }
 
-async fn go(from: &Mounts, to: &Mounts) -> Result<(), String> {
-    for request in requests(from, to) {
+async fn go(shared: &Shared, from: &Touched, to: &Touched) -> Result<(), String> {
+    for request in requests(from, to, &shared.config.data_root) {
         ask(request).await?;
     }
     Ok(())
@@ -194,6 +234,8 @@ pub async fn storage(shared: &Shared) -> Result<ServerMsg, String> {
         devices,
         usb_automount: usb_automount(),
         mount_base: MOUNT_BASE.into(),
+        data_root: shared.config.data_root.display().to_string(),
+        pool: pool_members(&shared.config.data_root),
         change,
     }))
 }
@@ -218,9 +260,9 @@ pub async fn page(shared: &Arc<Shared>) -> Reply {
 /// time, the timer goes back.
 fn stage(
     shared: &Arc<Shared>,
-    staged: &mut Staged<Mounts>,
-    before: Mounts,
-    after: Mounts,
+    staged: &mut Staged<Touched>,
+    before: Touched,
+    after: Touched,
     note: String,
 ) {
     let wait = confirm_time(CONFIRM_VAR);
@@ -240,7 +282,7 @@ fn stage(
         let Some(previous) = staged.take_back_if(generation) else {
             return;
         };
-        let text = match go(&now, &previous).await {
+        let text = match go(&shared, &now, &previous).await {
             Ok(()) => format!("Undone because it was not kept: {note}."),
             Err(e) => format!("Undoing \"{note}\" failed: {e}"),
         };
@@ -275,8 +317,11 @@ pub async fn mount(shared: &Arc<Shared>, device: String, target: String) -> Repl
         .await
         .map_err(|e| format!("{device} was not mounted: {e}"))?;
     let note = format!("{device} mounted at {target}");
-    let after = Mounts::from([(target, (device, fstype))]);
-    stage(shared, &mut staged, Mounts::new(), after, note.clone());
+    let after = Touched {
+        mounts: Mounts::from([(target, (device, fstype))]),
+        pool: None,
+    };
+    stage(shared, &mut staged, Touched::default(), after, note.clone());
     drop(staged);
     shared.emit(None, format!("{note}. Keep it, or it is undone."));
     broadcast(shared).await;
@@ -351,8 +396,17 @@ pub async fn unmount(shared: &Arc<Shared>, target: String) -> Reply {
         .await
         .map_err(|e| format!("{target} was not unmounted: {e}"))?;
     let note = format!("{source} unmounted from {target}");
-    let before = Mounts::from([(target, (source, fstype))]);
-    stage(shared, &mut staged, before, Mounts::new(), note.clone());
+    let before = Touched {
+        mounts: Mounts::from([(target, (source, fstype))]),
+        pool: None,
+    };
+    stage(
+        shared,
+        &mut staged,
+        before,
+        Touched::default(),
+        note.clone(),
+    );
     drop(staged);
     shared.emit(None, format!("{note}. Keep it, or it is mounted again."));
     broadcast(shared).await;
@@ -374,7 +428,7 @@ pub async fn keep(shared: &Arc<Shared>, keep: bool) -> Reply {
         // Recorded as undone only once it is: on failure the change still
         // waits, for Keep, another try, or its timer.
         let (now, previous) = (staged.applied().clone(), staged.kept().clone());
-        if let Err(e) = go(&now, &previous).await {
+        if let Err(e) = go(shared, &now, &previous).await {
             drop(staged);
             broadcast(shared).await;
             return Err(format!("\"{note}\" was not undone: {e}"));
@@ -384,6 +438,104 @@ pub async fn keep(shared: &Arc<Shared>, keep: bool) -> Reply {
     };
     drop(staged);
     shared.emit(None, text);
+    broadcast(shared).await;
+    Ok(Vec::new())
+}
+
+/// The managed apps that keep files on one of `members`: a bind source
+/// under the data root that exists on that member's disk.
+fn apps_on(shared: &Shared, members: &[String]) -> Vec<String> {
+    let root = &shared.config.data_root;
+    apps::scan_stacks(&shared.config.stacks)
+        .into_iter()
+        .filter(|stack| {
+            let host = preflight::Host {
+                stack: stack.file.parent().map(Path::to_owned).unwrap_or_default(),
+                data_root: root.clone(),
+                vars: shared.compose_vars(&stack.id),
+                kiri: false,
+                taken: Vec::new(),
+            };
+            let text = std::fs::read_to_string(&stack.file).unwrap_or_default();
+            preflight::bind_sources(&text, &host)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|source| source.strip_prefix(root).ok())
+                .any(|rel| members.iter().any(|m| Path::new(m).join(rel).exists()))
+        })
+        .map(|stack| stack.id)
+        .collect()
+}
+
+/// Makes the pool at the data root hold `members`, or removes it when
+/// there are none. Waits for Keep like a mount.
+pub async fn set_pool(shared: &Arc<Shared>, members: Vec<String>) -> Reply {
+    allowed(shared)?;
+    let mut wanted: Vec<String> = Vec::new();
+    for member in members.iter().map(|m| m.trim().trim_end_matches('/')) {
+        if !member.is_empty() && !wanted.iter().any(|w| w == member) {
+            wanted.push(member.to_owned());
+        }
+    }
+    if wanted.len() == 1 {
+        return Err("A pool needs at least two disks; choose none to remove it.".into());
+    }
+    let mut staged = shared.mounts.lock().await;
+    if staged.waiting().is_some() {
+        return Err(WAITING.into());
+    }
+    let root = shared.config.data_root.clone();
+    if apps_running(shared) {
+        return Err(format!(
+            "Stop your apps first: changing the pool remounts {}.",
+            root.display()
+        ));
+    }
+    let current = pool_members(&root);
+    if current == wanted {
+        return Ok(Vec::new());
+    }
+    let removed: Vec<String> = current
+        .iter()
+        .filter(|m| !wanted.contains(m))
+        .cloned()
+        .collect();
+    let users = apps_on(shared, &removed);
+    if !users.is_empty() {
+        return Err(format!(
+            "{} keep files on a disk leaving the pool: {}. Move them first.",
+            users.join(", "),
+            removed.join(", ")
+        ));
+    }
+    // A pool that fails to come up goes back to the one before at once.
+    apply_or_restore(ask(pool_request(&root, &wanted)), || {
+        ask(pool_request(&root, &current))
+    })
+    .await
+    .map_err(|e| format!("The pool was not changed: {e}"))?;
+    let note = if wanted.is_empty() {
+        format!("the pool at {} removed", root.display())
+    } else {
+        format!(
+            "the pool at {} now joins {}",
+            root.display(),
+            wanted.join(", ")
+        )
+    };
+    let (before, after) = (
+        Touched {
+            pool: Some(current),
+            ..Touched::default()
+        },
+        Touched {
+            pool: Some(wanted),
+            ..Touched::default()
+        },
+    );
+    stage(shared, &mut staged, before, after, note.clone());
+    drop(staged);
+    shared.emit(None, format!("{note}. Keep it, or it goes back."));
     broadcast(shared).await;
     Ok(Vec::new())
 }
@@ -490,21 +642,41 @@ mod tests {
 
     #[test]
     fn going_back_reverses_the_change() {
-        let usb = Mounts::from([(
-            "/mnt/hearth/usb".to_owned(),
-            ("/dev/sdb1".to_owned(), "exfat".to_owned()),
-        )]);
+        let root = Path::new("/DATA");
+        let usb = Touched {
+            mounts: Mounts::from([(
+                "/mnt/hearth/usb".to_owned(),
+                ("/dev/sdb1".to_owned(), "exfat".to_owned()),
+            )]),
+            pool: None,
+        };
+        let none = Touched::default();
         // Undoing a mount unmounts; undoing an unmount mounts again.
         assert_eq!(
-            requests(&usb, &Mounts::new()),
+            requests(&usb, &none, root),
             [json!({ "op": "umount", "target": "/mnt/hearth/usb" })]
         );
         assert_eq!(
-            requests(&Mounts::new(), &usb),
+            requests(&none, &usb, root),
             [
                 json!({ "op": "mount", "source": "/dev/sdb1", "target": "/mnt/hearth/usb", "fstype": "exfat" })
             ]
         );
-        assert!(requests(&usb, &usb).is_empty());
+        assert!(requests(&usb, &usb, root).is_empty());
+        // Undoing a pool writes the members it had, or none.
+        let pool = |members: &[&str]| Touched {
+            pool: Some(members.iter().map(|m| m.to_string()).collect()),
+            ..Touched::default()
+        };
+        assert_eq!(
+            requests(&pool(&["/mnt/hearth/a", "/mnt/hearth/b"]), &pool(&[]), root),
+            [json!({ "op": "write_mount", "pools": [] })]
+        );
+        assert_eq!(
+            requests(&pool(&[]), &pool(&["/mnt/hearth/a", "/mnt/hearth/b"]), root),
+            [json!({ "op": "write_mount", "pools": [
+                { "mount_point": "/DATA", "members": ["/mnt/hearth/a", "/mnt/hearth/b"] }
+            ]})]
+        );
     }
 }

@@ -5,6 +5,8 @@
 use hearth_proto::{BlockDev, ClientMsg, Storage};
 use hearth_ui::{dom, fmt, sheet};
 
+use wasm_bindgen::JsCast;
+
 use crate::{with, Ui};
 
 #[derive(Default)]
@@ -32,7 +34,7 @@ fn folder_name(device: &BlockDev) -> String {
 }
 
 /// One line about a device: its file system, size and where it is mounted.
-fn device_row(device: &BlockDev) -> String {
+fn device_row(device: &BlockDev, pool: &[String]) -> String {
     let name = if device.label.is_empty() {
         device.path.clone()
     } else {
@@ -47,6 +49,11 @@ fn device_row(device: &BlockDev) -> String {
     let mut buttons = String::new();
     for point in &device.mounts {
         about.push(format!("mounted at {}", point.path));
+        // The pool shows the members' files as one folder; the disks
+        // themselves stay listed here.
+        if pool.contains(&point.path) {
+            about.push("in the pool".into());
+        }
         if point.hearth {
             buttons.push_str(&format!(
                 r#"<button class="more" data-unmount="{}" type="button">Unmount</button>"#,
@@ -73,6 +80,7 @@ impl Ui {
         let on = self.caps.mount;
         dom::id("devices").set_hidden(!on);
         dom::id("usb-row").set_hidden(!on);
+        dom::id("pool-row").set_hidden(!on);
         dom::id("devices-off").set_hidden(on);
         if on {
             self.request(ClientMsg::Storage);
@@ -103,14 +111,14 @@ impl Ui {
             // The disk itself, when it holds a file system rather than
             // partitions, then everything on it.
             if !disk.fstype.is_empty() || !disk.mounts.is_empty() {
-                rows.push_str(&device_row(disk));
+                rows.push_str(&device_row(disk, &storage.pool));
             }
             for part in storage
                 .devices
                 .iter()
                 .filter(|d| on_disk(&storage, d, &disk.path))
             {
-                rows.push_str(&device_row(part));
+                rows.push_str(&device_row(part, &storage.pool));
             }
             rows.push_str("</div>");
         }
@@ -118,6 +126,17 @@ impl Ui {
             rows = r#"<p class="empty">No disks found.</p>"#.into();
         }
         self.html("devices", rows);
+        dom::text(
+            &dom::id("pool-text"),
+            &if storage.pool.is_empty() {
+                format!(
+                    "No pool. Join two or more disks mounted in {} into one folder at {}.",
+                    storage.mount_base, storage.data_root
+                )
+            } else {
+                format!("{} joins {}.", storage.data_root, storage.pool.join(", "))
+            },
+        );
         let usb = dom::id("usb-switch");
         let known = storage.usb_automount.is_some();
         dom::attr(
@@ -231,6 +250,56 @@ pub(crate) fn wire() {
                 move || with(|ui| ui.request(ClientMsg::Unmount { target })),
             );
         }
+    });
+    dom::listen_forever(&dom::id("pool-edit"), "click", |_: web_sys::Event| {
+        let mut picks = String::new();
+        with(|ui| {
+            let Some(storage) = &ui.storage.storage else {
+                return;
+            };
+            // Disks Hearth mounted in its own folder, and whatever the
+            // pool joins now.
+            let mut points: Vec<&str> = storage
+                .devices
+                .iter()
+                .flat_map(|d| &d.mounts)
+                .map(|m| m.path.as_str())
+                .filter(|p| p.starts_with(&format!("{}/", storage.mount_base)))
+                .collect();
+            for member in &storage.pool {
+                if !points.contains(&member.as_str()) {
+                    points.push(member);
+                }
+            }
+            for point in points {
+                let on = storage.pool.iter().any(|m| m == point);
+                picks.push_str(&format!(
+                    r#"<label class="check"><input type="checkbox" name="pool-member" value="{}"{}>{}</label>"#,
+                    dom::esc(point),
+                    if on { " checked" } else { "" },
+                    dom::esc(point)
+                ));
+            }
+        });
+        if picks.is_empty() {
+            picks = "<p>Mount two or more disks first; each one joins the pool by its folder.</p>"
+                .into();
+        }
+        let body = format!(
+            "<p>Apps must be stopped. Files stay on their own disks; the pool shows them as one folder. Choose none to remove the pool.</p>{picks}"
+        );
+        sheet::ask("Choose the pool's disks", &body, "Save", false, || {
+            let mut members = Vec::new();
+            if let Ok(boxes) = dom::doc().query_selector_all("input[name=pool-member]:checked") {
+                for i in 0..boxes.length() {
+                    if let Some(input) = boxes.item(i) {
+                        let input: web_sys::HtmlInputElement = input.unchecked_into();
+                        members.push(input.value());
+                    }
+                }
+            }
+            with(|ui| ui.request(ClientMsg::SetPool { members }));
+        });
     });
     dom::listen_forever(&dom::id("usb-switch"), "click", |_: web_sys::Event| {
         let button = dom::id("usb-switch");

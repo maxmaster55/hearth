@@ -49,7 +49,8 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::Mount { .. }
         | ClientMsg::Unmount { .. }
         | ClientMsg::KeepStorage { .. }
-        | ClientMsg::SetUsbAutomount { .. } => None,
+        | ClientMsg::SetUsbAutomount { .. }
+        | ClientMsg::SetPool { .. } => None,
     }
 }
 
@@ -229,6 +230,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::Unmount { target } => disks::unmount(shared, target).await,
         ClientMsg::KeepStorage { keep } => disks::keep(shared, keep).await,
         ClientMsg::SetUsbAutomount { on } => disks::set_usb(shared, on).await,
+        ClientMsg::SetPool { members } => disks::set_pool(shared, members).await,
         ClientMsg::SetNotify { url } => {
             let url = notify::check_url(&url)?;
             if !shared.db.set(NOTIFY_KEY, &url) {
