@@ -126,6 +126,15 @@ pub fn data_partition(parttype: &str) -> bool {
 /// admin adds to it. Hearth never shares with anyone else.
 pub const SHARE_GROUP: &str = "hearth-share";
 
+/// Where `scripts/install.sh` puts hearthd and its data. Self-update only
+/// replaces an install laid out like this.
+pub const INSTALL_BIN: &str = "/usr/local/bin/hearthd";
+pub const INSTALL_DATA: &str = "/var/lib/hearth";
+/// The checked release hearthd leaves for the helper, in its data folder.
+pub const UPDATE_FILE: &str = "update/hearth.tar.gz";
+/// The largest release tarball hearthd downloads and the helper takes.
+pub const MAX_RELEASE: u64 = 256 * 1024 * 1024;
+
 /// The members of [`SHARE_GROUP`] whose accounts have uid 1000 and up and
 /// are not `nobody`, from the text of `/etc/group` and `/etc/passwd`.
 pub fn share_people(group: &str, passwd: &str) -> Vec<String> {

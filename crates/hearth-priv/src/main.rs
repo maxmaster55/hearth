@@ -13,6 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use hearth_kit::host::{find, is_root, output, write};
+use hearth_kit::places;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -64,6 +65,8 @@ async fn serve() -> Result<Vec<String>, (String, Vec<String>)> {
         let what = step.describe();
         hearth_kit::log!("{what}");
         if let Err(e) = run(step).await {
+            // An update that stopped partway leaves no unpacked copy.
+            let _ = remove_any(Path::new(check::UNPACK_DIR));
             return Err((e, done));
         }
         done.push(what);
@@ -310,6 +313,7 @@ async fn run(step: Step) -> Result<(), String> {
         }
         Step::TakeArchive { archive, into } => take_archive(&archive, &into),
         Step::Replace { from, to } => replace(&from, &to),
+        Step::CheckRelease => check_release(),
         Step::ClearUnpacked => remove_any(Path::new(check::UNPACK_DIR))
             .map_err(|e| format!("cannot remove {}: {e}", check::UNPACK_DIR)),
         Step::AddLine { path, line } => {
@@ -328,40 +332,91 @@ async fn run(step: Step) -> Result<(), String> {
     }
 }
 
-/// The largest release the helper takes.
-const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
-
 /// Copies `archive` into a fresh `into` that only root can enter. The file
-/// belongs to `hearth`, which could swap it for a symlink at any moment:
-/// it is opened first, then the open file and the path must be the same
-/// regular file, so nothing is ever read through a link.
+/// belongs to `hearth`, which could swap it at any moment: it is opened
+/// without following a link and without waiting (a FIFO would otherwise
+/// hold the helper's lock), then the open file and the path must be the
+/// same regular file. The release is unpacked by GNU tar, which refuses to
+/// write through a link it unpacked; another tar might not, so it must be
+/// GNU's.
 fn take_archive(archive: &Path, into: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     let describe = |e: std::io::Error| format!("cannot take {}: {e}", archive.display());
-    let file = std::fs::File::open(archive).map_err(describe)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(archive)
+        .map_err(describe)?;
     let opened = file.metadata().map_err(describe)?;
     let named = std::fs::symlink_metadata(archive).map_err(describe)?;
     if !opened.is_file() || !named.is_file() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
         return Err(format!("{} is not a plain file", archive.display()));
     }
-    if opened.len() > MAX_ARCHIVE {
+    if opened.len() > places::MAX_RELEASE {
         return Err(format!("{} is too large to be a release", archive.display()));
     }
-    let _ = std::fs::remove_dir_all(into);
+    let tar = find("tar").ok_or("tar is not installed")?;
+    let version = std::process::Command::new(&tar).arg("--version").output();
+    if !version.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("GNU tar")) {
+        return Err("the helper unpacks releases with GNU tar, and this tar is another".into());
+    }
+    let _ = remove_any(into);
+    if let Some(parent) = into.parent() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(into)
         .map_err(|e| format!("cannot create {}: {e}", into.display()))?;
     let mut copy = std::fs::File::create(into.join("release.tar.gz"))
         .map_err(|e| format!("cannot copy the release: {e}"))?;
-    std::io::copy(&mut std::io::Read::take(file, MAX_ARCHIVE), &mut copy)
+    std::io::copy(&mut std::io::Read::take(file, places::MAX_RELEASE), &mut copy)
         .map_err(|e| format!("cannot copy the release: {e}"))?;
     Ok(())
 }
 
+/// Each part of the unpacked release is there, the same kind as what it
+/// replaces, and holds only plain files and folders.
+fn check_release() -> Result<(), String> {
+    let top = Path::new(check::UNPACK_DIR).join(check::RELEASE_TOP);
+    for (name, to) in check::INSTALLED {
+        let from = top.join(name);
+        let folder = std::fs::symlink_metadata(&from)
+            .map_err(|_| format!("the release has no {name}"))?
+            .is_dir();
+        let replaces_folder = std::fs::symlink_metadata(to).map(|m| m.is_dir()).unwrap_or(folder);
+        if folder != replaces_folder {
+            return Err(format!("the release's {name} is not the same kind as {to}"));
+        }
+        plain_tree(&from).map_err(|e| format!("the release's {name}: {e}"))?;
+    }
+    if !std::fs::symlink_metadata(top.join("web/index.html")).is_ok_and(|m| m.is_file()) {
+        return Err("the release's web has no index.html".into());
+    }
+    Ok(())
+}
+
+fn plain_tree(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            plain_tree(&entry?.path())?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("{} is not a plain file or folder", path.display())))
+    }
+}
+
 /// Puts a copy of `from` at `to`, keeping the old `to` as `to.prev`. The
-/// copy is made beside `to` first, so `to` changes in one rename. Files
-/// are made root's, executable only if they were.
+/// copy is made beside `to` first, so `to` is missing only between two
+/// renames. Files are made root's, executable only if they were.
 fn replace(from: &Path, to: &Path) -> Result<(), String> {
     let name = to.file_name().unwrap_or_default().to_string_lossy();
     let fresh = to.with_file_name(format!(".{name}.new"));

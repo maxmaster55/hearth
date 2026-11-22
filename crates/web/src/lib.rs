@@ -383,13 +383,13 @@ impl Ui {
         dom::set_html(id, markup);
     }
 
-    /// Sends a command, and says so if there is no connection to send it on.
     /// Asks for what a page shows as it opens. Before the socket is open
     /// this sends nothing and says nothing: Hello opens the page again.
     pub(crate) fn load(&mut self, msg: ClientMsg) {
         self.send(&msg);
     }
 
+    /// Sends a command, and says so if there is no connection to send it on.
     pub(crate) fn request(&mut self, msg: ClientMsg) {
         if !self.send(&msg) {
             self.say(

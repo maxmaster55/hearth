@@ -163,17 +163,35 @@ unit() {
     elif [ "$with_kiri" = yes ]; then
         groups="docker kiri"
     fi
-    sed -e "s|0\.0\.0\.0:80 |0.0.0.0:$port |" \
+    written=$(sed -e "s|0\.0\.0\.0:80 |0.0.0.0:$port |" \
         -e "s|^After=network-online.target docker.service$|After=network-online.target $after|" \
         -e "s|^Requires=docker.service$|Requires=$after|" \
         -e "s|^SupplementaryGroups=docker$|SupplementaryGroups=$groups|" \
         -e "s|^Environment=DOCKER_HOST=$DOCKER_SOCK$|Environment=DOCKER_HOST=$host|" \
         -e "s|--docker-host $DOCKER_SOCK$|--docker-host $host$fallback|" \
-        "$template"
+        "$template")
+    # Every line meant to change did: a template that drifted is caught here.
+    for want in "--bind 0.0.0.0:$port " "After=network-online.target $after" "Requires=$after" \
+        "SupplementaryGroups=$groups" "Environment=DOCKER_HOST=$host" "--docker-host $host$fallback"; do
+        printf '%s\n' "$written" | grep -qF -- "$want" || die "the unit template does not have the line for $want"
+    done
+    printf '%s\n' "$written"
+}
+
+# Replaces $SHARE/$1 with the release's copy, keeping it whole until the
+# new one is in place.
+put_folder() {
+    rm -rf "$SHARE/$1.new" "$SHARE/$1.old"
+    cp -R "$release/$1" "$SHARE/$1.new"
+    [ -e "$SHARE/$1" ] && mv "$SHARE/$1" "$SHARE/$1.old"
+    mv "$SHARE/$1.new" "$SHARE/$1"
+    rm -rf "$SHARE/$1.old"
 }
 
 here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo .)
 
+# Everything runs from main, so a download cut short runs nothing.
+main() {
 if [ "$mode" = print ]; then
     architecture=$(arch)
     say "architecture: $architecture" >&2
@@ -194,9 +212,9 @@ architecture=$(arch)
 
 say "Installing what the disk and share pages use: $PACKAGES"
 if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get update -q </dev/null
     # shellcheck disable=SC2086
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PACKAGES
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PACKAGES </dev/null
 else
     say "There is no apt-get here: install $PACKAGES yourself."
 fi
@@ -204,10 +222,13 @@ fi
 if [ "$engine" = docker ]; then
     if systemctl is-active --quiet docker 2>/dev/null; then
         say "Docker is already running; it is used as it is."
+    elif command -v dockerd >/dev/null 2>&1; then
+        say "Docker is installed but stopped; starting it."
+        systemctl enable --now docker </dev/null
     else
         say "Installing Docker Engine from get.docker.com."
-        curl -fsSL https://get.docker.com | sh
-        systemctl enable --now docker
+        curl -fsSL https://get.docker.com | sh -s </dev/null
+        systemctl enable --now docker </dev/null
     fi
 fi
 if [ "$with_kiri" = yes ]; then
@@ -215,9 +236,11 @@ if [ "$with_kiri" = yes ]; then
         say "Kiri is already running."
     else
         say "Installing Kiri from runkiri.com."
-        curl -fsSL https://runkiri.com/install.sh | sh
+        curl -fsSL https://runkiri.com/install.sh | sh -s </dev/null
     fi
 fi
+# Hearth reaches every engine through the docker CLI.
+command -v docker >/dev/null 2>&1 || die "Hearth drives engines with the docker command line tool, which is missing. Install Docker's CLI (docker-ce-cli or docker.io) and run this again."
 check_engine
 
 work=$(mktemp -d)
@@ -235,8 +258,11 @@ tar -xzf "$from" -C "$work"
 release=$work/hearth
 [ -x "$release/hearthd" ] || die "$from is not a Hearth release."
 
+install -d -m 0755 "$(dirname "$CONF")"
 if ! id hearth >/dev/null 2>&1; then
     useradd --system --user-group --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin hearth
+    # So hearth-uninstall --purge removes only an account made here.
+    : > /etc/hearth/installer-made-user
 fi
 for group in $( [ "$engine" = docker ] && echo docker; [ "$with_kiri" = yes ] && echo kiri; docker_installed && echo docker); do
     getent group "$group" >/dev/null && usermod -aG "$group" hearth
@@ -249,16 +275,12 @@ install -m 0755 "$release/hearthd" "$BIN/hearthd"
 install -m 0755 "$release/hearth-priv" "$BIN/hearth-priv"
 install -m 0755 "$release/uninstall.sh" "$BIN/hearth-uninstall"
 mkdir -p "$SHARE"
-for folder in web catalog; do
-    rm -rf "$SHARE/$folder.new"
-    cp -R "$release/$folder" "$SHARE/$folder.new"
-    rm -rf "$SHARE/$folder"
-    mv "$SHARE/$folder.new" "$SHARE/$folder"
-done
-install -d -m 0750 -o hearth -g hearth "$DATA" "$DATA/update"
+put_folder web
+put_folder catalog
+[ -d "$DATA" ] || install -d -m 0750 -o hearth -g hearth "$DATA"
+[ -d "$DATA/update" ] || install -d -m 0750 -o hearth -g hearth "$DATA/update"
 
 if [ ! -f "$CONF" ]; then
-    install -d -m 0755 "$(dirname "$CONF")"
     cat > "$CONF" <<'CONF'
 # What hearth-priv, Hearth's root helper, may do. Turning power or disks on
 # also needs the hearthd flag (--allow-power, --allow-mount) in
@@ -273,7 +295,14 @@ CONF
     chmod 0644 "$CONF"
 fi
 
-unit "$release/hearthd.service" > "$UNITS/hearthd.service"
+# A unit from an earlier run keeps its port, engine and flags: running the
+# installer again updates Hearth and changes nothing else.
+if [ -f "$UNITS/hearthd.service" ]; then
+    say "Keeping $UNITS/hearthd.service as it is; delete it first to have it written again."
+else
+    unit "$release/hearthd.service" > "$UNITS/hearthd.service.new"
+    mv "$UNITS/hearthd.service.new" "$UNITS/hearthd.service"
+fi
 install -m 0644 "$release/hearth-priv.socket" "$UNITS/hearth-priv.socket"
 install -m 0644 "$release/hearth-priv@.service" "$UNITS/hearth-priv@.service"
 systemctl daemon-reload
@@ -289,3 +318,6 @@ say "Open it to choose the first password. Uninstall with hearth-uninstall."
 say "To turn on power or disk controls, add --allow-power or --allow-mount to"
 say "ExecStart in $UNITS/hearthd.service and set allow_power or allow_mount to"
 say "true in $CONF, then: systemctl daemon-reload && systemctl restart hearthd"
+}
+
+main

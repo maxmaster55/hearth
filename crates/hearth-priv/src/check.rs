@@ -21,15 +21,13 @@ pub const SAMBA_FILE: &str = "/etc/samba/hearth.conf";
 pub const SAMBA_MAIN: &str = "/etc/samba/smb.conf";
 pub const SAMBA_INCLUDE: &str = "include = /etc/samba/hearth.conf";
 
-/// Where hearthd leaves a checked release for the helper to install, in
-/// the home the installer gives `hearth`.
-pub const UPDATE_ARCHIVE: &str = "/var/lib/hearth/update/hearth.tar.gz";
-/// Where the helper unpacks it: a folder only root can enter.
-pub const UNPACK_DIR: &str = "/run/hearth-priv-update";
+/// Where the helper unpacks a release: on disk, not in /run's memory, in a
+/// folder only root can enter.
+pub const UNPACK_DIR: &str = "/var/lib/hearth-priv/update";
 /// What an update replaces, and the top folder in the release tarball that
 /// holds the new copies.
 pub const INSTALLED: [(&str, &str); 3] = [
-    ("hearthd", "/usr/local/bin/hearthd"),
+    ("hearthd", places::INSTALL_BIN),
     ("web", "/usr/local/share/hearth/web"),
     ("catalog", "/usr/local/share/hearth/catalog"),
 ];
@@ -109,7 +107,8 @@ pub enum Request {
     UsbAutomount {
         enable: bool,
     },
-    /// Installs the release hearthd left at [`UPDATE_ARCHIVE`] over
+    /// Installs the release hearthd left at `UPDATE_FILE` in
+    /// `INSTALL_DATA` (kit's `places`) over
     /// [`INSTALLED`], keeping each old copy as `.prev`, and restarts
     /// `hearthd.service`. The helper itself is not replaced: only the
     /// installer does that.
@@ -246,7 +245,12 @@ pub enum Step {
         from: PathBuf,
         to: PathBuf,
     },
-    /// Removes [`UNPACK_DIR`], which lives in memory under /run.
+    /// Checks that each of [`INSTALLED`] is in the unpacked release, as a
+    /// file or folder like the one it replaces, holding nothing but plain
+    /// files and folders, so no replacement starts that cannot finish.
+    CheckRelease,
+    /// Removes [`UNPACK_DIR`]. The helper also does this when an update
+    /// fails partway.
     ClearUnpacked,
 }
 
@@ -278,6 +282,7 @@ impl Step {
             Step::Replace { from, to } => {
                 format!("replace {} with {}", to.display(), from.display())
             }
+            Step::CheckRelease => "check the unpacked release".into(),
             Step::ClearUnpacked => format!("remove {UNPACK_DIR}"),
         }
     }
@@ -1064,7 +1069,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             let archive = unpacked.join("release.tar.gz");
             let mut steps = vec![
                 Step::TakeArchive {
-                    archive: UPDATE_ARCHIVE.into(),
+                    archive: Path::new(places::INSTALL_DATA).join(places::UPDATE_FILE),
                     into: unpacked.into(),
                 },
                 Step::Run {
@@ -1086,6 +1091,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     .collect(),
                     secret: None,
                 },
+                Step::CheckRelease,
             ];
             for (name, to) in INSTALLED {
                 steps.push(Step::Replace {
@@ -1685,12 +1691,13 @@ mod tests {
         assert_eq!(
             described,
             [
-                "copy /var/lib/hearth/update/hearth.tar.gz into /run/hearth-priv-update",
-                "run tar --extract --gzip --no-same-owner --no-same-permissions --file /run/hearth-priv-update/release.tar.gz --directory /run/hearth-priv-update",
-                "replace /usr/local/bin/hearthd with /run/hearth-priv-update/hearth/hearthd",
-                "replace /usr/local/share/hearth/web with /run/hearth-priv-update/hearth/web",
-                "replace /usr/local/share/hearth/catalog with /run/hearth-priv-update/hearth/catalog",
-                "remove /run/hearth-priv-update",
+                "copy /var/lib/hearth/update/hearth.tar.gz into /var/lib/hearth-priv/update",
+                "run tar --extract --gzip --no-same-owner --no-same-permissions --file /var/lib/hearth-priv/update/release.tar.gz --directory /var/lib/hearth-priv/update",
+                "check the unpacked release",
+                "replace /usr/local/bin/hearthd with /var/lib/hearth-priv/update/hearth/hearthd",
+                "replace /usr/local/share/hearth/web with /var/lib/hearth-priv/update/hearth/web",
+                "replace /usr/local/share/hearth/catalog with /var/lib/hearth-priv/update/hearth/catalog",
+                "remove /var/lib/hearth-priv/update",
                 "run systemctl restart --no-block -- hearthd.service",
             ]
         );

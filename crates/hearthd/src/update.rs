@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use hearth_kit::auth::sha256_hex;
 use hearth_proto::{HearthRelease, ServerMsg};
+use hearth_kit::places::{INSTALL_BIN, INSTALL_DATA, MAX_RELEASE, UPDATE_FILE};
 use serde_json::{json, Value};
 
 use crate::privileged::ask;
@@ -24,13 +25,6 @@ use crate::Shared;
 
 /// This repository's releases.
 const RELEASES: &str = "https://api.github.com/repos/maxmaster55/hearth/releases";
-/// Where the installer puts things; an update replaces them there.
-const INSTALLED_BIN: &str = "/usr/local/bin/hearthd";
-const INSTALLED_DATA: &str = "/var/lib/hearth";
-/// Where the helper takes a checked tarball from: `update/` in the data
-/// folder, which is `hearth`'s home.
-const STAGED: &str = "update/hearth.tar.gz";
-const MAX_TARBALL: u64 = 256 * 1024 * 1024;
 /// How often a running install looks for a new release.
 const EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -38,6 +32,9 @@ const EVERY: Duration = Duration::from_secs(24 * 3600);
 #[derive(Default)]
 pub struct State {
     known: Mutex<HearthRelease>,
+    /// The published sha256 of the release kept in `UPDATE_FILE`; apply
+    /// checks the file against it again, since `hearth` owns the folder.
+    sum: Mutex<Option<String>>,
     checking: tokio::sync::Mutex<()>,
 }
 
@@ -125,13 +122,8 @@ fn newest(releases: &Value, current: &str, arch: &str) -> Result<Option<Found>, 
     Ok(best.map(|(_, found)| found))
 }
 
-/// Whether `bytes` hash to the first word of a `sha256sum` line.
-fn checksum_matches(bytes: &[u8], published: &str) -> bool {
-    let want = published.split_whitespace().next().unwrap_or("");
-    want.len() == 64 && sha256_hex(bytes).eq_ignore_ascii_case(want)
-}
-
-fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
+/// `url`'s body, up to `limit` bytes. `api` asks GitHub's API for JSON.
+fn get(url: &str, limit: u64, api: bool) -> Result<Vec<u8>, String> {
     // Plain http only to this machine, where tests serve fake releases.
     let local = url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:");
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -140,9 +132,11 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .user_agent(format!("hearth/{}", current()))
         .build()
         .into();
-    let mut response = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
+    let mut request = agent.get(url);
+    if api {
+        request = request.header("Accept", "application/vnd.github+json");
+    }
+    let mut response = request
         .call()
         .map_err(|e| format!("{url}: {e}"))?;
     let mut bytes = Vec::new();
@@ -162,13 +156,13 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
 fn cannot_apply(data: &Path) -> Option<String> {
     let systemd = std::env::var_os("INVOCATION_ID").is_some();
     let exe = std::env::current_exe().ok();
-    let layout = exe.as_deref() == Some(Path::new(INSTALLED_BIN))
-        && data.canonicalize().ok().as_deref() == Some(Path::new(INSTALLED_DATA));
+    let layout = exe.as_deref() == Some(Path::new(INSTALL_BIN))
+        && data.canonicalize().ok().as_deref() == Some(Path::new(INSTALL_DATA));
     if !systemd {
         Some("Hearth was not started by systemd, so there is no unit to restart into the new version.".into())
     } else if !layout {
         Some(format!(
-            "This Hearth does not run from {INSTALLED_BIN} with its data in {INSTALLED_DATA}, where scripts/install.sh puts it, so it is not replaced from here."
+            "This Hearth does not run from {INSTALL_BIN} with its data in {INSTALL_DATA}, where the installer puts it, so it is not replaced from here."
         ))
     } else {
         None
@@ -176,12 +170,24 @@ fn cannot_apply(data: &Path) -> Option<String> {
 }
 
 fn staged(data: &Path) -> PathBuf {
-    data.join(STAGED)
+    data.join(UPDATE_FILE)
 }
 
-/// Looks for a newer release and downloads it. Blocking: run it off the
-/// async threads.
-fn check(data: &Path) -> HearthRelease {
+/// The first word of a `sha256sum` line, when it is a sha256.
+fn published_sum(text: &[u8]) -> Option<String> {
+    let word = String::from_utf8_lossy(text).split_whitespace().next()?.to_ascii_lowercase();
+    (word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit())).then_some(word)
+}
+
+/// Whether the file at `path` hashes to `sum`.
+fn file_matches(path: &Path, sum: &str) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == sum)
+}
+
+/// Looks for a newer release and downloads it, unless the copy kept from
+/// an earlier check still matches. Returns what to show, and the sha256 of
+/// the release kept. Blocking: run it off the async threads.
+fn check(data: &Path) -> (HearthRelease, Option<String>) {
     let mut found = HearthRelease {
         current: current().to_owned(),
         can_apply: cannot_apply(data).is_none(),
@@ -192,9 +198,9 @@ fn check(data: &Path) -> HearthRelease {
             "Hearth publishes releases for amd64 and arm64; this machine is {}.",
             std::env::consts::ARCH
         );
-        return found;
+        return (found, None);
     };
-    let releases = get(&releases_url(), 4 * 1024 * 1024)
+    let releases = get(&releases_url(), 4 * 1024 * 1024, true)
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string()))
         .and_then(|list| newest(&list, current(), arch));
     let release = match releases {
@@ -202,43 +208,53 @@ fn check(data: &Path) -> HearthRelease {
         Ok(None) => {
             let _ = std::fs::remove_file(staged(data));
             found.text = format!("Hearth {} is the newest release.", current());
-            return found;
+            return (found, None);
         }
         Err(e) => {
             found.text = format!("Could not look for a new Hearth: {e}");
-            return found;
+            return (found, None);
         }
     };
-    found.latest = Some(release.version.clone());
-    let downloaded = get(&release.tarball, MAX_TARBALL).and_then(|bytes| {
-        let published = get(&release.checksum, 4096)?;
-        Ok((bytes, published))
-    });
-    let (bytes, published) = match downloaded {
-        Ok(pair) => pair,
+    let version = release.version.clone();
+    found.latest = Some(version.clone());
+    let sum = match get(&release.checksum, 4096, false).map(|text| published_sum(&text)) {
+        Ok(Some(sum)) => sum,
+        Ok(None) => {
+            found.text = format!("Hearth {version} is out, but its checksum file holds no sha256.");
+            return (found, None);
+        }
         Err(e) => {
-            found.text = format!("Hearth {} is out, but it could not be downloaded: {e}", release.version);
-            return found;
+            found.text = format!("Hearth {version} is out, but its checksum could not be downloaded: {e}");
+            return (found, None);
         }
     };
-    if !checksum_matches(&bytes, &String::from_utf8_lossy(&published)) {
-        let _ = std::fs::remove_file(staged(data));
-        found.text = format!(
-            "Hearth {} was downloaded, but it does not match its published checksum, so it was thrown away.",
-            release.version
-        );
-        return found;
-    }
-    if let Err(e) = keep(&staged(data), &bytes) {
-        found.text = format!("Hearth {} could not be kept: {e}", release.version);
-        return found;
+    // Kept from an earlier check: no need to download it again.
+    if !file_matches(&staged(data), &sum) {
+        let bytes = match get(&release.tarball, MAX_RELEASE, false) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                found.text = format!("Hearth {version} is out, but it could not be downloaded: {e}");
+                return (found, None);
+            }
+        };
+        if sha256_hex(&bytes) != sum {
+            let _ = std::fs::remove_file(staged(data));
+            found.text = format!(
+                "Hearth {version} was downloaded, but it does not match its published checksum, so it was thrown away."
+            );
+            return (found, None);
+        }
+        if let Err(e) = keep(&staged(data), &bytes) {
+            found.text = format!("Hearth {version} could not be kept: {e}");
+            return (found, None);
+        }
     }
     found.ready = true;
     found.text = match cannot_apply(data) {
-        None => format!("Hearth {} is ready to install. Hearth restarts into it, which takes a few seconds.", release.version),
-        Some(why) => format!("Hearth {} is out. {why} Run scripts/install.sh again to update.", release.version),
+        None => format!("Hearth {version} is ready to install. Hearth restarts into it, which takes a few seconds."),
+        Some(why) => format!("Hearth {version} is out. {why} Run the installer again to update."),
     };
-    found
+    (found, Some(sum))
 }
 
 /// Writes the tarball whole, then renames it into place.
@@ -273,9 +289,10 @@ pub async fn check_now(shared: &Arc<Shared>) -> Result<Vec<ServerMsg>, String> {
         return Err("Hearth is already looking for a new release.".into());
     };
     let data = shared.config.data.clone();
-    let found = tokio::task::spawn_blocking(move || check(&data))
+    let (found, sum) = tokio::task::spawn_blocking(move || check(&data))
         .await
         .map_err(|_| "The server was interrupted.".to_owned())?;
+    *shared.release.sum.lock().unwrap() = sum;
     if found.ready && !shared.release.known.lock().unwrap().ready {
         shared.emit(None, format!("Hearth {} is out.", found.latest.clone().unwrap_or_default()));
     }
@@ -287,7 +304,7 @@ pub async fn check_now(shared: &Arc<Shared>) -> Result<Vec<ServerMsg>, String> {
 /// Has the helper install the checked release and restart the unit.
 pub async fn apply(shared: &Arc<Shared>) -> Result<Vec<ServerMsg>, String> {
     let known = known(shared);
-    let (true, Some(version)) = (known.ready, known.latest) else {
+    let (true, Some(version)) = (known.ready, known.latest.clone()) else {
         return Err("There is no new Hearth downloaded. Check for one first.".into());
     };
     if let Some(why) = cannot_apply(&shared.config.data) {
@@ -298,12 +315,29 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<Vec<ServerMsg>, String> {
         .checking
         .try_lock()
         .map_err(|_| "Hearth is still looking for a new release.".to_owned())?;
-    if !staged(&shared.config.data).is_file() {
-        return Err("The downloaded Hearth is gone. Check for it again.".into());
+    let sum = shared.release.sum.lock().unwrap().clone().unwrap_or_default();
+    let path = staged(&shared.config.data);
+    let checked = path.clone();
+    let intact = tokio::task::spawn_blocking(move || file_matches(&checked, &sum))
+        .await
+        .unwrap_or(false);
+    if !intact {
+        return Err(format!("The downloaded Hearth {version} is gone or changed. Check for it again."));
     }
     ask(json!({ "op": "update_hearth" }))
         .await
         .map_err(|e| format!("Hearth {version} was not installed: {e}"))?;
+    // Installed: a second click must not install it again over the
+    // `.prev` copies of the version that worked.
+    let _ = std::fs::remove_file(&path);
+    *shared.release.sum.lock().unwrap() = None;
+    let installing = HearthRelease {
+        ready: false,
+        text: format!("Installing Hearth {version}. Hearth restarts into it now."),
+        ..known
+    };
+    *shared.release.known.lock().unwrap() = installing.clone();
+    let _ = shared.wire.send(ServerMsg::HearthRelease(installing));
     shared.emit(None, format!("Installing Hearth {version}. Hearth restarts into it now."));
     Ok(Vec::new())
 }
@@ -362,8 +396,9 @@ mod tests {
     #[test]
     fn the_checksum_is_the_first_word() {
         let sum = sha256_hex(b"hearth");
-        assert!(checksum_matches(b"hearth", &format!("{sum}  hearth-linux-amd64.tar.gz\n")));
-        assert!(!checksum_matches(b"hearth!", &format!("{sum}  x")));
-        assert!(!checksum_matches(b"hearth", ""));
+        let line = format!("{}  hearth-linux-amd64.tar.gz\n", sum.to_uppercase());
+        assert_eq!(published_sum(line.as_bytes()), Some(sum));
+        assert!(published_sum(b"").is_none() && published_sum(b"abc  x").is_none());
+        assert!(published_sum(&[b'g'; 64]).is_none());
     }
 }

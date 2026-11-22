@@ -30,6 +30,13 @@ else
 fi
 sh scripts/build-web.sh
 
+# The helper refuses a release holding links; find them here first.
+links=$(find web catalog -type l)
+if [ -n "$links" ]; then
+    echo "release: links are not allowed in a release: $links" >&2
+    exit 1
+fi
+
 stage=dist/stage-$arch
 rm -rf "$stage"
 mkdir -p "$stage/hearth"
@@ -41,4 +48,5 @@ name=hearth-linux-$arch.tar.gz
 tar -czf "dist/$name" -C "$stage" hearth
 rm -rf "$stage"
 (cd dist && sha256sum "$name" > "$name.sha256")
-echo "release: dist/$name ($(du -h "dist/$name" | cut -f1)), version $("$built/hearthd" --version | awk '{print $2}')"
+version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+echo "release: dist/$name ($(du -h "dist/$name" | cut -f1)). Tag it v$version: self-update compares that tag with the version built in."

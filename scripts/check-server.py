@@ -1314,6 +1314,11 @@ def self_update(hearthd):
             good = ws.of("hearth_release", 15)
             check("a matching release is kept and ready", good and good["ready"] and good["latest"] == "98.0.0"
                   and os.path.exists(staged) and open(staged, "rb").read() == tarball, good)
+            asked = len(state["asked"])
+            ws.send({"type": "check_hearth"})
+            again = ws.of("hearth_release", 15)
+            check("a release already kept is not downloaded again", again and again["ready"]
+                  and not any(path.endswith(".tar.gz") for path in state["asked"][asked:]), state["asked"][asked:])
             check("without systemd it says why it cannot install", good and not good["can_apply"] and "systemd" in good["text"], good)
             ws.send({"type": "update_hearth"})
             error = ws.of("error")
