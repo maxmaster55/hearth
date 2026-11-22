@@ -142,6 +142,26 @@ impl Jobs {
         }
     }
 
+    /// Runs async work done in this process as one job, such as a request
+    /// to another service that takes long. Its error is the job's last line.
+    pub async fn run_future(
+        &self,
+        title: String,
+        work: impl std::future::Future<Output = Result<(), String>>,
+    ) -> bool {
+        let id = self.begin(title);
+        match work.await {
+            Ok(()) => {
+                self.update(id, JobState::Done, None);
+                true
+            }
+            Err(reason) => {
+                self.update(id, JobState::Failed, Some(reason));
+                false
+            }
+        }
+    }
+
     /// Runs `steps` in order as one job and returns whether all succeeded.
     /// The first failure stops it.
     pub async fn run(&self, title: String, steps: Vec<Command>) -> bool {

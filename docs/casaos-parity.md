@@ -193,7 +193,7 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Alerts for a full disk, a failing drive, heat, memory, a crashed app | notify log | **Have.** `crates/hearthd/src/alerts.rs`, pushed through ntfy or a webhook when an address is set (`crates/kit/src/notify.rs`) |
 | List block devices that are not mounted | `GET /v1/disks` | **Have** with `--allow-mount` (phase 8): every disk and what is on it, from `lsblk` (`crates/hearthd/src/disks.rs`) |
 | Mount and unmount an existing filesystem | `POST/DELETE /v2/local_storage/mount`, `DELETE /v1/disks` | **Have** (phase 8), through `hearth-priv`, undone unless kept within a minute |
-| Format, create a storage volume, remove it | `PUT /v1/storage` format, `POST /v1/storage`, `DELETE /v1/storage` | **Missing** |
+| Format, create a storage volume, remove it | `PUT /v1/storage` format, `POST /v1/storage`, `DELETE /v1/storage` | **Partial** (phase 10): format an empty partition as ext4 and mount it. No partitioning, no removing a volume |
 | Merge disks with mergerfs ("CasaOS HD" at `/DATA`) | `GET/POST /v2/local_storage/merge`, `POST /merge/init`. OpenAPI `Merge` defaults `fstype` to `fuse.mergerfs`, `mount_point` example `/DATA`, options `defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M` | **Have** (phase 9): a pool at the data root from disks mounted in `/mnt/hearth`, with those options plus `nosuid,nodev` |
 | USB auto-mount | `GET/PUT /v1/usb/usb-auto-mount`. Installer enables `devmon@devmon` and points udevil at `/DATA` (`get` `casaos.sh` `Configuration_Addons`) | **Have** (phase 8): `devmon@hearth` from the udevil package, turned on and off through `hearth-priv` |
 | Per-interface network, CPU power | `GetSystemUtilization` | **Partial.** Hearth sums physical NICs and skips `lo`, `docker`, `veth`, `br-`, `virbr`, `tailscale`, `tun`, `tap`, `wg`. No power reading |
@@ -626,6 +626,8 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 **Risks.** This is the destructive phase. The typed-name check is the mitigation, covered by a test that a mismatched confirmation does nothing. The shim `mkfs.ext4` records the call and the real binary is not on the test PATH.
 
 **Tests.** `check-server.py` with the shim. No real format in CI, ever.
+
+**As built.** A partition with nothing on it (no file system or signature, no mount, no partitions) gets a Format button. The sheet asks for the device path typed out, and offers a folder to mount it at afterwards. `ClientMsg::Format { device, confirm, target }` is checked first by `hearthd`, against its own lsblk and the typed path, and then by the helper's `mkfs_ext4`, against its own lsblk and the typed path again. A mismatch changes nothing and never reaches the helper. Formatting runs as a job (kit's new `Jobs::run_future`), so the page stays live for the minutes it can take, and only one format runs at a time. Afterwards the mount goes through phase 8 and waits for Keep. Formatting itself has no undo. `check-server.py` uses the helper stand-in, so no test ever runs `mkfs.ext4`.
 
 ### Phase 11 — Samba and remote shares
 

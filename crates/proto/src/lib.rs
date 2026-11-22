@@ -358,6 +358,10 @@ pub struct BlockDev {
     pub mounts: Vec<MountPoint>,
     /// It holds a file system Hearth can mount, and is not mounted.
     pub mountable: bool,
+    /// A partition with nothing on it at all: no file system or signature,
+    /// no mount, no partitions. The only kind Hearth formats.
+    #[serde(default)]
+    pub formattable: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -564,6 +568,14 @@ pub enum ClientMsg {
     },
     SetUsbAutomount {
         on: bool,
+    },
+    /// Format the empty partition `device` as ext4, then mount it at
+    /// `target` unless that is empty. `confirm` is the device path again,
+    /// typed by the admin; anything else changes nothing.
+    Format {
+        device: String,
+        confirm: String,
+        target: String,
     },
     /// Join these mount points into one pool at the data root (mergerfs),
     /// or remove the pool when the list is empty. Waits for Keep.
