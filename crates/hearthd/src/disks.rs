@@ -124,7 +124,11 @@ pub fn parse_lsblk(json: &Value, data_root: &Path) -> Vec<BlockDev> {
             let size = &device["size"];
             out.push(BlockDev {
                 mountable: kind_ok && mounts.is_empty() && LOCAL_FS.contains(&fstype.as_str()),
-                formattable: kind == "part" && whole && mounts.is_empty() && fstype.is_empty(),
+                formattable: kind == "part"
+                    && whole
+                    && mounts.is_empty()
+                    && fstype.is_empty()
+                    && places::data_partition(device["parttype"].as_str().unwrap_or_default()),
                 path: path.clone(),
                 kind,
                 parent: parent.to_owned(),
@@ -203,7 +207,7 @@ async fn findmnt() -> Result<Value, String> {
 }
 
 async fn devices(data_root: &Path) -> Result<Vec<BlockDev>, String> {
-    const COLUMNS: &str = "NAME,TYPE,SIZE,FSTYPE,LABEL,MODEL,TRAN,MOUNTPOINTS";
+    const COLUMNS: &str = "NAME,TYPE,SIZE,FSTYPE,LABEL,MODEL,TRAN,PARTTYPE,MOUNTPOINTS";
     let list = |columns: String| async move {
         output(
             "lsblk",
@@ -507,10 +511,21 @@ pub async fn format(
     if shared.mounts.lock().await.waiting().is_some() {
         return Err(WAITING.into());
     }
+    // The folder is checked before the disk is wiped, not after.
+    let target = target.trim().to_owned();
+    if !target.is_empty() {
+        let place = Path::new(&target);
+        if !places::disk_place(Some(&shared.config.data_root), place) {
+            return Err(format!(
+                "Mount it in {MOUNT_BASE} or directly in the data root. Nothing was changed."
+            ));
+        }
+        places::empty_or_missing(place).map_err(|e| format!("{e}. Nothing was changed."))?;
+    }
     let devices = devices(&shared.config.data_root).await?;
     if !devices.iter().any(|d| d.path == device && d.formattable) {
         return Err(format!(
-            "{device} is not an empty partition, so it is not formatted. Hearth formats only a partition with nothing on it."
+            "{device} is not an empty data partition, so it is not formatted. Hearth formats only a partition with nothing on it."
         ));
     }
     // Claimed now, so a second press is refused instead of queued.
@@ -523,6 +538,10 @@ pub async fn format(
     let shared = shared.clone();
     tokio::spawn(async move {
         let Ok(claim) = shared.jobs.claim(FORMAT_JOB) else {
+            shared.emit(
+                None,
+                format!("{device} was not formatted: another disk was being formatted."),
+            );
             return;
         };
         let request = json!({ "op": "mkfs_ext4", "device": device, "confirm": confirm.trim() });
@@ -538,7 +557,6 @@ pub async fn format(
             return;
         }
         shared.emit(None, format!("{device} was formatted as ext4."));
-        let target = target.trim().to_owned();
         if target.is_empty() {
             broadcast(&shared).await;
         } else if let Err(e) = mount(&shared, device.clone(), target).await {
@@ -671,13 +689,14 @@ mod tests {
              "children": [
                 {"name":"/dev/sda1", "type":"part", "size":536870912, "fstype":"vfat", "label":null, "model":null, "tran":null, "mountpoints":["/boot/efi"]},
                 {"name":"/dev/sda2", "type":"part", "size":511571132416, "fstype":"ext4", "label":null, "model":null, "tran":null, "mountpoints":["/"]},
+                {"name":"/dev/sda4", "type":"part", "size":1048576, "fstype":null, "parttype":"21686148-6449-6e6f-744e-656564454649", "label":null, "model":null, "tran":null, "mountpoints":[null]},
                 {"name":"/dev/sda3", "type":"part", "size":2147483648, "fstype":"swap", "label":null, "model":null, "tran":null, "mountpoints":["[SWAP]"]}
              ]
           },
           {"name":"/dev/sdb", "type":"disk", "size":32010928128, "fstype":null, "label":null, "model":"Ultra Fit", "tran":"usb", "mountpoints":[null],
              "children": [
                 {"name":"/dev/sdb1", "type":"part", "size":32009879552, "fstype":"exfat", "label":"PHOTOS", "model":null, "tran":null, "mountpoints":[null]},
-                {"name":"/dev/sdb2", "type":"part", "size":1048576, "fstype":null, "label":null, "model":null, "tran":null, "mountpoints":[null]}
+                {"name":"/dev/sdb2", "type":"part", "size":1048576, "fstype":null, "parttype":"0x83", "label":null, "model":null, "tran":null, "mountpoints":[null]}
              ]
           },
           {"name":"/dev/sdc", "type":"disk", "size":"4000787030016", "fstype":"ext4", "label":"media", "model":"WDC WD40", "tran":"sata", "mountpoint":"/mnt/hearth/media"},
@@ -704,6 +723,7 @@ mod tests {
                 "/dev/sda",
                 "/dev/sda1",
                 "/dev/sda2",
+                "/dev/sda4",
                 "/dev/sda3",
                 "/dev/sdb",
                 "/dev/sdb1",
@@ -728,7 +748,17 @@ mod tests {
         assert!(!by("/dev/sdb").mountable, "a disk with partitions is not");
         // Only a partition with nothing on it may be formatted.
         assert!(by("/dev/sdb2").formattable && !by("/dev/sdb2").mountable);
-        for taken in ["/dev/sdb", "/dev/sdb1", "/dev/sda2", "/dev/sda3", "/dev/sdc"] {
+        assert!(
+            !by("/dev/sda4").formattable,
+            "a BIOS boot partition looks empty but is not data"
+        );
+        for taken in [
+            "/dev/sdb",
+            "/dev/sdb1",
+            "/dev/sda2",
+            "/dev/sda3",
+            "/dev/sdc",
+        ] {
             assert!(!by(taken).formattable, "{taken}");
         }
         // An older lsblk: one `mountpoint`, sizes as text.

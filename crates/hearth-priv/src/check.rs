@@ -105,6 +105,7 @@ pub enum Program {
     Smbcontrol,
     MkfsExt4,
     Systemctl,
+    Udevadm,
 }
 
 impl Program {
@@ -116,6 +117,7 @@ impl Program {
             Program::Smbcontrol => "smbcontrol",
             Program::MkfsExt4 => "mkfs.ext4",
             Program::Systemctl => "systemctl",
+            Program::Udevadm => "udevadm",
         }
     }
 }
@@ -208,7 +210,7 @@ impl Conf {
 
 /// The machine as the helper just read it.
 pub struct Machine {
-    /// `lsblk --json --paths --output NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS`.
+    /// `lsblk --json --paths --output NAME,TYPE,FSTYPE,UUID,PARTTYPE,MOUNTPOINTS`.
     pub lsblk: Value,
     /// `findmnt --json --list --output TARGET,SOURCE,FSTYPE`.
     pub findmnt: Value,
@@ -239,6 +241,7 @@ struct Block {
     /// The file system or signature on it (`crypto_LUKS`, `swap`...).
     fstype: Option<String>,
     uuid: Option<String>,
+    parttype: String,
     mounted: bool,
     children: bool,
 }
@@ -264,6 +267,7 @@ impl Machine {
                         .as_str()
                         .filter(|u| !u.is_empty())
                         .map(str::to_owned),
+                    parttype: device["parttype"].as_str().unwrap_or_default().to_owned(),
                     mounted,
                     children: children.as_array().is_some_and(|c| !c.is_empty()),
                 });
@@ -407,20 +411,7 @@ fn empty_spot(conf: &Conf, target: &Path) -> Result<(), String> {
             target.display()
         ));
     }
-    empty_or_missing(target)
-}
-
-/// Refuses a folder with anything in it, which a mount there would hide.
-fn empty_or_missing(target: &Path) -> Result<(), String> {
-    match std::fs::read_dir(target).map(|mut entries| entries.next().is_none()) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!(
-            "{} is not empty, and mounting there would hide what is in it",
-            target.display()
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(format!("{} is not a folder", target.display())),
-    }
+    places::empty_or_missing(target)
 }
 
 /// Refuses `path` unless every folder above it can be changed by root
@@ -687,7 +678,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     }
                     // A pool would hide what is in the folder; files are
                     // moved by hand first.
-                    None => empty_or_missing(&point)?,
+                    None => places::empty_or_missing(&point)?,
                 }
                 pool_units.push((name, render_pool(&point, &members)));
                 points.push(point.display().to_string());
@@ -837,7 +828,20 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     "{device} holds {kind}, so it is not formatted. Wipe it by hand if it is really unused."
                 ));
             }
-            vec![run(Program::MkfsExt4, vec!["-F", "--", &device])]
+            if !places::data_partition(&block.parttype) {
+                return Err(format!(
+                    "{device} is not a data partition (its type is {:?}), so it is not formatted",
+                    block.parttype
+                ));
+            }
+            // No -F: mkfs.ext4 looks at the device itself and asks before
+            // writing over anything it finds there. Its input is empty, so
+            // it says no, and a signature lsblk had not seen yet is safe.
+            // Then udev reads the new file system, so a mount can follow.
+            vec![
+                run(Program::MkfsExt4, vec!["--", &device]),
+                run(Program::Udevadm, vec!["settle", "--timeout=30"]),
+            ]
         }
         Request::Power { action } => {
             if !conf.allow_power {
@@ -889,7 +893,8 @@ mod tests {
             lsblk: json!({ "blockdevices": [
                 { "name": "/dev/sda", "type": "disk", "fstype": null, "mountpoints": [null], "children": [
                     { "name": "/dev/sda1", "type": "part", "fstype": "ext4", "mountpoints": ["/"] },
-                    { "name": "/dev/sda2", "type": "part", "fstype": null, "mountpoints": [null] },
+                    { "name": "/dev/sda2", "type": "part", "fstype": null, "parttype": "0fc63daf-8483-4772-8e79-3d69d8477de4", "mountpoints": [null] },
+                    { "name": "/dev/sda4", "type": "part", "fstype": null, "parttype": "21686148-6449-6e6f-744e-656564454649", "mountpoints": [null] },
                     { "name": "/dev/sda3", "type": "part", "fstype": "crypto_LUKS", "mountpoints": [null] }
                 ]},
                 { "name": "/dev/sdb1", "type": "part", "fstype": "ext4", "mountpoint": null },
@@ -1183,6 +1188,11 @@ mod tests {
             "a whole disk with partitions"
         );
         assert!(mkfs("/dev/sda3", "/dev/sda3").is_err(), "encrypted data");
+        assert!(mkfs("/dev/sda4", "/dev/sda4")
+            .unwrap_err()
+            .contains("not a data partition"));
+        let steps = mkfs("/dev/sda2", "/dev/sda2").unwrap();
+        assert_eq!(steps[0].describe(), "run mkfs.ext4 -- /dev/sda2", "no -F");
     }
 
     #[test]

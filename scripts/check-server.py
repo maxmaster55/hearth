@@ -798,7 +798,7 @@ LSBLK = {"blockdevices": [
      "tran": "usb", "mountpoints": [None], "children": [
         {"name": "/dev/sdb1", "type": "part", "size": 32009879552, "fstype": "exfat", "label": "PHOTOS", "model": None,
          "tran": None, "mountpoints": [None]},
-        {"name": "/dev/sdb2", "type": "part", "size": 1048576, "fstype": None, "label": None, "model": None,
+        {"name": "/dev/sdb2", "type": "part", "size": 1048576, "fstype": None, "parttype": "0x83", "label": None, "model": None,
          "tran": None, "mountpoints": [None]}]},
     {"name": "/dev/sdc", "type": "disk", "size": 4000787030016, "fstype": "ext4", "label": "old", "model": "WDC",
      "tran": "sata", "mountpoints": ["/mnt/hearth/old"]},
@@ -888,7 +888,11 @@ def disks(hearthd):
                   and len(seen) == asked, error)
             ws.send({"type": "format", "device": "/dev/sdb1", "confirm": "/dev/sdb1", "target": ""})
             error = ws.of("error")
-            check("a partition holding a file system is not formatted", error and "not an empty partition" in error["text"]
+            check("a partition holding a file system is not formatted", error and "not an empty data partition" in error["text"]
+                  and len(seen) == asked, error)
+            ws.send({"type": "format", "device": "/dev/sdb2", "confirm": "/dev/sdb2", "target": "/etc/new"})
+            error = ws.of("error")
+            check("a bad folder to mount at is refused before the format", error and "Nothing was changed" in error["text"]
                   and len(seen) == asked, error)
             ws.send({"type": "format", "device": "/dev/sdb2", "confirm": "/dev/sdb2", "target": ""})
             state, _ = ws.job("Formatting /dev/sdb2")

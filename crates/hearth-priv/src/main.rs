@@ -138,7 +138,7 @@ async fn read_machine() -> Machine {
             "--json",
             "--paths",
             "--output",
-            "NAME,TYPE,FSTYPE,UUID,MOUNTPOINTS",
+            "NAME,TYPE,FSTYPE,UUID,PARTTYPE,MOUNTPOINTS",
         ],
     )
     .await;

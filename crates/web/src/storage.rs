@@ -228,19 +228,23 @@ fn on_disk(storage: &Storage, device: &BlockDev, disk: &str) -> bool {
     false
 }
 
+/// Where new mounts go, as the server said.
+fn mount_base() -> String {
+    let mut base = String::new();
+    with(|ui| {
+        if let Some(storage) = &ui.storage.storage {
+            base = storage.mount_base.clone();
+        }
+    });
+    base
+}
+
 pub(crate) fn wire() {
     dom::listen_forever(&dom::id("devices"), "click", |e: web_sys::Event| {
         if let Some(button) = dom::hit(&e, "[data-mount]") {
             let device = button.get_attribute("data-mount").unwrap_or_default();
             let folder = button.get_attribute("data-folder").unwrap_or_default();
-            let mut base = String::new();
-            with(|ui| {
-                base = ui
-                    .storage
-                    .storage
-                    .as_ref()
-                    .map_or(String::new(), |s| s.mount_base.clone())
-            });
+            let base = mount_base();
             sheet::ask_text(
                 &format!("Mount {device}"),
                 "Folder (an empty one, or a new one)",
@@ -251,14 +255,7 @@ pub(crate) fn wire() {
         } else if let Some(button) = dom::hit(&e, "[data-format]") {
             let device = button.get_attribute("data-format").unwrap_or_default();
             let folder = button.get_attribute("data-folder").unwrap_or_default();
-            let mut base = String::new();
-            with(|ui| {
-                base = ui
-                    .storage
-                    .storage
-                    .as_ref()
-                    .map_or(String::new(), |s| s.mount_base.clone())
-            });
+            let base = mount_base();
             let body = format!(
                 r#"<p>This makes {0} an empty ext4 disk. It looks unused, but anything on it is gone for good.</p>
 <label class="field">Type {0} to confirm<input id="format-confirm" type="text" autocomplete="off" spellcheck="false" required></label>
