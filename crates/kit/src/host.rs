@@ -53,13 +53,33 @@ pub fn is_root() -> bool {
 }
 
 /// Writes a file, readable by its group only when it holds a secret
-/// (`0o640`), otherwise by everyone (`0o644`).
+/// (`0o640`), otherwise by everyone (`0o644`). The text goes to a new file
+/// beside it first and replaces the old one in one rename, so a crash or a
+/// second writer never leaves half a file.
 pub fn write(path: &Path, text: &str, secret: bool) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let describe = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    std::fs::write(path, text).map_err(describe)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.new", std::process::id()));
     let mode = if secret { 0o640 } else { 0o644 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(describe)
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        // The mode above is masked by the umask; this one is not.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.map_err(describe)
 }
 
 /// Makes `dir` hold exactly `units` among the files whose names start with

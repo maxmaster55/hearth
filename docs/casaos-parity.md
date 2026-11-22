@@ -103,7 +103,7 @@ These are settled for the phases below. Open points are in [Open questions](#ope
     - `mkfs_ext4`
     - `power` (`reboot` or `poweroff` only)
     - `daemon_reload` and `restart_unit` for units the helper wrote, plus `hearthd.service`
-    - `fuse_allow_other`, which appends the exact line `user_allow_other` to `/etc/fuse.conf` when it is missing
+    - `fuse_allow_other`, which appends the exact line `user_allow_other` to `/etc/fuse.conf` when it is missing (dropped in phase 7c; see its "As built")
 
     **How arguments are checked.** The helper re-reads the machine. It does not trust a path the request merely names.
 
@@ -543,6 +543,20 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 **Risks.** A request field that becomes an argument. The tests refuse a device path of `/etc/passwd`, an option of `suid`, and an unknown `op`. A password must not appear in the helper's log. The socket mode `0660` and group `hearth` are checked by the unit test that reads the socket unit file.
 
 **Tests.** Cargo tests of the validator with no privileges. `check-server.py` points `HEARTH_PRIV_SOCKET` at a stand-in that records one JSON request and rejects a second op. Beacon's checks stay green because kit's behavior did not change.
+
+**As built.** `crates/hearth-priv` checks every op of decision 23 (`src/check.rs`) and runs them (`src/main.rs`); `hearthd`'s client is `crates/hearthd/src/privileged.rs`, and power is its first caller. Three details differ from the text above. With `Accept=yes` systemd needs a template unit, so the service is `scripts/hearth-priv@.service`. Pool units are told apart by their first line (`# Written by hearth-priv.`) rather than a file-name prefix, because a pool at the data root (`/DATA`) escapes to `DATA.mount`, so the helper deletes its own marked `.mount` units that a `write_mount` no longer names instead of calling kit's `sync_units`. The helper refuses to unmount the data root and the stacks folder at all; whether apps are running is `hearthd`'s check (phase 8), since only it knows its apps. The helper trusts `/etc/hearth/helper.conf` only when it and every folder above it are root-owned and writable by nobody else. A security review of the helper led to these rules on top of decision 23:
+
+- Every folder above a path the helper mounts at, unmounts, pools, or shares must be root-owned, not a link, and writable by nobody else. Otherwise `hearth` could swap a checked folder for a link before it is used.
+- Mounts always get `nosuid,nodev`, so a disk or a server cannot carry a setuid root program. A local source must be an unmounted partition, LUKS volume, or LVM volume.
+- `mkfs_ext4` refuses a partition that lsblk shows with any signature, including a file system, LUKS, RAID, LVM, or swap.
+- Samba shares must sit under `/mnt/hearth` or the data root and name at least one user. Their users, and `smbpasswd`, must be accounts in the `hearth-share` group with uid 1000 and up. The admin decides who is in the group. Each share is written with `invalid users = root`, `guest ok = no`, `follow symlinks = no`, and `wide links = no`. The share names `homes`, `printers`, `print$`, and `ipc$` are refused.
+- A pool unit never replaces a `.mount` unit someone else wrote, in any folder systemd reads. It never goes where something else is already mounted. Pools are mounted `nosuid,nodev` too, since a FUSE mount does not inherit those from its branches.
+- Pool members, and anything under a path being mounted, must be on a local file system. On NFS, CIFS, or FUSE, a server elsewhere decides what a folder's owner and mode mean.
+- The service unit uses no `ProtectHome`, `PrivateTmp`, or `ProtectSystem`. Each of those gives the helper its own mount namespace, and its mounts would then never reach the machine.
+- The lock is `/run/hearth-priv.lock`, mode `0600`, outside the folder `hearth` can enter, and a request waits at most a minute for it. The helper exits as soon as it has replied, so a client that sent nothing does not keep it alive.
+- One request runs at a time, under a lock. Files are written through a temporary file and a rename (kit's `write`).
+- A client has 10 seconds to send its request. A program has 2 minutes, except `mkfs.ext4`, which has 25.
+- `fuse_allow_other` is dropped. Root runs mergerfs and does not need `user_allow_other`, while adding it would let any user, `hearth` included, make `allow_other` FUSE mounts.
 
 ### Phase 8 — Disks, mount, USB
 
