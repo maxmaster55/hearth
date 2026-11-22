@@ -11,13 +11,11 @@ use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
 use crate::{
-    accounts, apps, cloud, disks, notify, now, preflight, runline, shares, store, update, Shared,
+    accounts, apps, backups, cloud, disks, notify, now, preflight, runline, shares, store, update,
+    Shared,
 };
 
 pub const NOTIFY_KEY: &str = "notify_url";
-/// Backups kept per app; older ones are deleted.
-const KEEP_BACKUPS: usize = 5;
-
 type Reply = Result<Vec<ServerMsg>, String>;
 
 /// What did not happen, for a command that would have run Docker or Compose.
@@ -34,6 +32,7 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         ClientMsg::SaveCompose { .. } => Some("nothing was saved"),
         ClientMsg::Remove { .. } => Some("nothing was removed"),
         ClientMsg::Backup { .. } => Some("nothing was backed up"),
+        ClientMsg::Restore { .. } => Some("nothing was restored"),
         ClientMsg::Watch { .. }
         | ClientMsg::Pin { .. }
         | ClientMsg::History { .. }
@@ -70,6 +69,8 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::ConnectCloud { .. }
         | ClientMsg::MountCloud { .. }
         | ClientMsg::RemoveCloud { .. }
+        | ClientMsg::Backups { .. }
+        | ClientMsg::SetBackupSchedule { .. }
         | ClientMsg::Format { .. } => None,
     }
 }
@@ -243,7 +244,12 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         }
         ClientMsg::SaveCompose { id, text } => save_compose(shared, id, text),
         ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
-        ClientMsg::Backup { id } => backup(shared, id),
+        ClientMsg::Backup { id } => {
+            backups::backup(shared, &id).map(|text| vec![ServerMsg::Notice { text }])
+        }
+        ClientMsg::Backups { id } => backups::page(shared, &id),
+        ClientMsg::SetBackupSchedule { id, every } => backups::set_schedule(shared, &id, every),
+        ClientMsg::Restore { id, file } => backups::restore(shared, &id, &file),
         ClientMsg::Power { action } => power(shared, action).await,
         ClientMsg::Storage => disks::page(shared).await,
         ClientMsg::Mount { device, target } => disks::mount(shared, device, target).await,
@@ -337,7 +343,7 @@ fn plural(count: usize, word: &str) -> String {
     }
 }
 
-fn find(shared: &Shared, id: &str) -> Result<App, String> {
+pub(crate) fn find(shared: &Shared, id: &str) -> Result<App, String> {
     shared
         .snapshot
         .borrow()
@@ -348,7 +354,7 @@ fn find(shared: &Shared, id: &str) -> Result<App, String> {
         .ok_or_else(|| "That app no longer exists.".to_owned())
 }
 
-fn container_ids(app: &App) -> Vec<String> {
+pub(crate) fn container_ids(app: &App) -> Vec<String> {
     app.containers.iter().map(|c| c.id.clone()).collect()
 }
 
@@ -359,7 +365,7 @@ async fn refreshed(shared: &Arc<Shared>) -> Reply {
 }
 
 /// The compose file of an app Hearth manages, or why it has none.
-fn managed_file(shared: &Shared, id: &str) -> Result<PathBuf, String> {
+pub(crate) fn managed_file(shared: &Shared, id: &str) -> Result<PathBuf, String> {
     if !apps::valid_id(id) {
         return Err("That is not an app Hearth manages.".into());
     }
@@ -430,7 +436,7 @@ pub fn refresh_sources(shared: &Arc<Shared>) -> Result<(), String> {
 
 /// Runs a job on an app in the background. `then` runs afterwards with
 /// whether it succeeded; the app list is refreshed either way.
-fn spawn_job(
+pub(crate) fn spawn_job(
     shared: &Arc<Shared>,
     id: &str,
     title: String,
@@ -460,7 +466,7 @@ async fn set_app(shared: &Arc<Shared>, id: &str, running: bool) -> Reply {
         // A managed app that was taken down has no containers to start.
         let file = managed_file(shared, id)?;
         let name = app.name.clone();
-        let steps = vec![shared.compose(id, &file, &["up", "--detach", "--remove-orphans"])];
+        let steps = vec![shared.compose_up(id, &file)];
         spawn_job(
             shared,
             id,
@@ -505,7 +511,7 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     };
     let steps = vec![
         shared.compose(&app.id, &file, &["pull"]),
-        shared.compose(&app.id, &file, &["up", "--detach", "--remove-orphans"]),
+        shared.compose_up(&app.id, &file),
     ];
     let (name, id) = (app.name.clone(), app.id.clone());
     let images: Vec<String> = app.containers.iter().map(|c| c.image.clone()).collect();
@@ -869,7 +875,7 @@ fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     let name = find(shared, &id)
         .map(|a| a.name)
         .unwrap_or_else(|_| apps::display_name(&id));
-    let steps = vec![shared.compose(&id, &file, &["up", "--detach", "--remove-orphans"])];
+    let steps = vec![shared.compose_up(&id, &file)];
     let title = name.clone();
     spawn_job(
         shared,
@@ -985,6 +991,7 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
             shared.db.set_pin(&app_id, false);
             shared.db.set_app_engine(&app_id, None);
             shared.db.set_installed_file(&app_id, None);
+            backups::forget(shared, &app_id);
             shared.store_updates.write().unwrap().remove(&app_id);
             match (deleted, delete_data) {
                 (Ok(()), true) => {
@@ -1004,101 +1011,6 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
     Ok(vec![ServerMsg::Notice {
         text: format!("Removing {name}."),
     }])
-}
-
-/// Archives a managed app's folder (compose file and data) while it is stopped.
-fn backup(shared: &Arc<Shared>, id: String) -> Reply {
-    managed_file(shared, &id)?;
-    let app = find(shared, &id)?;
-    let archive = shared
-        .config
-        .backups
-        .join(format!("{id}-{}.tar.gz", stamp(now())));
-    let mut tar = Command::new("tar");
-    tar.arg("--create")
-        .arg("--gzip")
-        .arg("--file")
-        .arg(&archive);
-    tar.arg("--directory").arg(&shared.config.stacks).arg(&id);
-    let running = container_ids(&app)
-        .into_iter()
-        .filter(|_| app.running())
-        .collect::<Vec<_>>();
-    let mut steps = Vec::new();
-    if !running.is_empty() {
-        // Files copied while an app writes them can be inconsistent.
-        let mut args = vec!["stop"];
-        args.extend(running.iter().map(String::as_str));
-        steps.push(shared.docker_for(&id).command(&args, None));
-    }
-    steps.push(tar);
-    let (name, prefix) = (app.name.clone(), format!("{id}-"));
-    let docker = shared.docker_for(&id).clone();
-    spawn_job(
-        shared,
-        &id,
-        format!("Backing up {}", app.name),
-        steps,
-        move |shared, ok| {
-            // Start it again whether or not the archive was written.
-            if !running.is_empty() {
-                tokio::spawn(async move { docker.start(&running).await });
-            }
-            if ok {
-                prune_backups(&shared.config.backups, &prefix);
-                shared.emit(
-                    Some(&name),
-                    format!("{name} backed up to {}", archive.display()),
-                );
-            } else {
-                let _ = std::fs::remove_file(&archive);
-                shared.emit(Some(&name), format!("Backing up {name} failed"));
-            }
-        },
-    )?;
-    Ok(vec![ServerMsg::Notice {
-        text: format!(
-            "Backing up {}. It is stopped while its files are copied.",
-            app.name
-        ),
-    }])
-}
-
-fn prune_backups(dir: &std::path::Path, prefix: &str) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| name.starts_with(prefix) && name.ends_with(".tar.gz"))
-        .collect();
-    // The timestamp in the name sorts oldest first.
-    names.sort();
-    for old in names.iter().rev().skip(KEEP_BACKUPS) {
-        let _ = std::fs::remove_file(dir.join(old));
-    }
-}
-
-/// A Unix time as "20261115-003012" (UTC), for file names.
-fn stamp(unix: u64) -> String {
-    let (days, secs) = (unix / 86_400, unix % 86_400);
-    // Days since 1970 to a calendar date (Howard Hinnant's civil_from_days).
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
-        secs / 3_600,
-        secs % 3_600 / 60,
-        secs % 60
-    )
 }
 
 async fn power(shared: &Arc<Shared>, action: PowerAction) -> Reply {
@@ -1135,37 +1047,4 @@ async fn power(shared: &Arc<Shared>, action: PowerAction) -> Reply {
     Ok(vec![ServerMsg::Notice {
         text: format!("{text}."),
     }])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timestamps_for_file_names() {
-        assert_eq!(stamp(0), "19700101-000000");
-        assert_eq!(stamp(951_782_400), "20000229-000000");
-        assert_eq!(stamp(1_794_701_412), "20261115-001012");
-    }
-
-    #[test]
-    fn old_backups_are_pruned_per_app() {
-        let dir = std::env::temp_dir().join(format!("hearth-prune-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 0..8 {
-            std::fs::write(dir.join(format!("app-2026010{i}-000000.tar.gz")), "").unwrap();
-        }
-        std::fs::write(dir.join("other-20200101-000000.tar.gz"), "").unwrap();
-        prune_backups(&dir, "app-");
-        let mut left: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(left.len(), KEEP_BACKUPS + 1);
-        assert_eq!(left[0], "app-20260103-000000.tar.gz");
-        assert!(left.contains(&"other-20200101-000000.tar.gz".to_owned()));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

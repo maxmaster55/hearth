@@ -81,6 +81,13 @@ pub const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE cloud_drives (name TEXT PRIMARY KEY, provider TEXT NOT NULL) WITHOUT ROWID;
 ",
+    "
+    CREATE TABLE backup_schedules (
+        app TEXT PRIMARY KEY,
+        every TEXT NOT NULL,
+        last INTEGER NOT NULL
+    ) WITHOUT ROWID;
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -165,6 +172,11 @@ pub trait Store {
     fn remotes(&self) -> Vec<Remote>;
     fn add_remote(&self, remote: &Remote) -> bool;
     fn remove_remote(&self, target: &str) -> bool;
+    /// Apps backed up on their own: (app, `daily` or `weekly`, when the
+    /// period last began, Unix seconds).
+    fn backup_schedules(&self) -> Vec<(String, String, u64)>;
+    /// Sets an app's schedule, counting from `since`; `None` turns it off.
+    fn set_backup_schedule(&self, app: &str, every: Option<&str>, since: u64);
     /// Cloud drives, as (name, provider). Their logins are in rclone's config files.
     fn clouds(&self) -> Vec<(String, String)>;
     fn add_cloud(&self, name: &str, provider: &str) -> bool;
@@ -457,6 +469,28 @@ impl Store for Db {
             c.execute("DELETE FROM remote_shares WHERE target = ?1", [target])
         })
         .is_some_and(|n| n > 0)
+    }
+
+    fn backup_schedules(&self) -> Vec<(String, String, u64)> {
+        self.run("read backup schedules", |c| {
+            let mut statement =
+                c.prepare("SELECT app, every, last FROM backup_schedules ORDER BY app")?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn set_backup_schedule(&self, app: &str, every: Option<&str>, since: u64) {
+        self.run("write backup schedule", |c| match every {
+            Some(every) => c.execute(
+                "INSERT INTO backup_schedules (app, every, last) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (app) DO UPDATE SET every = excluded.every, last = excluded.last",
+                params![app, every, since],
+            ),
+            None => c.execute("DELETE FROM backup_schedules WHERE app = ?1", [app]),
+        });
     }
 
     fn clouds(&self) -> Vec<(String, String)> {

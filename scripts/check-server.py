@@ -1332,6 +1332,128 @@ def self_update(hearthd):
             log.close()
 
 
+def backups_and_restore(ws, tmp, on_disk):
+    """The backup schedule and Restore, on the demo's uptimekuma, which has
+    one archive already. hearthd looks at the schedule every second here."""
+    import sqlite3
+    folder = os.path.join(tmp, "data", "backups")
+    stacks = os.path.dirname(os.path.dirname(on_disk))
+
+    def archives():
+        return sorted(n for n in os.listdir(folder) if n.startswith("uptimekuma-2"))
+
+    def backups_state(want=lambda m: True):
+        return ws.wait(lambda m: m["type"] == "backups" and m["id"] == "uptimekuma" and want(m))
+
+    def make_due():
+        db = sqlite3.connect(os.path.join(tmp, "data", "hearth.db"))
+        db.execute("UPDATE backup_schedules SET last = last - 2 * 86400")
+        db.commit()
+        db.close()
+
+    first = archives()[0]
+    ws.send({"type": "backups", "id": "uptimekuma"})
+    listed = backups_state()
+    check("an app's backups are listed with no schedule", listed and listed["every"] == "off"
+          and [f["file"] for f in listed["files"]] == [first] and listed["files"][0]["size"] > 0, listed)
+    ws.send({"type": "set_backup_schedule", "id": "uptimekuma", "every": "daily"})
+    daily = backups_state(lambda m: m["every"] == "daily")
+    check("a daily schedule is kept, and nothing is taken at once", daily is not None and archives() == [first], daily)
+    db = sqlite3.connect(os.path.join(tmp, "data", "hearth.db"))
+    since = db.execute("SELECT last FROM backup_schedules WHERE app = 'uptimekuma'").fetchone()
+    db.close()
+    time.sleep(1.1)
+    ws.send({"type": "set_backup_schedule", "id": "uptimekuma", "every": "daily"})
+    backups_state(lambda m: m["every"] == "daily")
+    db = sqlite3.connect(os.path.join(tmp, "data", "hearth.db"))
+    again = db.execute("SELECT last FROM backup_schedules WHERE app = 'uptimekuma'").fetchone()
+    db.close()
+    check("choosing the same schedule again does not start the wait over", since and again == since, (since, again))
+
+    time.sleep(1.1)  # A second apart, so the archives get different names.
+    make_due()
+    state, _ = ws.job("Backing up Uptime Kuma", 15)
+    taken = backups_state(lambda m: len(m["files"]) == 2)
+    check("a backup that is due is taken on its own", state == "done" and taken and len(archives()) == 2, (state, archives()))
+    db = sqlite3.connect(os.path.join(tmp, "data", "hearth.db"))
+    last = db.execute("SELECT last FROM backup_schedules WHERE app = 'uptimekuma'").fetchone()
+    db.close()
+    check("taking it starts the next day's wait", last and abs(last[0] - time.time()) < 30, last)
+
+    # Old archives beyond the newest 7 go; another app's never do.
+    for i in range(1, 7):
+        shutil.copy(os.path.join(folder, first), os.path.join(folder, f"uptimekuma-2020010{i}-000000.tar.gz"))
+    neighbour = os.path.join(folder, "uptimekuma-two-20200101-000000.tar.gz")
+    shutil.copy(os.path.join(folder, first), neighbour)
+    time.sleep(1.1)
+    make_due()
+    state, _ = ws.job("Backing up Uptime Kuma", 15)
+    left = archives()
+    check("the newest 7 backups are kept", state == "done" and len(left) == 7 and left[0] == "uptimekuma-20200103-000000.tar.gz"
+          and os.path.exists(neighbour), left)
+    os.unlink(neighbour)
+    ws.send({"type": "set_backup_schedule", "id": "uptimekuma", "every": "off"})
+    backups_state(lambda m: m["every"] == "off")
+
+    # Restore: the compose file goes back to the archive's.
+    original = open(on_disk).read()
+    with open(on_disk, "w") as f:
+        f.write(original + "# changed after the backup\n")
+    ws.send({"type": "restore", "id": "uptimekuma", "file": first})
+    notice = ws.wait(lambda m: m["type"] == "error" or (m["type"] == "notice" and "Restoring" in m["text"]))
+    state, lines = ws.job("Restoring Uptime Kuma")
+    running = ws.apps(lambda a: a["uptimekuma"]["state"] == "running")
+    check("restoring puts the archive's folder back and starts the app", notice and notice["type"] == "notice"
+          and state == "done" and open(on_disk).read() == original and running is not None
+          and not os.path.exists(os.path.join(stacks, "uptimekuma.before-restore"))
+          and not os.path.exists(os.path.join(stacks, ".restore-uptimekuma")), (notice, state, lines))
+
+    before = open(on_disk).read()
+    for name in ("../hearth.db", "jellyfin-20260101-000000.tar.gz", "uptimekuma-20260101-000000.tar.gz"):
+        ws.send({"type": "restore", "id": "uptimekuma", "file": name})
+        error = ws.of("error")
+        check(f"restoring {name} is refused", error and ("not one of this app" in error["text"] or "no longer there" in error["text"])
+              and open(on_disk).read() == before, error)
+
+    def archive(name, members):
+        with tempfile.TemporaryDirectory() as work:
+            for path, text in members.items():
+                os.makedirs(os.path.dirname(os.path.join(work, path)), exist_ok=True)
+                with open(os.path.join(work, path), "w") as f:
+                    f.write(text)
+            tops = sorted({p.split("/")[0] for p in members})
+            subprocess.run(["tar", "-czf", os.path.join(folder, name), "-C", work, *tops], check=True)
+
+    archive("uptimekuma-20200101-000001.tar.gz", {"uptimekuma/compose.yaml": original, "intruder/compose.yaml": original})
+    ws.send({"type": "restore", "id": "uptimekuma", "file": "uptimekuma-20200101-000001.tar.gz"})
+    state, lines = ws.job("Restoring Uptime Kuma")
+    check("an archive holding another folder is not restored", state == "failed" and any("more than this app" in l for l in lines)
+          and open(on_disk).read() == before and not os.path.exists(os.path.join(stacks, "intruder")), lines[-1:])
+
+    with tempfile.TemporaryDirectory() as work:
+        os.symlink(stacks, os.path.join(work, "uptimekuma"))
+        subprocess.run(["tar", "-czf", os.path.join(folder, "uptimekuma-20200101-000003.tar.gz"), "-C", work, "uptimekuma"], check=True)
+    ws.send({"type": "restore", "id": "uptimekuma", "file": "uptimekuma-20200101-000003.tar.gz"})
+    state, lines = ws.job("Restoring Uptime Kuma")
+    check("an archive whose folder is a link is not restored", state == "failed" and any("not a folder" in l for l in lines)
+          and open(on_disk).read() == before and not os.path.islink(os.path.dirname(on_disk)), lines[-1:])
+
+    broken = original.replace("louislam/uptime-kuma:1", "example/will-fail")
+    archive("uptimekuma-20200101-000002.tar.gz", {"uptimekuma/compose.yaml": broken})
+    ws.send({"type": "restore", "id": "uptimekuma", "file": "uptimekuma-20200101-000002.tar.gz"})
+    state, lines = ws.job("Restoring Uptime Kuma")
+    running = ws.apps(lambda a: a["uptimekuma"]["state"] == "running")
+    check("a restore that does not start puts the old folder back and starts it", state == "failed"
+          and open(on_disk).read() == before and running is not None
+          and not os.path.exists(os.path.join(stacks, "uptimekuma.before-restore")), (state, lines[-1:]))
+
+    os.makedirs(os.path.join(stacks, "uptimekuma.before-restore"))
+    ws.send({"type": "restore", "id": "uptimekuma", "file": first})
+    error = ws.of("error")
+    check("a folder left from an earlier restore is not overwritten", error and "earlier restore" in error["text"], error)
+    os.rmdir(os.path.join(stacks, "uptimekuma.before-restore"))
+
+
 def cloud(hearthd):
     """Cloud drives, against a token address and Graph on this machine, a
     shim rclone and a helper stand-in: the login goes only into the drive's
@@ -1544,14 +1666,15 @@ def main():
                    "--catalog", os.path.join(ROOT, "catalog"), "--data", os.path.join(tmp, "data"),
                    "--files", files, "--allow-terminal", "--allow-power"]
         log = open(os.path.join(tmp, "hearthd.log"), "w")
-        server = subprocess.Popen(command, stderr=log)
+        env = dict(os.environ, HEARTH_BACKUP_CHECK_SECS="1")
+        server = subprocess.Popen(command, stderr=log, env=env)
         try:
             time.sleep(0.8)
             run(port, tmp, files)
             # Sessions and history must survive a restart.
             server.terminate()
             server.wait()
-            server = subprocess.Popen(command, stderr=log)
+            server = subprocess.Popen(command, stderr=log, env=env)
             time.sleep(0.8)
             after_restart(port)
         finally:
@@ -1579,7 +1702,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 11
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 12
           and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------
@@ -1696,6 +1819,7 @@ def run(port, tmp, files):
     check("a backup archive is written", state == "done" and len(backups) == 1 and backups[0].startswith("uptimekuma-") and backups[0].endswith(".tar.gz"), (state, lines, backups))
     listing = subprocess.run(["tar", "-tzf", os.path.join(tmp, "data", "backups", backups[0])], capture_output=True, text=True).stdout if backups else ""
     check("the archive holds the app's folder", "uptimekuma/compose.yaml" in listing, listing.strip())
+    backups_and_restore(ws, tmp, on_disk)
 
     broken = compose["text"].replace("louislam/uptime-kuma:1", "example/will-fail")
     ws.send({"type": "save_compose", "id": "uptimekuma", "text": broken})
@@ -1900,7 +2024,9 @@ def after_restart(port):
     ws = Socket(port, COOKIE)
     hello = ws.of("hello")
     texts = [e["text"] for e in hello["events"]] if hello else []
-    check("the activity log survives a restart", "Jellyfin stopped" in texts and any("installed" in t for t in texts), texts[-3:])
+    # The page gets the newest 30; these come late in the run.
+    check("the activity log survives a restart", "The server is restarting (simulated)" in texts
+          and any("was restored from" in t for t in texts), texts[-3:])
     apps = ws.apps(lambda a: len(a) >= 8)
     check("pins survive a restart", apps and apps["jellyfin"]["pinned"])
     ws.sock.close()

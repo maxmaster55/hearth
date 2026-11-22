@@ -456,6 +456,7 @@ impl Ui {
             ServerMsg::HearthRelease(release) => self.on_hearth_release(release),
             ServerMsg::Storage(storage) => self.on_storage(storage),
             ServerMsg::Cloud { rclone, drives } => self.on_cloud(rclone, drives),
+            ServerMsg::Backups { id, every, files } => self.on_backups(&id, every, files),
             ServerMsg::CloudAuthorize { url } => {
                 let _ = dom::window().location().assign(&url);
             }

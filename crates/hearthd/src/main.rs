@@ -7,6 +7,7 @@ mod accounts;
 mod adopt;
 mod alerts;
 mod apps;
+mod backups;
 mod cloud;
 mod db;
 mod disks;
@@ -174,6 +175,12 @@ impl Shared {
     /// files expect.
     pub fn compose(&self, id: &str, file: &Path, args: &[&str]) -> Command {
         self.compose_on(self.side_for(id), id, file, args)
+    }
+
+    /// `docker compose up` for one app, recreating what changed and
+    /// removing services the file no longer has.
+    pub fn compose_up(&self, id: &str, file: &Path) -> Command {
+        self.compose(id, file, &["up", "--detach", "--remove-orphans"])
     }
 
     /// `docker compose` for one app on a chosen engine, for an install that
@@ -703,6 +710,7 @@ async fn main() {
     tokio::spawn(smart_loop(shared.clone()));
     tokio::spawn(source_loop(shared.clone()));
     tokio::spawn(update::check_loop(shared.clone()));
+    tokio::spawn(backup_loop(shared.clone()));
 
     let router = Router::new()
         .route("/ws", get(ws::upgrade))
@@ -815,6 +823,14 @@ async fn source_loop(shared: Arc<Shared>) {
             let _ = ops::refresh_sources(&shared);
         }
         tokio::time::sleep(SOURCE_REFRESH).await;
+    }
+}
+
+/// Takes the scheduled backups that are due.
+async fn backup_loop(shared: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(backups::check_every()).await;
+        backups::take_due(&shared);
     }
 }
 

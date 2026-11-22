@@ -168,6 +168,10 @@
       <h2 id="app-containers-title">Containers</h2>
       <div class="containers" id="app-containers"></div>
     </section>
+    <section class="panel" aria-label="Backups" id="app-backups-panel" data-enter hidden>
+      <div class="panel-head"><h2>Backups</h2><label class="field inline">On its own<select id="app-backup-every" aria-label="Back up on its own"><option value="off">Never</option><option value="daily">Every day</option><option value="weekly">Every week</option></select></label></div>
+      <div class="sources" id="app-backups"></div>
+    </section>
     <section class="panel" aria-label="Logs" data-enter>
       <div class="panel-head"><h2>Logs</h2><button class="more" id="app-logs-clear" type="button">Clear</button></div>
       <pre class="logs" id="app-logs" tabindex="0" aria-live="off"></pre>
