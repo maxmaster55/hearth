@@ -1,10 +1,20 @@
+<div align="center">
+
 # Hearth and Beacon
 
-Two things you manage from a browser, built on the same parts and the same
-design:
+**Your home server and your home router, run from one friendly page each.**
 
-- **Hearth** runs your home server: live health, Docker apps, an app store,
-  logs, updates, alerts, files and a terminal.
+Small Rust servers · WebAssembly frontends · one SQLite file · nothing hidden
+
+[Try it](#try-it-in-a-minute) · [Hearth](#hearth) · [Beacon](#beacon) · [Build](#build-and-run) · [Security](#security) · [Checks](#check-it)
+
+<img src="docs/screenshots/hearth-home.png" alt="Hearth's home page: a mascot says all is good and one app is napping, beside live CPU, memory, storage and network tiles" width="100%">
+
+</div>
+
+- **Hearth** runs your home server: live health, Docker apps, an app store
+  that reads CasaOS stores, logs, updates, alerts, files and a terminal.
+  It runs apps on Docker Engine or on [Kiri](https://runkiri.com).
 - **Beacon** makes a Linux box your home router: devices, firewall, Wi-Fi,
   DHCP and DNS with ad blocking, VPN, and every setting behind them.
 
@@ -12,6 +22,29 @@ Each is one small Rust server with a Rust and WebAssembly frontend and a
 SQLite file. Neither hides what it does: Hearth's apps are ordinary Compose
 files, and Beacon shows you the nftables, dnsmasq, hostapd and
 systemd-networkd files your settings turn into.
+
+| Hearth | Beacon |
+| --- | --- |
+| <img src="docs/screenshots/hearth-store.png" alt="Hearth's store: a grid of apps such as Jellyfin, Nextcloud and Vaultwarden, each with an Install button"> | <img src="docs/screenshots/beacon-overview-dark.png" alt="Beacon's overview in the Night theme: online, 8 devices home, live download speed, blocked ads and latency"> |
+| <img src="docs/screenshots/hearth-app.png" alt="An app's page in Hearth: Jellyfin running, its CPU and memory, container, ports and storage"> | <img src="docs/screenshots/beacon-devices.png" alt="Beacon's device list: each device with its kind, address, maker, connection and speed, and a switch to block it"> |
+
+## Try it in a minute
+
+Both have a demo mode that touches nothing real: Hearth simulates Docker
+and a handful of apps, Beacon simulates a home network of ten devices.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version "$(sh scripts/build-web.sh --bindgen-version)"
+sh scripts/build-web.sh
+cargo build --release -p hearthd -p fake-docker -p beacond
+
+target/release/hearthd --demo   # http://127.0.0.1:8787
+target/release/beacond --demo   # http://127.0.0.1:8788
+```
+
+The first visit sets a password. [Build and run](#build-and-run) has the
+real thing.
 
 ## Status
 
@@ -24,6 +57,10 @@ WireGuard and `tc` are written from their documentation and are untested.
 Expect to find problems on first contact, and read "Before Beacon touches a
 real network" below.
 
+Hearth is growing into a CasaOS-class home server manager, one phase at a
+time; the plan and what each phase covers are in
+[`docs/casaos-parity.md`](docs/casaos-parity.md).
+
 ## Layout
 
 | Path | What it is |
@@ -35,7 +72,7 @@ real network" below.
 | `crates/beacond`, `crates/beacon-web`, `web-net/` | Beacon: server, frontend, page |
 | `crates/fake-docker` | A stand-in `docker` for Hearth's demo mode and tests |
 | `catalog/` | Hearth's bundled app catalog, in CasaOS app-store layout |
-| `scripts/` | Build and check scripts |
+| `scripts/` | Build, check and screenshot scripts |
 
 Motion is [weave-motion](https://github.com/maxmaster55/weave-motion) springs,
 outlines morph with `weave-geometry`, charts are
@@ -68,6 +105,11 @@ light or dark setting.
 
 ## Hearth
 
+<p>
+<img src="docs/screenshots/hearth-home-dark.png" alt="Hearth's home page in the Night theme" width="66%">
+<img src="docs/screenshots/hearth-home-phone.png" alt="Hearth's home page on a phone" width="24%">
+</p>
+
 - **Home.** CPU, memory, storage, network and temperature, live. Alerts for
   what needs you. Pinned apps. History for the last hour, day or week.
 - **Apps.** Every Compose project and container, with a switch each. An
@@ -85,6 +127,10 @@ light or dark setting.
 - **Storage.** Every disk, with SMART health when `smartctl` can read it.
 - **Files, Terminal, Power.** Off unless you start `hearthd` with their flags.
 - **Go anywhere.** Ctrl+K (Cmd+K) jumps to any app or page.
+
+| Apps | Storage |
+| --- | --- |
+| <img src="docs/screenshots/hearth-apps.png" alt="Hearth's app list: every Compose project and container with a switch each"> | <img src="docs/screenshots/hearth-storage.png" alt="Hearth's storage page: each disk with how full it is"> |
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -123,6 +169,11 @@ keeping nothing, then `tar -xzf backups/<file> -C stacks` and switch it on.
 
 ## Beacon
 
+<p>
+<img src="docs/screenshots/beacon-overview.png" alt="Beacon's overview page" width="66%">
+<img src="docs/screenshots/beacon-overview-phone.png" alt="Beacon's overview on a phone" width="24%">
+</p>
+
 - **Overview.** Whether the internet is up, how fast it is going, latency,
   what was used today, who is using the most right now, and each connection
   the router has.
@@ -137,6 +188,10 @@ keeping nothing, then `tar -xzf backups/<file> -C stacks` and switch it on.
   fair sharing (SQM), a dynamic name, static routes, diagnostics, alerts,
   backup and earlier versions.
 - **Go anywhere.** Ctrl+K (Cmd+K) jumps to any device, page or section.
+
+| Firewall | Settings |
+| --- | --- |
+| <img src="docs/screenshots/beacon-firewall.png" alt="Beacon's firewall: port forwards, rules between zones, and how changes cannot lock you out"> | <img src="docs/screenshots/beacon-settings.png" alt="Beacon's settings: internet, home network, DNS, Wi-Fi, VPN and more"> |
 
 ### Changes cannot lock you out
 
@@ -240,6 +295,10 @@ unmarked.
 A pull request that changes how Hearth talks to an engine is merged only
 with a pasted `--require` log for each engine: Docker Engine, and Kiri at
 `unix:///run/kiri/docker.sock`. A skip does not count.
+
+The screenshots in `docs/screenshots` come from the demo servers:
+`node scripts/screenshots.mjs` (Node and Playwright with Chromium) takes
+them again after a UI change.
 
 `check-net-rules.py` needs `nft` and `dnsmasq` but no root: it builds a
 provider, a router, a PC and a camera out of network namespaces, loads the
