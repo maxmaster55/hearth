@@ -566,6 +566,67 @@ def store_sources(hearthd):
             ws.sock.close()
 
 
+def install_checks(hearthd):
+    """An official-style file installs unchanged: a bind under the data root
+    is created, a missing path elsewhere, a taken port and Docker's socket on
+    Kiri are refused before anything is written, an unhealthy container
+    fails the install, and removing with data deletes the app's own folder
+    under the data root but never the root."""
+    with tempfile.TemporaryDirectory() as tmp:
+        data_root = os.path.join(tmp, "data", "demo", "DATA")
+        nowhere = os.path.join(tmp, "nowhere", "config")
+        extra = os.path.join(tmp, "extra-store")
+        files = {
+            "DataApp": "name: dataapp\nservices:\n  web:\n    image: example/data:1\n    volumes:\n"
+                       f"      - {data_root}/AppData/$AppID/config:/config\n"
+                       f"      - {data_root}/Media:/media\n"
+                       "x-casaos:\n  title: Data App\n",
+            "BadBind": f"name: badbind\nservices:\n  web:\n    image: example/bad:1\n    volumes:\n      - {nowhere}:/config\n"
+                       "x-casaos:\n  title: Bad Bind\n",
+            "SockApp": "name: sockapp\nservices:\n  web:\n    image: example/sock:1\n    volumes:\n"
+                       "      - /var/run/docker.sock:/var/run/docker.sock\nx-casaos:\n  title: Sock App\n",
+            "PortApp": "name: portapp\nservices:\n  web:\n    image: example/port:1\n    ports:\n      - \"8096:8096\"\n"
+                       "x-casaos:\n  title: Port App\n",
+            "SickApp": "name: sickapp\nservices:\n  web:\n    image: example/unhealthy:1\nx-casaos:\n  title: Sick App\n",
+        }
+        for folder, text in files.items():
+            os.makedirs(os.path.join(extra, "Apps", folder))
+            with open(os.path.join(extra, "Apps", folder, "docker-compose.yml"), "w") as handle:
+                handle.write(text)
+        env = os.environ.copy()
+        env["FAKE_DOCKER_ENGINE"] = "kiri"
+        with demo_hearthd(hearthd, tmp, env, "Docker API", catalog=True) as (port, data, _):
+            status, ws = login(port)
+            stacks = os.path.join(data, "demo", "stacks")
+            ws.send({"type": "add_source", "location": extra})
+            ws.of("store")
+            ws.send({"type": "install", "id": "dataapp", "compose": files["DataApp"]})
+            state, _ = ws.job("Installing Data App")
+            compose_path = os.path.join(stacks, "dataapp", "compose.yaml")
+            written = open(compose_path).read() if os.path.exists(compose_path) else ""
+            check("a file that binds $AppID under the data root installs unchanged",
+                  state == "done" and written == files["DataApp"], (state, written))
+            check("its bind folders under the data root were created",
+                  os.path.isdir(os.path.join(data_root, "AppData", "dataapp", "config"))
+                  and os.path.isdir(os.path.join(data_root, "Media")))
+            for app, needle in (("badbind", nowhere), ("sockapp", "/var/run/docker.sock"), ("portapp", "8096")):
+                title = next(k for k in files if k.lower() == app)
+                ws.send({"type": "install", "id": app, "compose": files[title]})
+                error = ws.of("error")
+                check(f"{app} is refused before anything is written, naming {needle}",
+                      error and needle in error["text"] and not os.path.exists(os.path.join(stacks, app)), error)
+            check("the missing path outside the data root was not created", not os.path.exists(nowhere))
+            ws.send({"type": "install", "id": "sickapp", "compose": files["SickApp"]})
+            state, _ = ws.job("Installing Sick App")
+            check("a container that stays unhealthy fails the install", state == "failed", state)
+            ws.send({"type": "remove", "id": "dataapp", "delete_data": True})
+            state, _ = ws.job("Removing Data App")
+            check("removing with data deletes the app's folder under the data root, not shared ones or the root",
+                  state == "done" and not os.path.exists(os.path.join(data_root, "AppData", "dataapp"))
+                  and os.path.isdir(os.path.join(data_root, "Media")) and os.path.isdir(data_root), state)
+            ws.sock.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -579,6 +640,7 @@ def main():
     catalog_identity(args.hearthd)
     engine_routing(args.hearthd)
     store_sources(args.hearthd)
+    install_checks(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")

@@ -1,6 +1,6 @@
 //! What each command from a browser does.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hearth_proto::{App, ClientMsg, Level, PowerAction, ServerMsg};
@@ -10,7 +10,7 @@ use crate::db::Store;
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
-use crate::{apps, notify, now, store, Shared};
+use crate::{apps, notify, now, preflight, store, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
 /// Backups kept per app; older ones are deleted.
@@ -497,6 +497,13 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     // The file as confirmed decides the engine, not the catalog's copy.
     let state = shared.engines.state();
     let placement = state.place(&compose)?;
+    let plan = preflight::check(&compose, &host(shared, &id, &dir, placement.side))?;
+    // Folders first: if one cannot be made, no compose file is left behind
+    // to mark the app as installed.
+    for folder in &plan.create {
+        std::fs::create_dir_all(folder)
+            .map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
+    }
     let file = dir.join(apps::COMPOSE_NAMES[0]);
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(&file, &compose))
@@ -509,7 +516,9 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     let name = apps::Meta::parse(&compose)
         .title
         .unwrap_or_else(|| apps::display_name(&id));
-    let steps = vec![shared.compose_on(placement.side, &id, &file, &["up", "--detach"])];
+    // `--wait` fails the job when a container stays unhealthy or stops,
+    // instead of reporting an install that is not really up.
+    let steps = vec![shared.compose_on(placement.side, &id, &file, &["up", "--detach", "--wait"])];
     let title = name.clone();
     if let Some(note) = &placement.note {
         shared.emit(Some(&name), note.clone());
@@ -578,11 +587,39 @@ fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     }])
 }
 
+/// What `preflight` checks app `id` against, for a stack in `dir` on `side`.
+fn host(shared: &Shared, id: &str, dir: &Path, side: Side) -> preflight::Host {
+    let taken = shared
+        .containers
+        .read()
+        .unwrap()
+        .iter()
+        .flat_map(|c| &c.ports)
+        .map(|p| (p.host, p.proto.clone()))
+        .collect();
+    preflight::Host {
+        stack: dir.to_owned(),
+        data_root: shared.config.data_root.clone(),
+        vars: shared.compose_vars(id),
+        kiri: side == Side::Main && shared.engines.state().main == engine::Kind::Kiri,
+        taken,
+    }
+}
+
 fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
     let file = managed_file(shared, &id)?;
     let name = find(shared, &id)
         .map(|a| a.name)
         .unwrap_or_else(|_| apps::display_name(&id));
+    // Read before `down`, while the file is certainly there: the app's own
+    // folder under the data root (`/DATA/AppData/<id>`) goes with its data.
+    let app_data = if delete_data {
+        let dir = shared.config.stacks.join(&id);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        preflight::app_data(&text, &id, &host(shared, &id, &dir, shared.side_for(&id)))
+    } else {
+        None
+    };
     let steps = vec![shared.compose(&id, &file, &["down", "--remove-orphans"])];
     let (title, app_id) = (name.clone(), id.clone());
     spawn_job(
@@ -601,7 +638,11 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
             // `managed_file` proved the id is a plain folder name under stacks.
             let dir = shared.config.stacks.join(&app_id);
             let deleted = if delete_data {
-                std::fs::remove_dir_all(&dir)
+                app_data
+                    .iter()
+                    .filter(|folder| folder.exists())
+                    .try_for_each(std::fs::remove_dir_all)
+                    .and_then(|()| std::fs::remove_dir_all(&dir))
             } else {
                 std::fs::remove_file(&file)
             };

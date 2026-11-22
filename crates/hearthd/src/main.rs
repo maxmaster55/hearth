@@ -11,6 +11,7 @@ mod engine;
 mod files;
 mod host;
 mod ops;
+mod preflight;
 mod smart;
 mod sources;
 mod store;
@@ -59,6 +60,9 @@ pub struct Config {
     /// Hearth's data folder; added stores are cached under `sources/`.
     pub data: PathBuf,
     pub backups: PathBuf,
+    /// Where app data lives on a CasaOS-style pool. Missing bind sources
+    /// below it are created; it is never created or deleted itself.
+    pub data_root: PathBuf,
     /// The folder the file browser is confined to, when it is enabled.
     pub files: Option<PathBuf>,
     pub caps: Caps,
@@ -156,12 +160,18 @@ impl Shared {
         let mut full = vec!["compose", "--project-name", id, "--file", &file_arg];
         full.extend(args);
         let mut command = self.engines.get(side).command(&full, file.parent());
+        command.envs(self.compose_vars(id));
         command
-            .env("AppID", id)
-            .env("PUID", self.config.owner.0.to_string())
-            .env("PGID", self.config.owner.1.to_string())
-            .env("TZ", timezone());
-        command
+    }
+
+    /// The variables every compose command for app `id` gets.
+    pub fn compose_vars(&self, id: &str) -> Vec<(&'static str, String)> {
+        vec![
+            ("AppID", id.to_owned()),
+            ("PUID", self.config.owner.0.to_string()),
+            ("PGID", self.config.owner.1.to_string()),
+            ("TZ", timezone()),
+        ]
     }
 
     /// Asks Docker for its containers and publishes the app list.
@@ -283,6 +293,7 @@ struct Args {
     bind: SocketAddr,
     web: PathBuf,
     data: PathBuf,
+    data_root: Option<PathBuf>,
     stacks: Option<PathBuf>,
     catalog: PathBuf,
     docker: PathBuf,
@@ -301,6 +312,9 @@ hearthd [options]
   --web DIR         folder holding index.html and pkg/ (default ./web)
   --data DIR        where Hearth keeps its database, stacks and backups
                     (default ~/.local/share/hearth)
+  --data-root DIR   where app data lives; missing bind sources below it are
+                    created (default /DATA when it exists, else DATA/DATA;
+                    in --demo, DATA/demo/DATA)
   --stacks DIR      folder of apps, one sub-folder with a compose file each
                     (default DATA/stacks)
   --catalog DIR     app catalog in CasaOS app-store layout (default ./catalog)
@@ -322,6 +336,7 @@ fn parse_args() -> Result<Args, String> {
         bind: "127.0.0.1:8787".parse().unwrap(),
         web: PathBuf::from("web"),
         data: data_dir("hearth"),
+        data_root: None,
         stacks: None,
         catalog: PathBuf::from("catalog"),
         docker: PathBuf::from("docker"),
@@ -342,6 +357,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--web" => args.web = value("a folder")?.into(),
             "--data" => args.data = value("a folder")?.into(),
+            "--data-root" => args.data_root = Some(value("a folder")?.into()),
             "--stacks" => args.stacks = Some(value("a folder")?.into()),
             "--catalog" => args.catalog = value("a folder")?.into(),
             "--docker" => args.docker = value("a path")?.into(),
@@ -421,6 +437,24 @@ async fn main() {
         )
     };
     let backups = args.data.join("backups");
+    // An explicit root is the admin's pool and is never created. The
+    // defaults inside Hearth's own data folder are Hearth's to create, so a
+    // laptop without a pool still works.
+    let data_root = match &args.data_root {
+        // Absolute and through its links, so binds compare against it.
+        Some(root) => root
+            .canonicalize()
+            .or_else(|_| std::path::absolute(root))
+            .unwrap_or_else(|e| die(format!("--data-root {}: {e}", root.display()))),
+        None if !args.demo && Path::new("/DATA").is_dir() => PathBuf::from("/DATA"),
+        None => {
+            let own = args.data.join(if args.demo { "demo/DATA" } else { "DATA" });
+            if let Err(e) = std::fs::create_dir_all(&own) {
+                die(format!("cannot create {}: {e}", own.display()));
+            }
+            own
+        }
+    };
     for dir in [&stacks, &backups] {
         if let Err(e) = std::fs::create_dir_all(dir) {
             die(format!("cannot create {}: {e}", dir.display()));
@@ -503,6 +537,7 @@ async fn main() {
             catalog: args.catalog.clone(),
             data: args.data.clone(),
             backups,
+            data_root,
             caps: Caps {
                 terminal: args.terminal,
                 files: files.is_some(),
