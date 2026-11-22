@@ -18,6 +18,8 @@ pub(crate) struct State {
     picked: BTreeSet<String>,
     /// The names in the folder showing, for "select all".
     names: Vec<String>,
+    /// The shared root's full path on the server.
+    root: String,
 }
 
 /// `name` inside the folder `path`.
@@ -132,6 +134,7 @@ impl Ui {
             return;
         }
         let root = listing["root"].as_str().unwrap_or("Files");
+        self.files.root = root.to_owned();
         let mut crumbs = format!(r##"<a href="#files">{}</a>"##, dom::esc(root));
         let mut so_far = String::new();
         for part in path.split('/').filter(|p| !p.is_empty()) {
@@ -429,11 +432,22 @@ fn share(path: String, is_dir: bool) {
     let days: String = (1..=7)
         .map(|d| format!(r#"<option value="{d}">{}</option>"#, fmt::plural(d, "day")))
         .collect();
-    let write = if is_dir {
-        r#"<label class="check"><input type="checkbox" id="share-write">Let people add files to this folder</label>"#
+    let mut write = if is_dir {
+        r#"<label class="check"><input type="checkbox" id="share-write">Let people add files to this folder</label>"#.to_owned()
     } else {
-        ""
+        String::new()
     };
+    // A folder can also be shared on the network, from the storage page's
+    // share sheet.
+    with(|ui| {
+        if is_dir && ui.caps.mount && !ui.files.root.is_empty() {
+            let full = format!("{}/{path}", ui.files.root.trim_end_matches('/'));
+            write.push_str(&format!(
+                r#"<p><button class="more" data-smb-share="{}" type="button">Share on the network instead</button></p>"#,
+                dom::esc(&full)
+            ));
+        }
+    });
     let body = format!(
         r#"<p>Anyone with the link can download {} without logging in, until it expires or you revoke it.</p><label class="field inline">Lasts<select id="share-days">{days}</select></label>{write}"#,
         if is_dir {

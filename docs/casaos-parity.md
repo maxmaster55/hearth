@@ -178,7 +178,7 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | Image preview | `GET /v1/image` | **Have** (phase 7). `/api/files/raw` sends PNG, JPEG, GIF, WebP, AVIF, BMP, and ICO with their image type. SVG stays a download, since it can carry script |
 | Folder size | `GET /v1/folder/size` | **Have** (phase 7), on request per folder, 16 levels and 200,000 entries at most |
 | Search | `GET /v1/other/search` | **Have.** Ctrl+K jumps to apps and pages (`crates/web/src/palette.rs`). Phase 7 added a file-name search under the folder showing, with the same caps as folder size and 200 results |
-| Share a folder on the LAN | Samba, below | **Missing** |
+| Share a folder on the LAN | Samba, below | **Have** (phase 11) |
 | Peer-to-peer send (CasaConnect) | `GET /v1/file/ws`, `GET /v1/file/peers`. Changelog 0.3.0 | **Missing.** This plan uses a signed download link instead of a rendezvous protocol. See phase 7 |
 | Share link | Documented for ZimaOS (`ZimaDocs` `source/zimaos/share-via-link.md`). CasaOS's share path is Samba plus CasaConnect | **Have** (phase 7). Decision 17: an unguessable token, an expiry, revocation, read-only unless write is turned on for that link, no login required |
 | Cloud drives (Dropbox, Google Drive, OneDrive) | `GET/DELETE /v1/cloud`, `GET /v1/driver`. The wiki checklist names those three. The official installer does not install rclone; the Arch community instructions add it | **Missing.** Decision 19: OAuth screens in Hearth, rclone underneath |
@@ -202,8 +202,8 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 
 | Feature | CasaOS | Hearth |
 | --- | --- | --- |
-| Samba server, one share per folder | `route/v1/samba.go`, `service/shares.go` writes `/etc/samba/smb.casa.conf` and includes it from `/etc/samba/smb.conf` | **Missing** (README "Not built": network shares) |
-| Connect to a remote SMB server | `GET/POST/DELETE /v1/samba/connections` | **Missing** |
+| Samba server, one share per folder | `route/v1/samba.go`, `service/shares.go` writes `/etc/samba/smb.casa.conf` and includes it from `/etc/samba/smb.conf` | **Have** (phase 11). Hearth's own file, `/etc/samba/hearth.conf`, per person with no `force user`; CasaOS's shares import |
+| Connect to a remote SMB server | `GET/POST/DELETE /v1/samba/connections` | **Have** (phase 11): a `cifs` mount, its login in a 0600 file |
 | NFS | No dedicated route. LocalStorage `POST /mount` takes an `fstype`, so an NFS mount is a generic mount, not a separate screen | **Missing.** Phase 8's mount call is how NFS is attached. There is no NFS server in this plan |
 | Accounts | UserService `route/v1.go`: register, login, refresh, list usernames, profile, password, avatar, per-user key/value, delete | **Partial.** One admin password, Argon2, 30-day sessions, five-failure lockout, setup code from another machine (`crates/kit/src/auth.rs`). No second user. Phase 12 adds admins and syncs each one to Samba (decision 18) |
 | Roles, two-factor | not in the UserService routes | **Missing**, and out of scope (decision 9, and the README) |
@@ -549,7 +549,7 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 - Every folder above a path the helper mounts at, unmounts, pools, or shares must be root-owned, not a link, and writable by nobody else. Otherwise `hearth` could swap a checked folder for a link before it is used.
 - Mounts always get `nosuid,nodev`, so a disk or a server cannot carry a setuid root program. A local source must be an unmounted partition, LUKS volume, or LVM volume.
 - `mkfs_ext4` refuses a partition that lsblk shows with any signature, including a file system, LUKS, RAID, LVM, or swap.
-- Samba shares must sit under `/mnt/hearth` or the data root and name at least one user. Their users, and `smbpasswd`, must be accounts in the `hearth-share` group with uid 1000 and up. The admin decides who is in the group. Each share is written with `invalid users = root`, `guest ok = no`, `follow symlinks = no`, and `wide links = no`. The share names `homes`, `printers`, `print$`, and `ipc$` are refused.
+- Samba shares must sit under `/mnt/hearth` or the data root and name at least one user, unless the share is open to guests (`guest ok = yes`, which then names nobody). Their users, and `smbpasswd`, must be accounts in the `hearth-share` group with uid 1000 and up. The admin decides who is in the group. Each share is written with `invalid users = root`, `guest ok` from the share (default no), `follow symlinks = no`, and `wide links = no`. The share names `homes`, `printers`, `print$`, and `ipc$` are refused.
 - A pool unit never replaces a `.mount` unit someone else wrote, in any folder systemd reads. It never goes where something else is already mounted. Pools are mounted `nosuid,nodev` too, since a FUSE mount does not inherit those from its branches.
 - Pool members, and anything under a path being mounted, must be on a local file system. On NFS, CIFS, or FUSE, a server elsewhere decides what a folder's owner and mode mean.
 - The service unit uses no `ProtectHome`, `PrivateTmp`, or `ProtectSystem`. Each of those gives the helper its own mount namespace, and its mounts would then never reach the machine.
@@ -642,6 +642,18 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 **Risks.** Replacing a distro's `smb.conf`. Hearth only adds an include line, and refuses to start if `smb.conf` is not writable, telling the admin the line to add. Importing CasaOS shares is this phase: read `path =` lines from `/etc/samba/smb.casa.conf` (`CasaOS` `service/shares.go` writes that file), insert share rows, and stop. The include file changes only when the admin saves. A password on the command line would show up in `ps`; the test below checks stdin and an empty argument list.
 
 **Tests.** Unit test the generated stanza against a golden string that includes `valid users = alice` and excludes `force user`. `check-server.py` with `smbcontrol`, `mount`, and `smbpasswd` shimmed: the shim records the password on stdin and not in argv, and a non-zero exit leaves the share unsaved. When `smbd` is actually installed, `check-samba.py` creates a share and reads it back with `smbclient`; otherwise it skips with a sentence.
+
+**As built.** `crates/hearthd/src/shares.rs` keeps the shares as rows, and a Shares panel on the storage page lists them, with a share sheet that Files also opens from a folder's share sheet ("Share on the network instead"). Details beyond the text above:
+
+- Until phase 12, the people a share can name are the accounts in the `hearth-share` group, the same rule the helper applies (now one function in kit's `places`). Hearth records whose Samba password it has set; for anyone else the sheet asks for one. `shares::set_samba_password` is the one path to `smbpasswd`, for phase 12 to call.
+- Passwords are set first, so a failed `smbpasswd` leaves the share unsaved. Then the include file and the reload are a staged change in the same wait as a mount or a pool (`disks.rs` `Touched` gained `samba`), so one storage change waits at a time and the Keep banner now sits at the top of the page. Undo writes the previous file and puts the rows back: the rows always hold what Samba was last given. Undo does not undo a password.
+- A reload that fails (Samba not running) is reported and the change stands; Samba reads the file when it starts. A `smb.conf` that cannot take the include line fails the save, with the line to add by hand in the message.
+- A guest share is `guest ok = yes` and names nobody, since a `valid users` list would shut the guests out; the file then gets `map to guest = bad user` in a `[global]` section before the shares. "Mac clients" adds the fruit options there too.
+- An imported CasaOS share names nobody and is not served until the admin picks people or opens it to guests. Shares outside `/mnt/hearth` and the data root are left out, and the message names them.
+- A remote share's password goes from the credentials file into the helper request and then into mount.cifs's environment (`PASSWD`), never its arguments. The user name goes in the options, and `uid`/`gid` make the files the data owner's. Connect and Disconnect are staged like any mount, and undoing a disconnect logs in again from the file. A share that does not connect is not remembered, and neither is its login.
+- Every share is checked again before Samba is given the list, so one that broke since (folder gone, person out of the group) is named and blocks the change until it is fixed or removed. A remote share whose login file cannot be read is refused rather than tried as a guest, and Hearth does not disconnect a `cifs` mount it has no login for, since it could not connect it again.
+- The test that `smbpasswd` gets the password on stdin and not in argv, and mount.cifs gets it in `PASSWD`, runs the helper's own runner against recording shims (`hearth-priv` unit test `a_password_goes_to_stdin_or_the_environment_never_argv`). `check-server.py` uses the helper stand-in, and checks what `hearthd` sends and that a failed `smbpasswd` leaves the share unsaved.
+- `check-samba.py` runs against real Samba as root with `--yes`: password, share, people-only and guest access, and read-only, checked with `smbclient`. It also mounts the share with `cifs` where the kernel has it.
 
 ### Phase 12 — Accounts
 

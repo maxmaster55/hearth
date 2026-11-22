@@ -999,6 +999,143 @@ def pool(hearthd):
             log.close()
 
 
+def shares(hearthd):
+    """Samba shares and remote shares. smbd and mount.cifs are shims that
+    only exist, people come from a test /etc, and the helper is a stand-in
+    that fails smbpasswd for one password and a mount for one server, so
+    nothing here touches Samba or the network."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        root, etc, data = (os.path.join(tmp, d) for d in ("DATA", "etc", "data"))
+        for d in [os.path.join(root, "Media"), os.path.join(root, "Drop"), os.path.join(root, "Old"), etc]:
+            os.makedirs(d)
+        with open(os.path.join(etc, "group"), "w") as f:
+            f.write("hearth-share:x:1001:alice,root\n")
+        with open(os.path.join(etc, "passwd"), "w") as f:
+            f.write("root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n")
+        casa = os.path.join(etc, "smb.casa.conf")
+        with open(casa, "w") as f:
+            f.write(f"[Old]\n   comment = CasaOS share Old\n   path = {root}/Old\n   guest ok = yes\n[Away]\npath = /srv/away\n")
+        shims = os.path.join(tmp, "bin")
+        os.makedirs(shims)
+        for name, text in (("lsblk", json.dumps(LSBLK)), ("findmnt", json.dumps(FINDMNT)), ("smbd", ""), ("mount.cifs", "")):
+            with open(os.path.join(shims, name), "w") as f:
+                f.write("#!/bin/sh\ncat <<'EOF'\n" + text + "\nEOF\n")
+            os.chmod(os.path.join(shims, name), 0o755)
+        path = os.path.join(tmp, "priv.sock")
+
+        def answer(seen):
+            text = json.dumps(seen[-1])
+            if "wrong-password" in text:
+                return {"error": "smbpasswd failed: exit status 1", "done": []}
+            if "refusing-nas" in text:
+                return {"error": "mount failed: Permission denied", "done": ["create the folder"]}
+            return {"ok": True, "done": [seen[-1]["op"]]}
+
+        seen, listener = helper_stand_in(path, answer)
+        port = free_port()
+        env = os.environ.copy()
+        env.update(PATH=shims + os.pathsep + env.get("PATH", ""), HEARTH_PRIV_SOCKET=path,
+                   HEARTH_CONFIRM_SECS="2", HEARTH_ETC=etc, HEARTH_CASA_SMB=casa,
+                   DOCKER_HOST="unix://" + os.path.join(tmp, "no-docker.sock"))
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--data", data, "--data-root", root, "--stacks", os.path.join(tmp, "stacks"),
+                                   "--allow-mount"], stderr=log, env=env)
+        try:
+            _, ws = login(port)
+            ws.send({"type": "storage"})
+            storage = ws.of("storage")
+            found = storage["shares"] if storage else {}
+            check("shares list Samba, the hearth-share people and CasaOS's shares",
+                  found.get("samba") and found.get("cifs") and found.get("people") == [{"name": "alice", "samba": False}]
+                  and found.get("casaos") == [f"{root}/Old"], found)
+
+            media = {"name": "Media", "path": f"{root}/Media", "read_only": False, "guest": False, "users": ["alice"]}
+            ws.send({"type": "save_share", "previous": "", "share": media, "passwords": []})
+            error = ws.of("error")
+            check("a person without a Samba password needs one typed", error and "Type a Samba password for alice"
+                  in error["text"] and not seen, error)
+            ws.send({"type": "save_share", "previous": "", "share": media,
+                     "passwords": [{"user": "alice", "password": "wrong-password"}]})
+            error = ws.of("error")
+            ws.send({"type": "storage"})
+            storage = ws.of("storage")
+            check("a failed smbpasswd leaves the share unsaved", error and "not saved" in error["text"]
+                  and [r["op"] for r in seen] == ["smbpasswd"] and storage["shares"]["shares"] == []
+                  and storage["change"] is None, (error, seen))
+            del seen[:]
+            ws.send({"type": "save_share", "previous": "", "share": media,
+                     "passwords": [{"user": "alice", "password": "correct horse"}]})
+            staged = ws.wait(lambda m: m["type"] in ("storage", "error") and (m["type"] == "error" or m["change"]))
+            served = {"name": "Media", "path": f"{root}/Media", "users": ["alice"], "read_only": False, "guest": False}
+            check("saving sets the password, writes Samba's file and reloads, then waits for Keep",
+                  staged and staged["type"] == "storage" and seen == [
+                      {"op": "smbpasswd", "username": "alice", "password": "correct horse"},
+                      {"op": "samba_conf", "shares": [served], "mac": False},
+                      {"op": "smbcontrol"}]
+                  and staged["shares"]["shares"] == [media] and staged["shares"]["people"][0]["samba"], (staged, seen))
+            ws.send({"type": "keep_storage", "keep": True})
+            ws.wait(lambda m: m["type"] == "storage" and m["change"] is None)
+
+            del seen[:]
+            drop = {"name": "Drop", "path": f"{root}/Drop", "read_only": True, "guest": True, "users": []}
+            ws.send({"type": "save_share", "previous": "", "share": drop, "passwords": []})
+            ws.wait(lambda m: m["type"] == "storage" and m["change"])
+            undone = ws.wait(lambda m: m["type"] == "event" and "not kept" in m["text"], 8)
+            ws.send({"type": "storage"})
+            storage = ws.of("storage")
+            check("a share not kept goes back, in Samba and in the list", undone is not None
+                  and [r["op"] for r in seen] == ["samba_conf", "smbcontrol", "samba_conf", "smbcontrol"]
+                  and seen[2]["shares"] == [served] and storage["shares"]["shares"] == [media], (seen, storage))
+
+            del seen[:]
+            ws.send({"type": "import_casa_shares"})
+            event = ws.wait(lambda m: m["type"] == "event" and "CasaOS" in m["text"])
+            storage = ws.wait(lambda m: m["type"] == "storage" and len(m["shares"]["shares"]) == 2)
+            check("CasaOS's shares come in naming nobody, and Samba is not touched", event and not seen
+                  and storage["shares"]["shares"][-1] == {"name": "Old", "path": f"{root}/Old", "read_only": False,
+                                                          "guest": False, "users": []}
+                  and "/srv/away" in event["text"] and storage["shares"]["casaos"] == [], (event, storage))
+
+            target = f"/mnt/hearth/hearth-check-{os.getpid()}"
+            ws.send({"type": "add_remote", "source": "//refusing-nas/films", "target": target,
+                     "username": "alex", "password": "s3cret pass"})
+            error = ws.of("error")
+            cifs_dir = os.path.join(data, "cifs")
+            check("a share that does not connect is not remembered, nor its login", error and "not connected" in error["text"]
+                  and not (os.path.isdir(cifs_dir) and os.listdir(cifs_dir)), error)
+            del seen[:]
+            ws.send({"type": "add_remote", "source": "//nas/films", "target": target,
+                     "username": "alex", "password": "s3cret pass"})
+            staged = ws.wait(lambda m: m["type"] in ("storage", "error") and (m["type"] == "error" or m["change"]))
+            files = os.listdir(cifs_dir) if os.path.isdir(cifs_dir) else []
+            login_file = os.path.join(cifs_dir, files[0]) if files else ""
+            mode = os.stat(login_file).st_mode & 0o777 if login_file else None
+            check("a remote share mounts with its login, which is kept in a 0600 file", staged and staged["type"] == "storage"
+                  and seen and seen[0]["op"] == "mount" and seen[0]["fstype"] == "cifs" and seen[0]["username"] == "alex"
+                  and seen[0]["password"] == "s3cret pass" and (os.geteuid() == 0 or len(seen[0].get("owner", [])) == 2) and mode == 0o600,
+                  (staged, seen, files, mode))
+            database = b"".join(open(os.path.join(data, name), "rb").read() for name in ("hearth.db", "hearth.db-wal")
+                                if os.path.exists(os.path.join(data, name)))
+            check("the login is not in the database", database and b"s3cret" not in database
+                  and login_file.encode() in database, login_file)
+            remote = (staged or {}).get("shares", {}).get("remotes", [{}])[0]
+            check("the remote share is listed with its user", remote.get("source") == "//nas/films"
+                  and remote.get("username") == "alex" and remote.get("target") == target, remote)
+            ws.send({"type": "keep_storage", "keep": True})
+            ws.wait(lambda m: m["type"] == "storage" and m["change"] is None)
+            ws.send({"type": "remove_remote", "target": target})
+            ws.wait(lambda m: m["type"] == "event" and "forgotten" in m["text"])
+            check("forgetting a share deletes its login", not os.path.exists(login_file))
+            ws.sock.close()
+        finally:
+            listener.close()
+            server.terminate()
+            server.wait()
+            log.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -1018,6 +1155,7 @@ def main():
     privileged_helper(args.hearthd)
     disks(args.hearthd)
     pool(args.hearthd)
+    shares(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -1065,7 +1203,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 7
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 8
           and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------

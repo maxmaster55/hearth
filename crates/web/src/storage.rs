@@ -1,8 +1,9 @@
 //! The storage page's devices: each disk and what is on it, Mount and
-//! Unmount, USB auto-mount, and the Keep banner for a change that is undone
-//! unless kept. Usage meters above it come with every snapshot (`lib.rs`).
+//! Unmount, USB auto-mount, Samba shares and shares on other machines, and
+//! the Keep banner for a change that is undone unless kept. Usage meters
+//! above it come with every snapshot (`lib.rs`).
 
-use hearth_proto::{BlockDev, ClientMsg, Storage};
+use hearth_proto::{BlockDev, ClientMsg, SambaPassword, SmbShare, Storage};
 use hearth_ui::{dom, fmt, sheet};
 
 use wasm_bindgen::JsCast;
@@ -16,6 +17,8 @@ pub(crate) struct State {
     deadline: f64,
     /// Whether a once-a-second countdown is running.
     ticking: bool,
+    /// A folder to open the share sheet for once the page's state is in.
+    share_next: Option<String>,
 }
 
 /// A name a folder can take: the label, else the device's own name.
@@ -90,6 +93,7 @@ impl Ui {
         dom::id("usb-row").set_hidden(!on);
         dom::id("pool-row").set_hidden(!on);
         dom::id("devices-off").set_hidden(on);
+        dom::id("shares-panel").set_hidden(!on);
         if on {
             self.request(ClientMsg::Storage);
         }
@@ -166,8 +170,109 @@ impl Ui {
                 "USB auto-mount needs the udevil package (it brings devmon). Install it to turn this on."
             },
         );
+        self.render_shares(&storage);
         self.storage.storage = Some(storage);
         self.sync_keep();
+        if let Some(path) = self.storage.share_next.take() {
+            dom::after(0, move || share_sheet(None, path));
+        }
+    }
+
+    fn render_shares(&mut self, storage: &Storage) {
+        let shares = &storage.shares;
+        let note = if !shares.samba {
+            "Sharing folders needs Samba. Install the samba package to share folders here."
+        } else if shares.people.is_empty() {
+            "Shares name people's accounts. Add accounts to the hearth-share group to name them here."
+        } else {
+            ""
+        };
+        let note_el = dom::id("shares-note");
+        dom::text(&note_el, note);
+        note_el.set_hidden(note.is_empty());
+        dom::id("share-add").set_hidden(!shares.samba);
+        dom::id("mac-row").set_hidden(!shares.samba);
+        dom::attr(
+            &dom::id("mac-switch"),
+            "aria-checked",
+            if shares.mac { "true" } else { "false" },
+        );
+        let _ = dom::id("mac-switch").remove_attribute("aria-busy");
+        let import = dom::id("share-import");
+        import.set_hidden(shares.casaos.is_empty());
+        dom::text(
+            &import,
+            &format!(
+                "Import {} from CasaOS",
+                fmt::plural(shares.casaos.len(), "share")
+            ),
+        );
+        let mut rows = String::new();
+        for share in &shares.shares {
+            let who = if share.guest {
+                "anyone on the network".to_owned()
+            } else if share.users.is_empty() {
+                "names nobody yet, so it is not shared".to_owned()
+            } else {
+                share.users.join(", ")
+            };
+            let mode = if share.read_only {
+                "read-only"
+            } else {
+                "read and write"
+            };
+            rows.push_str(&format!(
+                r#"<div class="source"><div><div class="device-name">{}</div><p>{} · {} · {}</p></div><span class="device-actions"><button class="more" data-share-edit="{name}" type="button">Edit</button><button class="more danger" data-share-remove="{name}" type="button">Remove</button></span></div>"#,
+                dom::esc(&share.name),
+                dom::esc(&share.path),
+                dom::esc(&who),
+                mode,
+                name = dom::esc(&share.name),
+            ));
+        }
+        if rows.is_empty() && shares.samba {
+            rows = r#"<p class="empty">No folders are shared. Share one here, or from its row in Files.</p>"#.into();
+        }
+        self.html("shares", rows);
+        let mut rows = String::new();
+        for remote in &shares.remotes {
+            let login = if remote.username.is_empty() {
+                "as a guest".to_owned()
+            } else {
+                format!("as {}", remote.username)
+            };
+            let target = dom::esc(&remote.target);
+            let (state, buttons) = if remote.connected {
+                (
+                    format!("connected at {target}"),
+                    format!(
+                        r#"<button class="more" data-unmount="{target}" type="button">Disconnect</button>"#
+                    ),
+                )
+            } else {
+                (
+                    format!("not connected (goes at {target})"),
+                    format!(
+                        r#"<button class="more" data-remote-connect="{target}" type="button">Connect</button><button class="more danger" data-remote-forget="{target}" type="button">Forget</button>"#
+                    ),
+                )
+            };
+            rows.push_str(&format!(
+                r#"<div class="source"><div><div class="device-name">{}</div><p>{state} · {}</p></div><span class="device-actions">{buttons}</span></div>"#,
+                dom::esc(&remote.source),
+                dom::esc(&login),
+            ));
+        }
+        if rows.is_empty() {
+            rows = if shares.cifs {
+                r#"<p class="empty">No shares on other machines. Connect to one to see its files here.</p>"#
+            } else {
+                r#"<p class="empty">Connecting to a share on another machine needs the cifs-utils package.</p>"#
+            }
+            .into();
+        }
+        dom::id("remote-add").set_hidden(!shares.cifs);
+        self.html("remotes", rows);
     }
 
     /// Shows the Keep banner while a change waits, counting down.
@@ -237,6 +342,173 @@ fn mount_base() -> String {
         }
     });
     base
+}
+
+/// A share name from a folder's last part: what Samba allows of it.
+fn share_name_for(path: &str) -> String {
+    // A folder still being typed names nothing yet.
+    if path.ends_with('/') {
+        return String::new();
+    }
+    let base = path.rsplit('/').next().unwrap_or("");
+    base.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+        .take(31)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// The values of the ticked boxes named `name`.
+fn ticked(name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    if let Ok(boxes) = dom::doc().query_selector_all(&format!("input[name={name}]:checked")) {
+        for i in 0..boxes.length() {
+            if let Some(input) = boxes.item(i) {
+                let input: web_sys::HtmlInputElement = input.unchecked_into();
+                values.push(input.value());
+            }
+        }
+    }
+    values
+}
+
+/// Shares a folder from Files: the sheet opens once the page's state (who
+/// can be named) is in.
+pub(crate) fn share_folder(path: String) {
+    with(|ui| {
+        ui.storage.share_next = Some(path);
+        ui.request(ClientMsg::Storage);
+    });
+}
+
+/// Asks for a share's name, folder, and who may use it: `existing` to
+/// change one, else a new one for `path`.
+fn share_sheet(existing: Option<SmbShare>, path: String) {
+    let mut people = Vec::new();
+    with(|ui| {
+        if let Some(storage) = &ui.storage.storage {
+            people = storage.shares.people.clone();
+        }
+    });
+    let share = existing.clone().unwrap_or_else(|| SmbShare {
+        name: share_name_for(&path),
+        path,
+        ..SmbShare::default()
+    });
+    let mut picks = String::new();
+    for person in &people {
+        let on = share.users.contains(&person.name);
+        let hint = if person.samba {
+            "Samba password (leave empty to keep it)"
+        } else {
+            "Samba password (needed the first time)"
+        };
+        picks.push_str(&format!(
+            r#"<div class="share-person"><label class="check"><input type="checkbox" name="smb-user" value="{name}"{}>{name}</label><input type="password" data-pass="{name}" placeholder="{hint}" aria-label="{name}: {hint}" autocomplete="new-password"></div>"#,
+            if on { " checked" } else { "" },
+            name = dom::esc(&person.name),
+        ));
+    }
+    if picks.is_empty() {
+        picks = "<p>Nobody can be named yet: add people's accounts to the hearth-share group.</p>"
+            .into();
+    }
+    let check = |on: bool| if on { " checked" } else { "" };
+    let body = format!(
+        r#"<label class="field">Name<input id="smb-name" type="text" value="{}" maxlength="31" autocomplete="off" required></label>
+<label class="field">Folder<input id="smb-path" type="text" value="{}" autocomplete="off" required></label>
+<label class="check"><input type="checkbox" id="smb-ro"{}>Read-only</label>
+<label class="check"><input type="checkbox" id="smb-guest"{}>Anyone on the network, without a password</label>
+<p>Or only these people, each with their own Samba password. Hearth keeps only a hash of passwords, so it needs one typed the first time.</p>{picks}"#,
+        dom::esc(&share.name),
+        dom::esc(&share.path),
+        check(share.read_only),
+        check(share.guest),
+    );
+    let previous = existing.map(|s| s.name).unwrap_or_default();
+    let title = if previous.is_empty() {
+        "Share a folder".to_owned()
+    } else {
+        format!("Change {previous}")
+    };
+    sheet::ask(&title, &body, "Save", false, move || {
+        let guest = dom::input("smb-guest").checked();
+        let users = if guest {
+            Vec::new()
+        } else {
+            ticked("smb-user")
+        };
+        let mut passwords = Vec::new();
+        for user in &users {
+            if let Ok(Some(field)) =
+                dom::doc().query_selector(&format!(r#"input[data-pass="{}"]"#, dom::esc(user)))
+            {
+                let field: web_sys::HtmlInputElement = field.unchecked_into();
+                if !field.value().is_empty() {
+                    passwords.push(SambaPassword {
+                        user: user.clone(),
+                        password: field.value(),
+                    });
+                }
+            }
+        }
+        let share = SmbShare {
+            name: dom::input("smb-name").value(),
+            path: dom::input("smb-path").value(),
+            read_only: dom::input("smb-ro").checked(),
+            guest,
+            users,
+        };
+        with(|ui| {
+            ui.request(ClientMsg::SaveShare {
+                previous,
+                share,
+                passwords,
+            })
+        });
+    });
+}
+
+/// Asks where a share on another machine is, its login, and where it goes.
+fn remote_sheet() {
+    let body = format!(
+        r#"<label class="field">Share<input id="remote-source" type="text" placeholder="//server/share" autocomplete="off" spellcheck="false" required></label>
+<label class="field">User name (leave empty to connect as a guest)<input id="remote-user" type="text" autocomplete="off" spellcheck="false"></label>
+<label class="field">Password<input id="remote-pass" type="password" autocomplete="new-password"></label>
+<label class="field">Folder here<input id="remote-target" type="text" value="{}/" data-auto autocomplete="off" required></label>
+<p>The login is kept in a file only Hearth can read, not in its database.</p>"#,
+        dom::esc(&mount_base())
+    );
+    sheet::ask("Connect to a share", &body, "Connect", false, || {
+        let source = dom::input("remote-source").value();
+        let target = dom::input("remote-target").value();
+        let username = dom::input("remote-user").value();
+        let password = dom::input("remote-pass").value();
+        with(|ui| {
+            ui.request(ClientMsg::AddRemote {
+                source,
+                target,
+                username,
+                password,
+            })
+        });
+    });
+}
+
+/// The share named `name`, as the page has it.
+fn share_named(name: &str) -> Option<SmbShare> {
+    let mut found = None;
+    with(|ui| {
+        found = ui.storage.storage.as_ref().and_then(|s| {
+            s.shares
+                .shares
+                .iter()
+                .find(|share| share.name == name)
+                .cloned()
+        });
+    });
+    found
 }
 
 pub(crate) fn wire() {
@@ -330,15 +602,7 @@ pub(crate) fn wire() {
             "<p>Apps must be stopped. Files stay on their own disks; the pool shows them as one folder. Choose none to remove the pool.</p>{picks}"
         );
         sheet::ask("Choose the pool's disks", &body, "Save", false, || {
-            let mut members = Vec::new();
-            if let Ok(boxes) = dom::doc().query_selector_all("input[name=pool-member]:checked") {
-                for i in 0..boxes.length() {
-                    if let Some(input) = boxes.item(i) {
-                        let input: web_sys::HtmlInputElement = input.unchecked_into();
-                        members.push(input.value());
-                    }
-                }
-            }
+            let members = ticked("pool-member");
             with(|ui| ui.request(ClientMsg::SetPool { members }));
         });
     });
@@ -347,6 +611,77 @@ pub(crate) fn wire() {
         let on = button.get_attribute("aria-checked").as_deref() != Some("true");
         dom::attr(&button, "aria-busy", "true");
         with(|ui| ui.request(ClientMsg::SetUsbAutomount { on }));
+    });
+    dom::listen_forever(&dom::id("shares-panel"), "click", |e: web_sys::Event| {
+        let named =
+            |attr: &str| dom::hit(&e, &format!("[{attr}]")).and_then(|b| b.get_attribute(attr));
+        if let Some(name) = named("data-share-edit") {
+            if let Some(share) = share_named(&name) {
+                let path = share.path.clone();
+                share_sheet(Some(share), path);
+            }
+        } else if let Some(name) = named("data-share-remove") {
+            sheet::ask(
+                &format!("Stop sharing {name}?"),
+                "<p>The folder and its files stay; only the share goes.</p>",
+                "Remove",
+                true,
+                move || with(|ui| ui.request(ClientMsg::RemoveShare { name })),
+            );
+        } else if let Some(target) = named("data-remote-connect") {
+            with(|ui| ui.request(ClientMsg::ConnectRemote { target }));
+        } else if let Some(target) = named("data-remote-forget") {
+            sheet::ask(
+                &format!("Forget the share at {target}?"),
+                "<p>Its login is deleted. Connect to it again to bring it back.</p>",
+                "Forget",
+                true,
+                move || with(|ui| ui.request(ClientMsg::RemoveRemote { target })),
+            );
+        } else if let Some(target) = named("data-unmount") {
+            sheet::ask(
+                &format!("Disconnect {target}?"),
+                "<p>Apps using it lose it until it is connected again.</p>",
+                "Disconnect",
+                true,
+                move || with(|ui| ui.request(ClientMsg::Unmount { target })),
+            );
+        }
+    });
+    dom::listen_forever(&dom::id("share-add"), "click", |_: web_sys::Event| {
+        let base = mount_base();
+        share_sheet(None, format!("{base}/"));
+    });
+    dom::listen_forever(&dom::id("remote-add"), "click", |_: web_sys::Event| {
+        remote_sheet()
+    });
+    dom::listen_forever(&dom::id("share-import"), "click", |_: web_sys::Event| {
+        with(|ui| ui.request(ClientMsg::ImportCasaShares));
+    });
+    dom::listen_forever(&dom::id("mac-switch"), "click", |_: web_sys::Event| {
+        let button = dom::id("mac-switch");
+        let on = button.get_attribute("aria-checked").as_deref() != Some("true");
+        dom::attr(&button, "aria-busy", "true");
+        with(|ui| ui.request(ClientMsg::SetMacClients { on }));
+    });
+    // Files' share sheet offers sharing a folder on the network.
+    dom::listen_forever(&dom::id("sheet-body"), "click", |e: web_sys::Event| {
+        if let Some(button) = dom::hit(&e, "[data-smb-share]") {
+            share_folder(button.get_attribute("data-smb-share").unwrap_or_default());
+        }
+    });
+    // In the remote share sheet, the folder follows the share's name.
+    dom::listen_forever(&dom::id("sheet-body"), "input", |e: web_sys::Event| {
+        // Until the folder is typed by hand.
+        if dom::hit(&e, "#remote-target").is_some() {
+            let _ = dom::id("remote-target").remove_attribute("data-auto");
+        }
+        if dom::hit(&e, "#remote-source").is_some()
+            && dom::id("remote-target").has_attribute("data-auto")
+        {
+            let name = share_name_for(&dom::input("remote-source").value()).replace(' ', "-");
+            dom::input("remote-target").set_value(&format!("{}/{name}", mount_base()));
+        }
     });
     for (id, keep) in [("storage-keep-yes", true), ("storage-keep-no", false)] {
         dom::listen_forever(&dom::id(id), "click", move |_: web_sys::Event| {

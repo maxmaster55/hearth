@@ -122,6 +122,50 @@ pub fn data_partition(parttype: &str) -> bool {
     DATA_PARTTYPES.contains(&parttype.to_ascii_lowercase().as_str())
 }
 
+/// The group whose members Samba may serve: people's accounts, which the
+/// admin adds to it. Hearth never shares with anyone else.
+pub const SHARE_GROUP: &str = "hearth-share";
+
+/// The members of [`SHARE_GROUP`] whose accounts have uid 1000 and up and
+/// are not `nobody`, from the text of `/etc/group` and `/etc/passwd`.
+pub fn share_people(group: &str, passwd: &str) -> Vec<String> {
+    let members: Vec<&str> = group
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.len() == 4 && fields[0] == SHARE_GROUP).then(|| fields[3])
+        })
+        .map(|list| list.split(',').filter(|m| !m.is_empty()).collect())
+        .unwrap_or_default();
+    passwd
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            let uid: u32 = fields.nth(1)?.parse().ok()?;
+            (uid >= 1000 && uid != 65534 && members.contains(&name)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+/// Whether `name` can name a Samba share: letters, digits, spaces, `_`
+/// and `-`, starting with a letter or digit, and not one of the sections
+/// with a meaning of their own in `smb.conf`.
+pub fn share_name(name: &str) -> bool {
+    let shaped = name.len() <= 31
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'));
+    let special = ["global", "homes", "printers", "print$", "ipc$"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s));
+    shaped && !special
+}
+
 /// Refuses a folder with anything in it, which a mount there would hide.
 pub fn empty_or_missing(target: &Path) -> Result<(), String> {
     match std::fs::read_dir(target).map(|mut entries| entries.next().is_none()) {
@@ -221,5 +265,17 @@ mod tests {
         assert!(!data_partition("21686148-6449-6e6f-744e-656564454649"));
         assert!(!data_partition("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
         assert!(!data_partition(""));
+    }
+
+    #[test]
+    fn share_people_and_names() {
+        let group = "hearth-share:x:1001:alice,bob,root,svc\nusers:x:100:carol\n";
+        let passwd = "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\nsvc:x:998:998::/:/sbin/nologin\ncarol:x:1002:1002::/:/bin/sh\n";
+        assert_eq!(share_people(group, passwd), ["alice", "bob"]);
+        assert!(share_people("", passwd).is_empty());
+        assert!(share_name("Media") && share_name("my films-2"));
+        for bad in ["", "global", "IPC$", " x", "a]\n[b", "x/y"] {
+            assert!(!share_name(bad), "{bad:?}");
+        }
     }
 }
