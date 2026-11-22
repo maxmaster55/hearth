@@ -61,7 +61,8 @@ pub async fn upgrade(
         if !known {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let mut command = CommandBuilder::new(shared.docker.bin());
+        let docker = shared.docker_for_container(&target.container);
+        let mut command = CommandBuilder::new(docker.bin());
         // Prefer bash where the image has it.
         command.args([
             "exec",
@@ -72,7 +73,7 @@ pub async fn upgrade(
             "-c",
         ]);
         command.arg("command -v bash >/dev/null 2>&1 && exec bash || exec sh");
-        for (key, value) in shared.docker.env() {
+        for (key, value) in docker.env() {
             command.env(key, value);
         }
         command

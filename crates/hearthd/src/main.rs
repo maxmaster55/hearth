@@ -7,6 +7,7 @@ mod alerts;
 mod apps;
 mod db;
 mod docker;
+mod engine;
 mod files;
 mod host;
 mod ops;
@@ -32,6 +33,7 @@ use tower_http::services::ServeDir;
 use alerts::Alerts;
 use db::{Db, Store};
 use docker::{Docker, Engine, Inspected, Usage};
+use engine::{Engines, Side};
 use hearth_kit::jobs::Jobs;
 pub use hearth_kit::now;
 use hearth_kit::{auth, data_dir, die, jobs, notify};
@@ -64,7 +66,8 @@ pub struct Shared {
     pub wire: broadcast::Sender<ServerMsg>,
     pub db: Arc<Db>,
     pub auth: Arc<auth::Auth>,
-    pub docker: Docker,
+    /// The CLI pointed at the main engine and at the fallback.
+    pub engines: Engines,
     pub jobs: Jobs,
     pub alerts: Alerts,
     pub config: Config,
@@ -89,12 +92,59 @@ impl Shared {
         let _ = self.wire.send(ServerMsg::Event(event));
     }
 
-    /// `docker compose` for one app, with the variables catalog files expect.
+    /// The main engine, which answers for the whole server: the version
+    /// gate, registry lookups, and anything not tied to one app.
+    pub fn docker(&self) -> &Docker {
+        &self.engines.main
+    }
+
+    /// The socket an app runs on: where its containers are, else where it
+    /// was installed, else the main engine.
+    pub fn side_for(&self, id: &str) -> Side {
+        let listed = self
+            .containers
+            .read()
+            .unwrap()
+            .iter()
+            .find(|c| apps::app_id(c) == id)
+            .map(|c| c.side);
+        listed.unwrap_or_else(|| {
+            self.db
+                .app_engine(id)
+                .map_or(Side::Main, |label| self.engines.state().side_for(&label))
+        })
+    }
+
+    /// The CLI for one app's engine.
+    pub fn docker_for(&self, id: &str) -> &Docker {
+        self.engines.get(self.side_for(id))
+    }
+
+    /// The CLI for the engine that listed one container.
+    pub fn docker_for_container(&self, container: &str) -> &Docker {
+        let side = self
+            .containers
+            .read()
+            .unwrap()
+            .iter()
+            .find(|c| c.id == container)
+            .map_or(Side::Main, |c| c.side);
+        self.engines.get(side)
+    }
+
+    /// `docker compose` for one app on its engine, with the variables catalog
+    /// files expect.
     pub fn compose(&self, id: &str, file: &Path, args: &[&str]) -> Command {
+        self.compose_on(self.side_for(id), id, file, args)
+    }
+
+    /// `docker compose` for one app on a chosen engine, for an install that
+    /// has not recorded its engine yet.
+    pub fn compose_on(&self, side: Side, id: &str, file: &Path, args: &[&str]) -> Command {
         let file_arg = file.to_string_lossy();
         let mut full = vec!["compose", "--project-name", id, "--file", &file_arg];
         full.extend(args);
-        let mut command = self.docker.command(&full, file.parent());
+        let mut command = self.engines.get(side).command(&full, file.parent());
         command
             .env("AppID", id)
             .env("PUID", self.config.owner.0.to_string())
@@ -105,9 +155,20 @@ impl Shared {
 
     /// Asks Docker for its containers and publishes the app list.
     pub async fn refresh_apps(self: &Arc<Self>) -> Result<(), String> {
-        let containers = self.docker.containers().await?;
+        let state = self.engines.refresh().await;
+        let mut containers = self.docker().containers().await?;
+        if state.fallback_live {
+            // Docker Engine runs what Kiri refuses. If it stops answering,
+            // its apps drop out of the list until it is back.
+            if let Ok(more) = self.engines.fallback.containers().await {
+                containers.extend(more.into_iter().map(|c| Inspected {
+                    side: Side::Fallback,
+                    ..c
+                }));
+            }
+        }
         let stacks = apps::scan_stacks(&self.config.stacks);
-        let apps = apps::assemble(
+        let mut apps = apps::assemble(
             &containers,
             &stacks,
             &self.usage.read().unwrap(),
@@ -115,6 +176,9 @@ impl Shared {
             &self.updatable.read().unwrap(),
         );
         *self.containers.write().unwrap() = containers;
+        for app in &mut apps {
+            app.engine = state.label(self.side_for(&app.id)).to_owned();
+        }
         self.publish_apps(apps);
         self.refresh_alerts();
         Ok(())
@@ -211,6 +275,8 @@ struct Args {
     stacks: Option<PathBuf>,
     catalog: PathBuf,
     docker: PathBuf,
+    docker_host: Option<String>,
+    fallback_host: String,
     files: Option<PathBuf>,
     demo: bool,
     terminal: bool,
@@ -228,6 +294,11 @@ hearthd [options]
                     (default DATA/stacks)
   --catalog DIR     app catalog in CasaOS app-store layout (default ./catalog)
   --docker PATH     docker executable to use (default: docker)
+  --docker-host URI engine socket, set as DOCKER_HOST (default: the CLI's own,
+                    unix:///var/run/docker.sock); unix:///run/kiri/docker.sock is Kiri
+  --docker-fallback-host URI
+                    Docker Engine for what Kiri refuses, used only when the
+                    main engine is Kiri (default: unix:///var/run/docker.sock)
   --demo            simulate Docker with the bundled fake-docker
 
 Off unless asked for, because each is as powerful as a root shell:
@@ -243,6 +314,8 @@ fn parse_args() -> Result<Args, String> {
         stacks: None,
         catalog: PathBuf::from("catalog"),
         docker: PathBuf::from("docker"),
+        docker_host: None,
+        fallback_host: "unix:///var/run/docker.sock".into(),
         files: None,
         demo: false,
         terminal: false,
@@ -261,6 +334,8 @@ fn parse_args() -> Result<Args, String> {
             "--stacks" => args.stacks = Some(value("a folder")?.into()),
             "--catalog" => args.catalog = value("a folder")?.into(),
             "--docker" => args.docker = value("a path")?.into(),
+            "--docker-host" => args.docker_host = Some(value("a socket URI")?),
+            "--docker-fallback-host" => args.fallback_host = value("a socket URI")?,
             "--files" => args.files = Some(value("a folder")?.into()),
             "--demo" => args.demo = true,
             "--allow-terminal" => args.terminal = true,
@@ -295,20 +370,40 @@ async fn main() {
 
     // Demo mode keeps its own stacks and a simulated Docker, so trying
     // Hearth out never touches real containers.
-    let (docker, stacks) = if args.demo {
+    let (main_engine, fallback, stacks) = if args.demo {
         let fake = std::env::current_exe()
             .ok()
             .and_then(|exe| Some(exe.parent()?.join("fake-docker")))
             .filter(|path| path.is_file())
             .unwrap_or_else(|| die("--demo needs the fake-docker binary beside hearthd; build it with cargo build -p fake-docker"));
-        let state = args.data.join("demo/docker").to_string_lossy().into_owned();
+        let state = |name: &str| args.data.join(name).to_string_lossy().into_owned();
+        // The fallback is a second simulated engine with its own containers.
+        // `FAKE_DOCKER_ENGINE=kiri` in hearthd's environment makes the main
+        // one answer as Kiri; the fallback always answers as Docker Engine
+        // (see fake-docker for `FAKE_DOCKER_ROLE`).
         (
-            Docker::new(fake, vec![("FAKE_DOCKER_STATE".into(), state)]),
+            Docker::new(
+                fake.clone(),
+                vec![("FAKE_DOCKER_STATE".into(), state("demo/docker"))],
+            ),
+            Docker::new(
+                fake,
+                vec![
+                    ("FAKE_DOCKER_STATE".into(), state("demo/docker-fallback")),
+                    ("FAKE_DOCKER_ROLE".into(), "fallback".into()),
+                ],
+            ),
             args.data.join("demo/stacks"),
         )
     } else {
+        let cli = Docker::new(args.docker.clone(), Vec::new());
+        let main = match &args.docker_host {
+            Some(host) => cli.clone().with_host(host),
+            None => cli.clone(),
+        };
         (
-            Docker::new(args.docker.clone(), Vec::new()),
+            main,
+            cli.with_host(&args.fallback_host),
             args.stacks
                 .clone()
                 .unwrap_or_else(|| args.data.join("stacks")),
@@ -348,9 +443,14 @@ async fn main() {
     }
     // Said once here. The app poll retries the same check, and stays quiet
     // until the engine has answered once, so a down start is not logged twice.
-    let engine_down = match docker.api_version().await {
+    let engines = Engines::new(main_engine, fallback);
+    let engine_down = match engines.main.api_version().await {
         Ok(api) => {
-            eprintln!("hearthd: Docker API {api}.");
+            let state = engines.refresh().await;
+            eprintln!("hearthd: Docker API {api} ({}).", state.main.name());
+            if state.main == engine::Kind::Kiri && !state.fallback_live {
+                eprintln!("hearthd: Docker Engine is not answering on the fallback socket; apps Kiri refuses cannot be installed.");
+            }
             false
         }
         Err(err @ Engine::TooOld { .. }) => {
@@ -384,7 +484,7 @@ async fn main() {
         wire,
         db,
         auth,
-        docker,
+        engines,
         alerts: Alerts::default(),
         config: Config {
             demo: args.demo,
@@ -463,8 +563,13 @@ async fn stats_loop(shared: Arc<Shared>) {
     loop {
         // A down or too-old engine is not asked for stats. The next pass
         // tries the version again, because a failure is not remembered.
-        if shared.docker.api_version().await.is_ok() {
-            if let Ok(usage) = shared.docker.stats().await {
+        if shared.docker().api_version().await.is_ok() {
+            if let Ok(mut usage) = shared.docker().stats().await {
+                if shared.engines.state().fallback_live {
+                    if let Ok(more) = shared.engines.fallback.stats().await {
+                        usage.extend(more);
+                    }
+                }
                 *shared.usage.write().unwrap() = usage;
             }
         }

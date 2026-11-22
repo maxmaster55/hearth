@@ -418,6 +418,8 @@ pub fn assemble(
                 port: meta.port.or_else(|| published.min()),
                 scheme,
                 index,
+                // Filled in by the caller, which knows what answers on each socket.
+                engine: String::new(),
                 containers: members
                     .iter()
                     .map(|c| Container {

@@ -6,12 +6,13 @@ use std::collections::HashSet;
 
 pub use hearth_kit::db::Db;
 use hearth_proto::{HistoryPoint, Range};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 /// Schema changes, applied in order. Append; never edit one that has shipped.
 /// The first is `hearth_kit::base_schema!()` plus Hearth's own tables, kept
 /// as one literal because databases in the field ran it that way.
-pub const MIGRATIONS: &[&str] = &["
+pub const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
     CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TABLE events (
@@ -29,7 +30,11 @@ pub const MIGRATIONS: &[&str] = &["
         temp REAL
     ) WITHOUT ROWID;
     CREATE TABLE pins (app TEXT PRIMARY KEY) WITHOUT ROWID;
-"];
+",
+    "
+    CREATE TABLE engines (app TEXT PRIMARY KEY, engine TEXT NOT NULL) WITHOUT ROWID;
+",
+];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
 /// How many points a history chart gets, whatever its range.
@@ -53,6 +58,10 @@ pub trait Store {
     fn history(&self, range: Range, now: u64) -> Vec<HistoryPoint>;
     fn pins(&self) -> HashSet<String>;
     fn set_pin(&self, app: &str, pinned: bool);
+    /// `kiri` or `docker`: the engine a managed app was installed on.
+    fn app_engine(&self, app: &str) -> Option<String>;
+    /// Records the engine, or forgets it with `None`.
+    fn set_app_engine(&self, app: &str, engine: Option<&str>);
 }
 
 impl Store for Db {
@@ -123,6 +132,28 @@ impl Store for Db {
             }
         });
     }
+
+    // ---- Which engine runs a managed app
+
+    fn app_engine(&self, app: &str) -> Option<String> {
+        self.run("read app engine", |c| {
+            c.query_row("SELECT engine FROM engines WHERE app = ?1", [app], |row| {
+                row.get(0)
+            })
+            .optional()
+        })
+        .flatten()
+    }
+
+    fn set_app_engine(&self, app: &str, engine: Option<&str>) {
+        self.run("write app engine", |c| match engine {
+            Some(engine) => c.execute(
+                "INSERT OR REPLACE INTO engines (app, engine) VALUES (?1, ?2)",
+                [app, engine],
+            ),
+            None => c.execute("DELETE FROM engines WHERE app = ?1", [app]),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -167,5 +198,15 @@ mod tests {
         assert!(db.pins().contains("jellyfin"));
         db.set_pin("jellyfin", false);
         assert!(db.pins().is_empty());
+    }
+
+    #[test]
+    fn an_app_remembers_its_engine() {
+        let db = Db::in_memory(MIGRATIONS);
+        assert_eq!(db.app_engine("plex"), None);
+        db.set_app_engine("plex", Some("docker"));
+        assert_eq!(db.app_engine("plex").as_deref(), Some("docker"));
+        db.set_app_engine("plex", None);
+        assert_eq!(db.app_engine("plex"), None);
     }
 }

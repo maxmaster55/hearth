@@ -147,9 +147,17 @@ impl Ui {
         } else {
             app.category.clone()
         };
+        // The engine is only worth naming once Kiri is in the picture, when
+        // some apps may run on Docker Engine beside it.
+        let kiri_here = self.snap.apps.iter().any(|a| a.engine == "kiri");
+        let engine = match app.engine.as_str() {
+            "kiri" => " Runs on Kiri.",
+            "docker" if kiri_here => " Runs on Docker Engine.",
+            _ => "",
+        };
         dom::text(
             &dom::id("app-sub"),
-            &format!("{}. {kind}.", state_text(&app)),
+            &format!("{}. {kind}.{engine}", state_text(&app)),
         );
 
         // The tile holds what the person last asked for, which may be ahead

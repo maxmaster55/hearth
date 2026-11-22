@@ -396,6 +396,113 @@ def catalog_identity(hearthd):
             ws.sock.close()
 
 
+def login(port):
+    """Waits for the port, sets the password, and opens a socket."""
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.2).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    status, _, set_cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
+    cookie = (set_cookie or "").split(";")[0]
+    ws = Socket(port, cookie)
+    ws.of("hello")
+    return status, ws
+
+
+GPU_APP = (
+    "name: gpuapp\n"
+    "services:\n"
+    "  web:\n"
+    "    image: example/gpu:1\n"
+    "    deploy:\n"
+    "      resources:\n"
+    "        reservations:\n"
+    "          devices:\n"
+    "            - driver: nvidia\n"
+    "              count: 1\n"
+    "              capabilities: [gpu]\n"
+    "x-casaos:\n"
+    "  title: GPU App\n"
+    "  port_map: \"9\"\n"
+)
+PLAIN_APP = (
+    "name: plainapp\n"
+    "services:\n"
+    "  web:\n"
+    "    image: example/plain:1\n"
+    "x-casaos:\n"
+    "  title: Plain App\n"
+    "  port_map: \"9\"\n"
+)
+
+
+def engine_routing(hearthd):
+    """With Kiri as the main engine, a plain file runs on Kiri and a GPU file
+    goes to Docker Engine on the fallback socket, or is refused when that
+    socket is not Docker Engine. The store says so before install."""
+    for fallback_up in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            for folder, text in (("Gpu", GPU_APP), ("Plain", PLAIN_APP)):
+                os.makedirs(os.path.join(tmp, "catalog", "Apps", folder))
+                with open(os.path.join(tmp, "catalog", "Apps", folder, "docker-compose.yml"), "w") as handle:
+                    handle.write(text)
+            env = os.environ.copy()
+            env["FAKE_DOCKER_ENGINE"] = "kiri"
+            if not fallback_up:
+                env["FAKE_DOCKER_FALLBACK_DOWN"] = "1"
+            with demo_hearthd(hearthd, tmp, env, "Docker API", catalog_dir=os.path.join(tmp, "catalog")) as (port, data, log_path):
+                status, ws = login(port)
+                text = open(log_path).read()
+                check(f"Kiri is named at start (fallback up: {fallback_up})", "(Kiri)" in text, text[-400:])
+                ws.send({"type": "store"})
+                store = ws.of("store")
+                catalog = {a["id"]: a for a in store["apps"]} if store else {}
+                gpu, plain = catalog.get("gpuapp") or {}, catalog.get("plainapp") or {}
+                check("a plain file has no engine note", not plain.get("engine_note") and not plain.get("unavailable"), plain)
+                if fallback_up:
+                    check("the store says Docker Engine will run a GPU file",
+                          "GPU" in gpu.get("engine_note", "") and "Docker Engine will run it" in gpu["engine_note"]
+                          and not gpu.get("unavailable"), gpu)
+                    ws.send({"type": "install", "id": "gpuapp", "compose": GPU_APP})
+                    state, _ = ws.job("Installing GPU App")
+                    ws.send({"type": "install", "id": "plainapp", "compose": PLAIN_APP})
+                    plain_state, _ = ws.job("Installing Plain App")
+                    apps = ws.apps(lambda a: a.get("gpuapp", {}).get("state") == "running"
+                                   and a.get("plainapp", {}).get("state") == "running")
+                    check("the GPU file runs on Docker Engine and the plain one on Kiri",
+                          state == "done" and plain_state == "done" and apps
+                          and apps["gpuapp"].get("engine") == "docker" and apps["plainapp"].get("engine") == "kiri",
+                          apps and {k: v.get("engine") for k, v in apps.items()})
+                    fallback_state = json.load(open(os.path.join(data, "demo", "docker-fallback", "state.json")))
+                    main_state = json.load(open(os.path.join(data, "demo", "docker", "state.json")))
+                    names = lambda st: {c["name"] for c in st["containers"]}
+                    check("each app was created on its own engine only",
+                          "gpuapp-web-1" in names(fallback_state) and "gpuapp-web-1" not in names(main_state)
+                          and "plainapp-web-1" in names(main_state) and "plainapp-web-1" not in names(fallback_state),
+                          (names(main_state), names(fallback_state)))
+                    ws.send({"type": "set_app", "id": "gpuapp", "running": False})
+                    stopped = ws.apps(lambda a: a.get("gpuapp", {}).get("state") == "stopped")
+                    check("stopping the GPU app goes to Docker Engine", stopped is not None, stopped and stopped.get("gpuapp"))
+                    ws.send({"type": "save_compose", "id": "plainapp", "text": PLAIN_APP.replace(
+                        "    image: example/plain:1\n", "    image: example/plain:1\n    gpus: all\n")})
+                    error = ws.of("error")
+                    check("a Kiri app cannot be edited into a file Kiri refuses",
+                          error and "runs on Kiri" in error["text"], error)
+                else:
+                    check("a GPU file cannot be installed when Docker Engine is not answering",
+                          "GPU" in gpu.get("unavailable", "") and "not answering" in gpu["unavailable"], gpu)
+                    ws.send({"type": "install", "id": "gpuapp", "compose": GPU_APP})
+                    error = ws.of("error")
+                    check("installing it is refused with the reason",
+                          error and "not answering" in error["text"], error)
+                    check("nothing was written for the refused file",
+                          not os.path.exists(os.path.join(data, "demo", "stacks", "gpuapp")))
+                ws.sock.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -407,6 +514,7 @@ def main():
     engine_down_is_reported(args.hearthd)
     engine_too_old_then_recovers(args.hearthd)
     catalog_identity(args.hearthd)
+    engine_routing(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -454,7 +562,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 3
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 4
           and hello["caps"] == {"terminal": True, "files": True, "power": True}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------

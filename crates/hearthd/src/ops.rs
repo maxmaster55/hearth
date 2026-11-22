@@ -8,6 +8,7 @@ use tokio::process::Command;
 
 use crate::db::Store;
 use crate::docker::{self, Engine};
+use crate::engine::{self, Side};
 use crate::{apps, notify, now, store, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
@@ -53,9 +54,10 @@ fn refusal(err: &Engine, undone: &str) -> String {
 /// error to show there.
 pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
     if let Some(undone) = docker_verb(&msg) {
-        if let Err(err) = shared.docker.api_version().await {
+        if let Err(err) = shared.docker().api_version().await {
             return Err(refusal(&err, undone));
         }
+        shared.engines.refresh().await;
     }
     match msg {
         // Following an app is per connection; `ws.rs` handles it.
@@ -63,7 +65,10 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::SetApp { id, running } => set_app(shared, &id, running).await,
         ClientMsg::Restart { id } => {
             let app = find(shared, &id)?;
-            shared.docker.restart(&container_ids(&app)).await?;
+            shared
+                .docker_for(&app.id)
+                .restart(&container_ids(&app))
+                .await?;
             shared.emit(Some(&app.name), format!("{} restarted", app.name));
             refreshed(shared).await
         }
@@ -125,7 +130,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 .map(|s| s.id)
                 .collect();
             Ok(vec![ServerMsg::Store {
-                apps: store::list(&shared.config.catalog, &installed),
+                apps: store::list(&shared.config.catalog, &installed, shared.engines.state()),
             }])
         }
         ClientMsg::GetCompose { id, store: true } => {
@@ -270,10 +275,11 @@ async fn set_app(shared: &Arc<Shared>, id: &str, running: bool) -> Reply {
         )?;
         return Ok(Vec::new());
     }
+    let docker = shared.docker_for(id);
     let done = if running {
-        shared.docker.start(&ids).await
+        docker.start(&ids).await
     } else {
-        shared.docker.stop(&ids).await
+        docker.stop(&ids).await
     };
     done.map_err(|e| {
         format!(
@@ -319,26 +325,28 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
 pub async fn check_updates(shared: &Arc<Shared>) {
     // The scheduled pass and a click share this. A down or too-old engine
     // is skipped; the next pass asks again.
-    if shared.docker.api_version().await.is_err() {
+    if shared.docker().api_version().await.is_err() {
         return;
     }
-    let mut images: Vec<String> = shared
+    // Each image is read from the engine that runs it: Kiri and Docker
+    // Engine keep separate image stores.
+    let mut images: Vec<(Side, String)> = shared
         .containers
         .read()
         .unwrap()
         .iter()
-        .map(|c| c.image.clone())
+        .map(|c| (c.side, c.image.clone()))
         .collect();
     images.sort();
     images.dedup();
     let mut found = std::collections::HashSet::new();
-    for image in images {
-        let local = shared.docker.local_digests(&image).await;
+    for (side, image) in images {
+        let local = shared.engines.get(side).local_digests(&image).await;
         // No registry digest means it was built here; there is nothing to compare.
         if local.is_empty() {
             continue;
         }
-        if let Ok(remote) = shared.docker.remote_digest(&image).await {
+        if let Ok(remote) = shared.docker().remote_digest(&image).await {
             if !local.contains(&remote) {
                 found.insert(image);
             }
@@ -366,6 +374,13 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     let Some(found) = store::entry(&shared.config.catalog, &id) else {
         return Err("That app is not in the catalog.".into());
     };
+    // The older folder name only names a stack that is already there. A
+    // fresh install always uses the compose name.
+    let id = if id != found.id && apps::compose_file(&shared.config.stacks.join(&id)).is_none() {
+        found.id.clone()
+    } else {
+        id
+    };
     let dir = shared.config.stacks.join(&id);
     if apps::compose_file(&dir).is_some() {
         return Err("That app is already installed.".into());
@@ -388,15 +403,26 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
         return Err(reason);
     }
     store::check_compose(&compose)?;
+    // The file as confirmed decides the engine, not the catalog's copy.
+    let state = shared.engines.state();
+    let placement = state.place(&compose)?;
     let file = dir.join(apps::COMPOSE_NAMES[0]);
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(&file, &compose))
         .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
+    // Recorded before anything starts, so every later command for this app,
+    // including a retry after a failed install, goes to the same engine.
+    shared
+        .db
+        .set_app_engine(&id, Some(state.label(placement.side)));
     let name = apps::Meta::parse(&compose)
         .title
         .unwrap_or_else(|| apps::display_name(&id));
-    let steps = vec![shared.compose(&id, &file, &["up", "--detach"])];
+    let steps = vec![shared.compose_on(placement.side, &id, &file, &["up", "--detach"])];
     let title = name.clone();
+    if let Some(note) = &placement.note {
+        shared.emit(Some(&name), note.clone());
+    }
     spawn_job(
         shared,
         &id,
@@ -422,6 +448,16 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
 fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     let file = managed_file(shared, &id)?;
     store::check_compose(&text)?;
+    // An app stays on the engine it was installed on; it is never moved, so
+    // it can never be running on both.
+    let state = shared.engines.state();
+    if shared.side_for(&id) == Side::Main && state.main == engine::Kind::Kiri {
+        if let Some(reason) = engine::kiri_refusal(&text) {
+            return Err(format!(
+                "{reason} This app runs on Kiri. To run it on Docker Engine, remove it and install it again."
+            ));
+        }
+    }
     // Write beside the file and rename, so a crash never leaves half of it.
     let temp = file.with_extension("tmp");
     std::fs::write(&temp, &text)
@@ -479,6 +515,7 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
                 std::fs::remove_file(&file)
             };
             shared.db.set_pin(&app_id, false);
+            shared.db.set_app_engine(&app_id, None);
             match (deleted, delete_data) {
                 (Ok(()), true) => {
                     shared.emit(Some(&title), format!("{title} and its data were removed"))
@@ -522,10 +559,11 @@ fn backup(shared: &Arc<Shared>, id: String) -> Reply {
         // Files copied while an app writes them can be inconsistent.
         let mut args = vec!["stop"];
         args.extend(running.iter().map(String::as_str));
-        steps.push(shared.docker.command(&args, None));
+        steps.push(shared.docker_for(&id).command(&args, None));
     }
     steps.push(tar);
     let (name, prefix) = (app.name.clone(), format!("{id}-"));
+    let docker = shared.docker_for(&id).clone();
     spawn_job(
         shared,
         &id,
@@ -534,8 +572,7 @@ fn backup(shared: &Arc<Shared>, id: String) -> Reply {
         move |shared, ok| {
             // Start it again whether or not the archive was written.
             if !running.is_empty() {
-                let (docker, ids) = (shared.docker.clone(), running);
-                tokio::spawn(async move { docker.start(&ids).await });
+                tokio::spawn(async move { docker.start(&running).await });
             }
             if ok {
                 prune_backups(&shared.config.backups, &prefix);
