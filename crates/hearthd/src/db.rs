@@ -1,4 +1,5 @@
-//! What Hearth adds to the shared database: metric history and pinned apps.
+//! What Hearth adds to the shared database: metric history, pinned apps,
+//! what each managed app was installed from, and file share links.
 //!
 //! All SQL lives here and in `hearth_kit::db`.
 
@@ -47,6 +48,15 @@ pub const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE installed (app TEXT PRIMARY KEY, text TEXT NOT NULL, store_text TEXT) WITHOUT ROWID;
 ",
+    "
+    CREATE TABLE shares (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        path TEXT NOT NULL,
+        expires INTEGER NOT NULL,
+        write INTEGER NOT NULL DEFAULT 0
+    );
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -75,6 +85,18 @@ pub struct Installed {
     pub store: Option<String>,
 }
 
+/// A link that shares one file or folder under `--files` without a login.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Share {
+    pub id: i64,
+    /// Relative to the shared folder.
+    pub path: String,
+    /// Seconds since the Unix epoch.
+    pub expires: u64,
+    /// Whether the link may add files to a shared folder.
+    pub write: bool,
+}
+
 /// Hearth's own tables.
 pub trait Store {
     fn add_sample(&self, sample: &Sample);
@@ -89,6 +111,23 @@ pub trait Store {
     fn installed_file(&self, app: &str) -> Option<Installed>;
     /// Records what was written, or forgets it with `None`.
     fn set_installed_file(&self, app: &str, installed: Option<&Installed>);
+    /// Stores a share link by the hash of its token; returns its id.
+    fn add_share(&self, token_hash: &str, path: &str, expires: u64, write: bool) -> Option<i64>;
+    /// The links still live at `now`. Expired ones are deleted on the way.
+    fn shares(&self, now: u64) -> Vec<Share>;
+    /// The live link with this token hash.
+    fn share_by_hash(&self, token_hash: &str, now: u64) -> Option<Share>;
+    /// Revokes a link; false when there was none with that id.
+    fn remove_share(&self, id: i64) -> bool;
+}
+
+fn share_row(row: &rusqlite::Row) -> rusqlite::Result<Share> {
+    Ok(Share {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        expires: row.get(2)?,
+        write: row.get(3)?,
+    })
 }
 
 impl Store for Db {
@@ -208,6 +247,48 @@ impl Store for Db {
             None => c.execute("DELETE FROM installed WHERE app = ?1", [app]),
         });
     }
+
+    // ---- Share links
+
+    fn add_share(&self, token_hash: &str, path: &str, expires: u64, write: bool) -> Option<i64> {
+        self.run("add share", |c| {
+            c.execute(
+                "INSERT INTO shares (token_hash, path, expires, write) VALUES (?1, ?2, ?3, ?4)",
+                params![token_hash, path, expires, write],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    fn shares(&self, now: u64) -> Vec<Share> {
+        self.run("read shares", |c| {
+            c.execute("DELETE FROM shares WHERE expires <= ?1", [now])?;
+            let mut statement =
+                c.prepare("SELECT id, path, expires, write FROM shares ORDER BY id")?;
+            let rows = statement.query_map([], share_row)?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn share_by_hash(&self, token_hash: &str, now: u64) -> Option<Share> {
+        self.run("read share", |c| {
+            c.query_row(
+                "SELECT id, path, expires, write FROM shares WHERE token_hash = ?1 AND expires > ?2",
+                params![token_hash, now],
+                share_row,
+            )
+            .optional()
+        })
+        .flatten()
+    }
+
+    fn remove_share(&self, id: i64) -> bool {
+        self.run("remove share", |c| {
+            c.execute("DELETE FROM shares WHERE id = ?1", [id])
+        })
+        .is_some_and(|n| n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -262,5 +343,23 @@ mod tests {
         assert_eq!(db.app_engine("plex").as_deref(), Some("docker"));
         db.set_app_engine("plex", None);
         assert_eq!(db.app_engine("plex"), None);
+    }
+
+    #[test]
+    fn a_share_lives_until_it_expires_or_is_revoked() {
+        let db = Db::in_memory(MIGRATIONS);
+        let id = db.add_share("hash", "music", 100, false).unwrap();
+        let share = db.share_by_hash("hash", 50).unwrap();
+        assert_eq!(
+            (share.id, share.path.as_str(), share.write),
+            (id, "music", false)
+        );
+        assert!(db.share_by_hash("other", 50).is_none());
+        assert!(db.share_by_hash("hash", 100).is_none());
+        assert_eq!(db.shares(50).len(), 1);
+        assert!(db.remove_share(id));
+        assert!(!db.remove_share(id));
+        db.add_share("old", "x", 10, true);
+        assert!(db.shares(20).is_empty());
     }
 }

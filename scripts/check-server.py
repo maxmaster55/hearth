@@ -14,6 +14,7 @@ import argparse
 import base64
 import contextlib
 import http.client
+import io
 import json
 import os
 import platform
@@ -24,6 +25,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASSWORD = "correct horse battery"
@@ -955,6 +958,99 @@ def run(port, tmp, files):
     check("a folder is deleted", status == 200 and not os.path.exists(os.path.join(files, "docs", "new")))
     status, _, _ = request(port, "POST", "/api/files", {"op": "delete", "path": ""}, cookie=COOKIE)
     check("the shared folder itself cannot be deleted", status == 400 and os.path.isdir(files))
+
+    # Copy and move, one at a time and as a multi-select.
+    status, _, _ = request(port, "POST", "/api/files", {"op": "copy", "path": "docs", "to": "copied"}, cookie=COOKIE)
+    check("a folder is copied", status == 200 and open(os.path.join(files, "copied", "note.txt")).read() == "hello", status)
+    status, body, _ = request(port, "POST", "/api/files", {"op": "copy", "path": "docs/note.txt", "to": "copied/note.txt"}, cookie=COOKIE)
+    check("a copy does not overwrite", status == 400, body)
+    request(port, "POST", "/api/files", {"op": "mkdir", "path": "box"}, cookie=COOKIE)
+    status, _, _ = request(port, "POST", "/api/files", {"op": "rename", "paths": ["copied/note.txt"], "to": "box"}, cookie=COOKIE)
+    check("a selection moves into a folder", status == 200 and os.listdir(os.path.join(files, "box")) == ["note.txt"]
+          and not os.path.exists(os.path.join(files, "copied", "note.txt")), status)
+    status, body, _ = request(port, "POST", "/api/files", {"op": "copy", "paths": ["docs/note.txt", "box/note.txt"], "to": "copied"}, cookie=COOKIE)
+    check("a selection copies, and a clash is reported by name", status == 400 and "box/note.txt" in body["error"]
+          and "docs/note.txt" not in body["error"] and os.path.isfile(os.path.join(files, "copied", "note.txt")), body)
+    status, _, _ = request(port, "POST", "/api/files", {"op": "delete", "paths": ["copied", "box"]}, cookie=COOKIE)
+    check("a selection is deleted", status == 200 and not os.path.exists(os.path.join(files, "copied")) and not os.path.exists(os.path.join(files, "box")), status)
+
+    # Text files: write a new one, read it back, edit it.
+    status, _, _ = request(port, "PUT", "/api/files/text?path=docs/todo.md", {"text": "# Todo\n"}, cookie=COOKIE)
+    status2, body, _ = request(port, "GET", "/api/files/text?path=docs/todo.md", cookie=COOKIE)
+    check("a text file is written and read", status == 200 and status2 == 200 and body["text"] == "# Todo\n", body)
+    request(port, "PUT", "/api/files/text?path=docs/todo.md", {"text": "done"}, cookie=COOKIE)
+    check("a text file is edited in place", open(os.path.join(files, "docs", "todo.md")).read() == "done")
+    with open(os.path.join(files, "docs", "blob.bin"), "wb") as f:
+        f.write(b"\xff\xfe\x00")
+    status, _, _ = request(port, "GET", "/api/files/text?path=docs/blob.bin", cookie=COOKIE)
+    check("a binary file is not opened as text", status == 400, status)
+    status, _, _ = request(port, "PUT", "/api/files/text?path=../escape.txt", {"text": "x"}, cookie=COOKIE)
+    check("text cannot be written outside", status == 400 and not os.path.exists(os.path.join(tmp, "escape.txt")))
+
+    # Pictures carry an image type.
+    with open(os.path.join(files, "docs", "pic.png"), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", "/api/files/raw?path=docs/pic.png", headers={"Cookie": COOKIE})
+    reply = conn.getresponse()
+    reply.read()
+    check("a picture is served as an image", reply.getheader("Content-Type") == "image/png", reply.getheader("Content-Type"))
+
+    # Folder size and name search.
+    status, body, _ = request(port, "GET", "/api/files/size?path=docs", cookie=COOKIE)
+    check("a folder's size is counted", status == 200 and body["bytes"] == 5 + 4 + 3 + 8 and body["complete"], body)
+    status, body, _ = request(port, "GET", "/api/files/search?q=TODO", cookie=COOKIE)
+    check("a name is found", status == 200 and body["results"] == [{"path": "docs/todo.md", "dir": False}] and body["complete"], body)
+
+    # A zip of a selection, and a path outside is refused.
+    def archive(paths, cookie=COOKIE):
+        form = urllib.parse.urlencode({"paths": json.dumps(paths)}).encode()
+        return request(port, "POST", "/api/files/archive", form, cookie=cookie,
+                       headers={"Content-Type": "application/x-www-form-urlencoded"})
+    status, body, _ = archive(["docs"])
+    names = sorted(zipfile.ZipFile(io.BytesIO(body)).namelist()) if status == 200 else body
+    check("a folder downloads as a zip", names == ["docs/", "docs/blob.bin", "docs/note.txt", "docs/pic.png", "docs/todo.md"], names)
+    status, _, _ = archive(["docs", "../secret.txt"])
+    check("a zip with a path outside is refused", status == 400, status)
+    status, _, _ = archive(["docs"], cookie=None)
+    check("a zip needs a login", status == 401, status)
+
+    # A link inside the folder that leads out: deleting it removes the link.
+    os.symlink(tmp, os.path.join(files, "out"))
+    request(port, "POST", "/api/files", {"op": "delete", "path": "out"}, cookie=COOKIE)
+    check("deleting a link leaves what it points at", not os.path.lexists(os.path.join(files, "out"))
+          and os.path.exists(os.path.join(tmp, "secret.txt")))
+
+    # Share links: no login to download, read-only, revocable.
+    status, body, _ = request(port, "POST", "/api/files/share", {"path": "docs/todo.md"}, cookie=COOKIE)
+    url, share = (body["url"], body["share"]) if status == 200 else (None, body)
+    check("a share link is made for a day", status == 200 and url.startswith("/s/") and len(url) == 3 + 64
+          and abs(share["expires"] - time.time() - 86400) < 60 and not share["write"], body)
+    status, body, _ = request(port, "GET", url)
+    check("a share link downloads without a login", status == 200 and body == b"done", body)
+    for method in ["POST", "PUT", "DELETE"]:
+        status, _, _ = request(port, method, url + "?name=x.txt", body=b"x")
+        check(f"{method} on a read-only link is refused", status == 403, status)
+    status, body, _ = request(port, "POST", "/api/files/share", {"path": "docs", "days": 8}, cookie=COOKIE)
+    check("a link cannot last past 7 days", status == 400, body)
+    status, body, _ = request(port, "POST", "/api/files/share", {"path": "../secret.txt"}, cookie=COOKIE)
+    check("no link is made for a path outside", status == 400, body)
+    status, body, _ = request(port, "POST", "/api/files/share", {"path": "docs", "days": 2, "write": True}, cookie=COOKIE)
+    folder_url = body["url"]
+    status, body, _ = request(port, "GET", folder_url)
+    names = sorted(zipfile.ZipFile(io.BytesIO(body)).namelist()) if status == 200 else body
+    check("a folder link downloads a zip", "docs/todo.md" in names, names)
+    status, _, _ = request(port, "POST", folder_url + "?name=dropped.txt", body=b"hi")
+    status2, _, _ = request(port, "POST", folder_url + "?name=../dropped.txt", body=b"hi")
+    check("a writable folder link takes a new file, by plain name only", status == 200 and status2 == 400
+          and open(os.path.join(files, "docs", "dropped.txt")).read() == "hi", (status, status2))
+    status, body, _ = request(port, "GET", "/api/files/share", cookie=COOKIE)
+    check("links are listed", status == 200 and [s["path"] for s in body["shares"]] == ["docs/todo.md", "docs"], body)
+    request(port, "DELETE", f"/api/files/share?id={share['id']}", cookie=COOKIE)
+    status, _, _ = request(port, "GET", url)
+    check("a revoked link is gone", status == 404, status)
+    status, _, _ = request(port, "GET", "/s/" + "0" * 64)
+    check("an unknown link is gone", status == 404, status)
 
     # ---- Terminal --------------------------------------------------------------
     check("the terminal needs a login", Socket(port, None, "/ws/term").status == 401)

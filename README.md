@@ -129,7 +129,13 @@ light or dark setting.
   that crashed. Shown on Home and, if you give an address, pushed through
   ntfy or a webhook.
 - **Storage.** Every disk, with SMART health when `smartctl` can read it.
-- **Files, Terminal, Power.** Off unless you start `hearthd` with their flags.
+- **Files.** Browse, upload, and download the folder you give with
+  `--files`. Select several to copy, move (also to another disk), delete,
+  or download as one zip. Edit text files, look at pictures, see a
+  folder's size, and find a file by name. A share link lets someone
+  download a file or folder without logging in, for 1 to 7 days, read-only
+  unless you let it take uploads, and you can revoke it.
+- **Terminal, Power.** Off unless you start `hearthd` with their flags.
 - **Go anywhere.** Ctrl+K (Cmd+K) jumps to any app or page.
 
 | Apps | Storage |

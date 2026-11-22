@@ -58,11 +58,19 @@ pub fn ask_text(
 /// Call once at start.
 pub fn wire() {
     dom::listen_forever(&dom::id("sheet"), "close", |_: web_sys::Event| {
+        // The close event comes a moment after the close. If another
+        // question was asked in that moment, it is not this one's to clear.
+        if dialog().open() {
+            return;
+        }
         let confirmed = dialog().return_value() == "ok";
         let action = ON_OK.with(|slot| slot.borrow_mut().take());
         if let (true, Some(action)) = (confirmed, action) {
             action();
         }
-        dom::id("sheet-body").set_inner_html("");
+        // The action may have asked the next question already.
+        if !dialog().open() {
+            dom::id("sheet-body").set_inner_html("");
+        }
     });
 }

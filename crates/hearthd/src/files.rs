@@ -1,23 +1,41 @@
 //! The file browser's HTTP side. It is off unless `--files DIR` is given,
-//! and every path is confined to that folder.
+//! and every path is confined to that folder. What is done to the files
+//! themselves lives in `fileops`; this module checks paths and answers.
+//!
+//! Share links (`/s/<token>`) are the one way in without a login: the
+//! token is 32 random bytes, only its hash is stored, and the shared path
+//! is resolved again on every request.
 
+use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
-use axum::extract::{Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Form, Query, State};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
+use hearth_kit::auth::{hash_token, new_token};
+use hearth_kit::now;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
-use crate::Shared;
+use crate::db::Store;
+use crate::{fileops, Shared};
+
+/// The largest file the text editor opens or saves.
+const MAX_TEXT: u64 = 1024 * 1024;
+/// How long a share link lives unless asked otherwise, and at most, in days.
+const SHARE_DAYS: u64 = 1;
+const MAX_SHARE_DAYS: u64 = 7;
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
@@ -69,6 +87,70 @@ fn resolve(root: &Path, relative: &str, must_exist: bool) -> Result<PathBuf, Str
     } else {
         Err(outside())
     }
+}
+
+/// Like `resolve` for an entry that exists, except that a link as the last
+/// part is the link itself, not where it leads. Renaming, copying, or
+/// deleting a link then acts on the link.
+fn resolve_entry(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let path = resolve(root, relative, false).or_else(|e| {
+        // The root itself has no name to keep.
+        if relative.trim_matches('/').is_empty() {
+            Ok(root.to_owned())
+        } else {
+            Err(e)
+        }
+    })?;
+    std::fs::symlink_metadata(&path)
+        .map(|_| path)
+        .map_err(|_| "That file or folder does not exist.".to_owned())
+}
+
+/// `path` relative to `root`, as the browser names it.
+fn shown(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A file name that is safe inside a quoted header.
+fn header_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "files".into())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The content type for a picture the page shows, by its extension. SVG is
+/// left out: it can carry script, and this is Hearth's own origin.
+fn image_type(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => return None,
+    })
+}
+
+/// Runs blocking file work off the async threads.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work)
+        .await
+        .expect("file work panicked")
 }
 
 #[derive(Deserialize)]
@@ -128,13 +210,12 @@ pub async fn list(
             .cmp(&a.dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    let shown = dir
-        .strip_prefix(root)
-        .unwrap_or(Path::new(""))
-        .to_string_lossy()
-        .into_owned();
-    Json(json!({ "path": shown, "root": root.display().to_string(), "entries": entries }))
-        .into_response()
+    Json(json!({
+        "path": shown(root, &dir),
+        "root": root.display().to_string(),
+        "entries": entries,
+    }))
+    .into_response()
 }
 
 pub async fn download(
@@ -146,44 +227,41 @@ pub async fn download(
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    let path = match resolve(root, &query.path, true) {
-        Ok(path) => path,
-        Err(message) => return fail(StatusCode::BAD_REQUEST, message),
-    };
+    match resolve(root, &query.path, true) {
+        Ok(path) => send_file(&path).await,
+        Err(message) => fail(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+/// Streams one file as a download. A picture carries its image type, so the
+/// page can show it with an `<img>`.
+async fn send_file(path: &Path) -> Response {
     let (Ok(file), Ok(meta)) = (
-        tokio::fs::File::open(&path).await,
-        tokio::fs::metadata(&path).await,
+        tokio::fs::File::open(path).await,
+        tokio::fs::metadata(path).await,
     ) else {
         return fail(StatusCode::BAD_REQUEST, "That file cannot be read.");
     };
     if meta.is_dir() {
         return fail(
             StatusCode::BAD_REQUEST,
-            "Folders cannot be downloaded. Open it and download its files.",
+            "A folder downloads as a zip. Select it and choose Download.",
         );
     }
-    // Keep the name to characters that are safe inside a quoted header.
-    let name: String = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let kind = image_type(path).unwrap_or("application/octet-stream");
+    download_response(file, meta.len(), kind, &header_name(path))
+}
+
+fn download_response(file: tokio::fs::File, length: u64, kind: &str, name: &str) -> Response {
     (
         [
-            (CONTENT_TYPE, "application/octet-stream".to_owned()),
-            (CONTENT_LENGTH, meta.len().to_string()),
+            (CONTENT_TYPE, kind.to_owned()),
+            (CONTENT_LENGTH, length.to_string()),
             (
                 CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{name}\""),
             ),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
@@ -201,21 +279,22 @@ pub async fn upload(
         Ok(root) => root,
         Err(refusal) => return refusal,
     };
-    let path = match resolve(root, &query.path, false) {
-        Ok(path) => path,
-        Err(message) => return fail(StatusCode::BAD_REQUEST, message),
-    };
-    if path.exists() {
+    match resolve(root, &query.path, false) {
+        Ok(path) => save_new(&path, body).await,
+        Err(message) => fail(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+/// Writes a request body as a new file at `path`.
+async fn save_new(path: &Path, body: Body) -> Response {
+    if std::fs::symlink_metadata(path).is_ok() {
         return fail(
             StatusCode::CONFLICT,
             "Something with that name is already there. Rename or delete it first.",
         );
     }
     // Write under a temporary name, so a broken upload leaves no half file.
-    let temp = path.with_file_name(format!(
-        ".{}.uploading",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
+    let temp = temp_beside(path, "uploading");
     let written = async {
         let mut file = tokio::fs::File::create(&temp).await?;
         let mut stream = body.into_data_stream();
@@ -224,7 +303,7 @@ pub async fn upload(
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
-        tokio::fs::rename(&temp, &path).await
+        tokio::fs::rename(&temp, path).await
     }
     .await;
     match written {
@@ -239,12 +318,44 @@ pub async fn upload(
     }
 }
 
+/// A hidden name next to `path` for a file being written.
+fn temp_beside(path: &Path, what: &str) -> PathBuf {
+    path.with_file_name(format!(
+        ".{}.{what}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+/// A change to the files. `Rename` and `Copy` take one `path` and the new
+/// path in `to`, or a multi-select in `paths` and a folder in `to` that each
+/// goes into under its own name. `Delete` takes `path` or `paths`.
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Action {
-    Mkdir { path: String },
-    Rename { path: String, to: String },
-    Delete { path: String },
+    Mkdir {
+        path: String,
+    },
+    Rename {
+        #[serde(flatten)]
+        what: Selection,
+        to: String,
+    },
+    Copy {
+        #[serde(flatten)]
+        what: Selection,
+        to: String,
+    },
+    Delete {
+        #[serde(flatten)]
+        what: Selection,
+    },
+}
+
+#[derive(Deserialize)]
+pub struct Selection {
+    path: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 pub async fn act(
@@ -253,36 +364,474 @@ pub async fn act(
     Json(action): Json<Action>,
 ) -> Response {
     let root = match root(&shared, &headers) {
-        Ok(root) => root,
+        Ok(root) => root.to_owned(),
         Err(refusal) => return refusal,
     };
-    let done = match action {
-        Action::Mkdir { path } => resolve(root, &path, false).and_then(|path| {
-            std::fs::create_dir(&path).map_err(|e| format!("The folder was not created: {e}"))
-        }),
-        Action::Rename { path, to } => resolve(root, &path, true).and_then(|from| {
-            let to = resolve(root, &to, false)?;
-            if to.exists() {
-                return Err("Something with that name is already there.".into());
-            }
-            std::fs::rename(&from, &to).map_err(|e| format!("It was not renamed: {e}"))
-        }),
-        Action::Delete { path } => resolve(root, &path, true).and_then(|path| {
-            if path == root {
-                return Err("The shared folder itself cannot be deleted.".into());
-            }
-            let deleted = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            deleted.map_err(|e| format!("It was not deleted: {e}"))
-        }),
-    };
-    match done {
+    match blocking(move || apply(&root, action)).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(message) => fail(StatusCode::BAD_REQUEST, message),
     }
+}
+
+fn apply(root: &Path, action: Action) -> Result<(), String> {
+    match action {
+        Action::Mkdir { path } => {
+            let path = resolve(root, &path, false)?;
+            std::fs::create_dir(&path).map_err(|e| format!("The folder was not created: {e}"))
+        }
+        Action::Rename { what, to } => each(root, what, Some(&to), |from, to| {
+            fileops::move_path(from, to).map_err(|e| format!("it was not moved: {e}"))
+        }),
+        Action::Copy { what, to } => each(root, what, Some(&to), |from, to| {
+            fileops::copy(from, to).map_err(|e| format!("it was not copied: {e}"))
+        }),
+        Action::Delete { what } => each(root, what, None, |path, _| {
+            fileops::remove(path).map_err(|e| format!("it was not deleted: {e}"))
+        }),
+    }
+}
+
+/// Does `work` for each selected path, with its target when there is a
+/// `to`, and reports every one that failed.
+fn each(
+    root: &Path,
+    what: Selection,
+    to: Option<&str>,
+    work: impl Fn(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let one = what.path.is_some();
+    let paths: Vec<String> = what.path.into_iter().chain(what.paths).collect();
+    if paths.is_empty() {
+        return Err("Nothing was selected.".into());
+    }
+    if one && paths.len() > 1 {
+        return Err("Send either path or paths, not both.".into());
+    }
+    let into = match (to, one) {
+        (Some(to), false) => Some(resolve(root, to, true)?),
+        _ => None,
+    };
+    if into.as_ref().is_some_and(|dir| !dir.is_dir()) {
+        return Err("Pick a folder to put them in.".into());
+    }
+    let mut failed = Vec::new();
+    for path in &paths {
+        let done = resolve_entry(root, path).and_then(|from| {
+            if from == root {
+                return Err("the shared folder itself cannot be changed".into());
+            }
+            let target = match (&into, to) {
+                (Some(dir), _) => dir.join(from.file_name().unwrap_or_default()),
+                (None, Some(to)) => resolve(root, to, false)?,
+                (None, None) => PathBuf::new(),
+            };
+            work(&from, &target)
+        });
+        if let Err(message) = done {
+            failed.push(format!("{path}: {message}"));
+        }
+    }
+    match failed.len() {
+        0 => Ok(()),
+        _ if one => Err(capitalize(
+            failed[0].split_once(": ").map_or(&failed[0], |(_, m)| m),
+        )),
+        n => Err(format!(
+            "{n} of {} did not work. {}",
+            paths.len(),
+            failed.join("; ")
+        )),
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect::<String>() + "."
+    })
+}
+
+// ---- Text files
+
+pub async fn read_text(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Query(query): Query<PathQuery>,
+) -> Response {
+    let root = match root(&shared, &headers) {
+        Ok(root) => root,
+        Err(refusal) => return refusal,
+    };
+    let path = match resolve(root, &query.path, true) {
+        Ok(path) => path,
+        Err(message) => return fail(StatusCode::BAD_REQUEST, message),
+    };
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_TEXT => {}
+        Ok(meta) if meta.is_file() => {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "That file is over 1 MiB. Download it to edit it.",
+            )
+        }
+        _ => return fail(StatusCode::BAD_REQUEST, "That is not a file."),
+    }
+    match tokio::fs::read(&path).await.map(String::from_utf8) {
+        Ok(Ok(text)) => Json(json!({ "text": text })).into_response(),
+        Ok(Err(_)) => fail(
+            StatusCode::BAD_REQUEST,
+            "That file is not text Hearth can edit.",
+        ),
+        Err(e) => fail(
+            StatusCode::BAD_REQUEST,
+            format!("That file cannot be read: {e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Text {
+    text: String,
+}
+
+/// Writes a text file, new or existing, in one step: the new text goes to a
+/// hidden file first and replaces the old one only when it is all written.
+pub async fn write_text(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Query(query): Query<PathQuery>,
+    Json(body): Json<Text>,
+) -> Response {
+    let root = match root(&shared, &headers) {
+        Ok(root) => root,
+        Err(refusal) => return refusal,
+    };
+    let path = match resolve(root, &query.path, false) {
+        Ok(path) => path,
+        Err(message) => return fail(StatusCode::BAD_REQUEST, message),
+    };
+    if body.text.len() as u64 > MAX_TEXT {
+        return fail(StatusCode::BAD_REQUEST, "The text is over 1 MiB.");
+    }
+    // Writing through a link would change whatever it points at.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return fail(StatusCode::BAD_REQUEST, "That is not a file."),
+        _ => {}
+    }
+    let temp = temp_beside(&path, "saving");
+    let written = async {
+        tokio::fs::write(&temp, body.text.as_bytes()).await?;
+        tokio::fs::rename(&temp, &path).await
+    }
+    .await;
+    match written {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("The file was not saved: {e}"),
+            )
+        }
+    }
+}
+
+// ---- Folder size and search
+
+pub async fn size(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Query(query): Query<PathQuery>,
+) -> Response {
+    let root = match root(&shared, &headers) {
+        Ok(root) => root,
+        Err(refusal) => return refusal,
+    };
+    let path = match resolve(root, &query.path, true) {
+        Ok(path) => path,
+        Err(message) => return fail(StatusCode::BAD_REQUEST, message),
+    };
+    let (bytes, complete) = blocking(move || fileops::size(&path)).await;
+    Json(json!({ "bytes": bytes, "complete": complete })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    /// The folder to search under; the whole shared folder when empty.
+    #[serde(default)]
+    path: String,
+}
+
+pub async fn search(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let root = match root(&shared, &headers) {
+        Ok(root) => root.to_owned(),
+        Err(refusal) => return refusal,
+    };
+    let q = query.q.trim().to_owned();
+    if q.is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Type part of a name to search for.",
+        );
+    }
+    let start = match resolve(&root, &query.path, true) {
+        Ok(start) => start,
+        Err(message) => return fail(StatusCode::BAD_REQUEST, message),
+    };
+    let (found, complete) = blocking(move || {
+        let (found, complete) = fileops::search(&start, &q);
+        let prefix = shown(&root, &start);
+        let found: Vec<_> = found
+            .into_iter()
+            .map(|(path, dir)| {
+                let path = if prefix.is_empty() {
+                    path
+                } else {
+                    format!("{prefix}/{path}")
+                };
+                json!({ "path": path, "dir": dir })
+            })
+            .collect();
+        (found, complete)
+    })
+    .await;
+    Json(json!({ "results": found, "complete": complete })).into_response()
+}
+
+// ---- Zip downloads
+
+/// What a browser form posts to download a selection: `paths` holds a JSON
+/// list, since a form cannot send a list of its own. A form, so the browser
+/// saves the zip as it arrives instead of holding it in the page.
+#[derive(Deserialize)]
+pub struct ArchiveForm {
+    paths: String,
+}
+
+pub async fn archive(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Form(form): Form<ArchiveForm>,
+) -> Response {
+    let root = match root(&shared, &headers) {
+        Ok(root) => root,
+        Err(refusal) => return refusal,
+    };
+    let Ok(paths) = serde_json::from_str::<Vec<String>>(&form.paths) else {
+        return fail(StatusCode::BAD_REQUEST, "paths must be a JSON list.");
+    };
+    if paths.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "Nothing was selected.");
+    }
+    let resolved: Result<Vec<PathBuf>, String> =
+        paths.iter().map(|path| resolve(root, path, true)).collect();
+    match resolved {
+        Ok(resolved) => {
+            let name = match resolved.as_slice() {
+                [one] if one != root => format!("{}.zip", header_name(one)),
+                _ => "files.zip".to_owned(),
+            };
+            send_zip(resolved, &name).await
+        }
+        Err(message) => fail(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+/// Builds a zip in a temporary file and streams it. The file is unlinked as
+/// soon as it is open, so nothing is left behind however the download ends.
+async fn send_zip(paths: Vec<PathBuf>, name: &str) -> Response {
+    let built = blocking(move || -> Result<(std::fs::File, u64), String> {
+        let temp = std::env::temp_dir().join(format!("hearth-zip-{}", &new_token()[..16]));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&temp);
+        fileops::zip(&paths, &mut file).map_err(|e| e.to_string())?;
+        let length = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        Ok((file, length))
+    })
+    .await;
+    match built {
+        Ok((file, length)) => download_response(
+            tokio::fs::File::from_std(file),
+            length,
+            "application/zip",
+            name,
+        ),
+        Err(e) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The zip was not made: {e}"),
+        ),
+    }
+}
+
+// ---- Share links
+
+#[derive(Deserialize)]
+pub struct NewShare {
+    path: String,
+    /// Days until the link stops working: 1 by default, 7 at most.
+    days: Option<u64>,
+    /// Whether the link may add files to a shared folder.
+    #[serde(default)]
+    write: bool,
+}
+
+#[derive(Serialize)]
+struct ShareInfo {
+    id: i64,
+    path: String,
+    expires: u64,
+    write: bool,
+}
+
+impl From<crate::db::Share> for ShareInfo {
+    fn from(share: crate::db::Share) -> Self {
+        ShareInfo {
+            id: share.id,
+            path: share.path,
+            expires: share.expires,
+            write: share.write,
+        }
+    }
+}
+
+pub async fn create_share(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Json(request): Json<NewShare>,
+) -> Response {
+    let root = match root(&shared, &headers) {
+        Ok(root) => root,
+        Err(refusal) => return refusal,
+    };
+    let path = match resolve(root, &request.path, true) {
+        Ok(path) => path,
+        Err(message) => return fail(StatusCode::BAD_REQUEST, message),
+    };
+    let days = request.days.unwrap_or(SHARE_DAYS);
+    if !(1..=MAX_SHARE_DAYS).contains(&days) {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            format!("A link lasts from 1 to {MAX_SHARE_DAYS} days."),
+        );
+    }
+    if request.write && !path.is_dir() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Only a folder link can let people add files.",
+        );
+    }
+    let token = new_token();
+    let expires = now() + days * 86_400;
+    let relative = shown(root, &path);
+    let Some(id) = shared
+        .db
+        .add_share(&hash_token(&token), &relative, expires, request.write)
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "The link was not saved.");
+    };
+    Json(json!({
+        "url": format!("/s/{token}"),
+        "share": ShareInfo { id, path: relative, expires, write: request.write },
+    }))
+    .into_response()
+}
+
+pub async fn list_shares(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = root(&shared, &headers) {
+        return refusal;
+    }
+    let shares: Vec<ShareInfo> = shared
+        .db
+        .shares(now())
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    Json(json!({ "shares": shares })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ShareId {
+    id: i64,
+}
+
+pub async fn revoke_share(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Query(query): Query<ShareId>,
+) -> Response {
+    if let Err(refusal) = root(&shared, &headers) {
+        return refusal;
+    }
+    if shared.db.remove_share(query.id) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        fail(StatusCode::NOT_FOUND, "That link is already gone.")
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ShareUpload {
+    name: Option<String>,
+}
+
+/// `/s/<token>`, with no login. GET downloads the file or a zip of the
+/// folder. POST with `?name=` adds a new file to the folder when the link
+/// allows writing. Anything else is refused.
+pub async fn open_share(
+    State(shared): State<Arc<Shared>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    method: Method,
+    Query(query): Query<ShareUpload>,
+    body: Body,
+) -> Response {
+    let gone = || {
+        fail(
+            StatusCode::NOT_FOUND,
+            "This link has expired or was revoked.",
+        )
+    };
+    let Some(root) = shared.config.files.as_deref() else {
+        return gone();
+    };
+    let Some(share) = shared.db.share_by_hash(&hash_token(&token), now()) else {
+        return gone();
+    };
+    // The path is checked again: a link swapped in since must not lead out.
+    let Ok(path) = resolve(root, &share.path, true) else {
+        return gone();
+    };
+    let mut reply = match method {
+        Method::GET | Method::HEAD if path.is_dir() => {
+            let name = format!("{}.zip", header_name(&path));
+            send_zip(vec![path], &name).await
+        }
+        Method::GET | Method::HEAD => send_file(&path).await,
+        Method::POST if share.write && path.is_dir() => {
+            let name = query.name.unwrap_or_default();
+            let mut parts = Path::new(&name).components();
+            match (parts.next(), parts.next()) {
+                (Some(Component::Normal(_)), None) => save_new(&path.join(&name), body).await,
+                _ => fail(StatusCode::BAD_REQUEST, "Give the file a plain name."),
+            }
+        }
+        _ => fail(StatusCode::FORBIDDEN, "This link is read-only."),
+    };
+    let headers = reply.headers_mut();
+    headers.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(REFERRER_POLICY, "no-referrer".parse().unwrap());
+    reply
 }
 
 #[cfg(test)]

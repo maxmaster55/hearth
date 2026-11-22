@@ -9,6 +9,7 @@ mod apps;
 mod db;
 mod docker;
 mod engine;
+mod fileops;
 mod files;
 mod host;
 mod ops;
@@ -27,7 +28,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::get;
+use axum::routing::{any, get, post};
 use axum::Router;
 use hearth_proto::{App, AppState, Caps, DiskHealth, Event, Level, ServerMsg, Snapshot};
 use tokio::process::Command;
@@ -668,6 +669,20 @@ async fn main() {
         .route("/ws/term", get(term::upgrade))
         .route("/api/files", get(files::list).post(files::act))
         .route("/api/files/raw", get(files::download).post(files::upload))
+        .route(
+            "/api/files/text",
+            get(files::read_text).put(files::write_text),
+        )
+        .route("/api/files/size", get(files::size))
+        .route("/api/files/search", get(files::search))
+        .route("/api/files/archive", post(files::archive))
+        .route(
+            "/api/files/share",
+            get(files::list_shares)
+                .post(files::create_share)
+                .delete(files::revoke_share),
+        )
+        .route("/s/{token}", any(files::open_share))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .fallback_service(ServeDir::new(&args.web))
         .with_state(shared.clone())
