@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -333,6 +333,57 @@ pub struct Caps {
     pub terminal: bool,
     pub files: bool,
     pub power: bool,
+    /// Mount and unmount disks, and USB auto-mount (`--allow-mount`).
+    #[serde(default)]
+    pub mount: bool,
+}
+
+/// One block device as `lsblk` lists it: a disk, or a partition or volume
+/// on one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlockDev {
+    /// The `/dev/` node.
+    pub path: String,
+    /// `disk`, `part`, `crypt`, `lvm`, `raid1`...
+    pub kind: String,
+    /// The device this one is on; empty for a disk.
+    pub parent: String,
+    pub size: u64,
+    /// The file system or signature on it; empty when blank.
+    pub fstype: String,
+    pub label: String,
+    pub model: String,
+    /// Plugged in by USB.
+    pub usb: bool,
+    pub mounts: Vec<MountPoint>,
+    /// It holds a file system Hearth can mount, and is not mounted.
+    pub mountable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MountPoint {
+    pub path: String,
+    /// In Hearth's places (`/mnt/hearth`, the data root), so Hearth may
+    /// unmount it.
+    pub hearth: bool,
+}
+
+/// The storage page: devices, the USB setting, and a change waiting for Keep.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Storage {
+    pub devices: Vec<BlockDev>,
+    /// Whether USB disks mount on their own; `None` when unknown.
+    pub usb_automount: Option<bool>,
+    /// Where a new mount goes by default.
+    pub mount_base: String,
+    pub change: Option<StorageChange>,
+}
+
+/// A mount or unmount that is undone unless kept in time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StorageChange {
+    pub text: String,
+    pub seconds_left: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -394,6 +445,7 @@ pub enum ServerMsg {
     Notice {
         text: String,
     },
+    Storage(Storage),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +544,23 @@ pub enum ClientMsg {
         url: String,
     },
     TestNotify,
+    /// The storage page. Answered with `Storage`.
+    Storage,
+    /// Mount `device` at the folder `target`. The change waits for Keep.
+    Mount {
+        device: String,
+        target: String,
+    },
+    Unmount {
+        target: String,
+    },
+    /// Keep the mount or unmount that is waiting, or undo it now.
+    KeepStorage {
+        keep: bool,
+    },
+    SetUsbAutomount {
+        on: bool,
+    },
 }
 
 #[cfg(test)]

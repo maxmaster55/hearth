@@ -8,6 +8,7 @@ pub mod db;
 pub mod host;
 pub mod jobs;
 pub mod notify;
+pub mod places;
 pub mod stage;
 
 use std::net::SocketAddr;

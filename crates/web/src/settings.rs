@@ -37,6 +37,8 @@ impl Ui {
         ));
         about.push(' ');
         about.push_str(&feature(self.caps.files, "The file browser", "--files DIR"));
+        about.push(' ');
+        about.push_str(&feature(self.caps.mount, "Disk controls", "--allow-mount"));
         dom::text(&dom::id("about-text"), &about);
     }
 

@@ -724,34 +724,42 @@ def store_updates(hearthd):
             ws.sock.close()
 
 
+def helper_stand_in(path, answer):
+    """A stand-in for hearth-priv on the socket `path`: records each JSON
+    request in the returned list and replies with `answer(seen)`, so nothing
+    here needs root. Returns the list and the listener."""
+    seen = []
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(path)
+    listener.listen(4)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            data = b""
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            seen.append(json.loads(data))
+            conn.sendall(json.dumps(answer(seen)).encode() + b"\n")
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return seen, listener
+
+
 def privileged_helper(hearthd):
     """Power goes through hearth-priv's socket. A stand-in records the one
-    JSON request and refuses a second, so nothing here needs root."""
+    JSON request and refuses a second."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "priv.sock")
-        seen = []
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(path)
-        listener.listen(4)
-
-        def serve():
-            while True:
-                try:
-                    conn, _ = listener.accept()
-                except OSError:
-                    return
-                data = b""
-                while True:
-                    chunk = conn.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
-                seen.append(json.loads(data))
-                reply = {"ok": True, "done": ["run systemctl reboot"]} if len(seen) == 1 else {"error": "the stand-in takes one request"}
-                conn.sendall(json.dumps(reply).encode() + b"\n")
-                conn.close()
-
-        threading.Thread(target=serve, daemon=True).start()
+        seen, listener = helper_stand_in(path, lambda seen: {"ok": True, "done": ["run systemctl reboot"]}
+                                         if len(seen) == 1 else {"error": "the stand-in takes one request"})
         port = free_port()
         env = os.environ.copy()
         env["HEARTH_PRIV_SOCKET"] = path
@@ -781,6 +789,99 @@ def privileged_helper(hearthd):
             log.close()
 
 
+LSBLK = {"blockdevices": [
+    {"name": "/dev/sda", "type": "disk", "size": 512110190592, "fstype": None, "label": None, "model": "System SSD",
+     "tran": "sata", "mountpoints": [None], "children": [
+        {"name": "/dev/sda1", "type": "part", "size": 512110190592, "fstype": "ext4", "label": None, "model": None,
+         "tran": None, "mountpoints": ["/"]}]},
+    {"name": "/dev/sdb", "type": "disk", "size": 32010928128, "fstype": None, "label": None, "model": "Ultra Fit",
+     "tran": "usb", "mountpoints": [None], "children": [
+        {"name": "/dev/sdb1", "type": "part", "size": 32009879552, "fstype": "exfat", "label": "PHOTOS", "model": None,
+         "tran": None, "mountpoints": [None]}]},
+    {"name": "/dev/sdc", "type": "disk", "size": 4000787030016, "fstype": "ext4", "label": "old", "model": "WDC",
+     "tran": "sata", "mountpoints": ["/mnt/hearth/old"]},
+]}
+FINDMNT = {"filesystems": [
+    {"target": "/", "source": "/dev/sda1", "fstype": "ext4"},
+    {"target": "/mnt/hearth/old", "source": "/dev/sdc", "fstype": "ext4"},
+]}
+
+
+def disks(hearthd):
+    """The storage page with --allow-mount. lsblk and findmnt are shims that
+    print a recorded list, and the helper is a stand-in, so no disk of the
+    machine running this is read or touched."""
+    with tempfile.TemporaryDirectory() as tmp:
+        shims = os.path.join(tmp, "bin")
+        os.makedirs(shims)
+        for name, listing in (("lsblk", LSBLK), ("findmnt", FINDMNT)):
+            with open(os.path.join(shims, name), "w") as f:
+                f.write("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(listing) + "\nEOF\n")
+            os.chmod(os.path.join(shims, name), 0o755)
+        path = os.path.join(tmp, "priv.sock")
+        seen, listener = helper_stand_in(path, lambda seen: {"ok": True, "done": [seen[-1]["op"]]})
+        port = free_port()
+        env = os.environ.copy()
+        env["PATH"] = shims + os.pathsep + env.get("PATH", "")
+        env["HEARTH_PRIV_SOCKET"] = path
+        env["HEARTH_CONFIRM_SECS"] = "2"
+        data = os.path.join(tmp, "data")
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--catalog", os.path.join(ROOT, "catalog"), "--data", data, "--allow-mount"],
+                                  stderr=log, env=env)
+        try:
+            _, ws = login(port)
+            ws.send({"type": "storage"})
+            storage = ws.of("storage")
+            devices = {d["path"]: d for d in storage["devices"]} if storage else {}
+            stick = devices.get("/dev/sdb1", {})
+            check("a USB disk is listed, free to mount", stick.get("usb") and stick.get("mountable")
+                  and stick.get("label") == "PHOTOS" and stick.get("parent") == "/dev/sdb", stick)
+            check("the system disk is listed but not mountable", "/dev/sda1" in devices
+                  and not devices["/dev/sda1"]["mountable"] and not devices["/dev/sda1"]["mounts"][0]["hearth"])
+
+            ws.send({"type": "mount", "device": "/dev/sdb1", "target": "/mnt/hearth/PHOTOS"})
+            staged = ws.wait(lambda m: m["type"] in ("storage", "error") and (m["type"] == "error" or m["change"]))
+            check("mounting asks the helper and waits for Keep", staged and staged["type"] == "storage"
+                  and seen[-1] == {"op": "mount", "source": "/dev/sdb1", "target": "/mnt/hearth/PHOTOS", "fstype": "exfat"}
+                  and "PHOTOS" in staged["change"]["text"], (staged, seen))
+            ws.send({"type": "unmount", "target": "/mnt/hearth/old"})
+            error = ws.of("error")
+            check("a second change waits for the first", error and "Keep or undo" in error["text"], error)
+            ws.send({"type": "keep_storage", "keep": True})
+            kept = ws.wait(lambda m: m["type"] == "storage" and m["change"] is None)
+            check("keeping ends the wait", kept is not None and len(seen) == 1)
+
+            ws.send({"type": "unmount", "target": "/"})
+            error = ws.of("error")
+            check("unmounting / is refused before the helper", error and "never unmounts" in error["text"]
+                  and len(seen) == 1, error)
+            ws.apps(lambda apps: any(a["state"] != "stopped" for a in apps.values()), 15)
+            data_root = os.path.join(data, "demo", "DATA")
+            ws.send({"type": "unmount", "target": data_root})
+            error = ws.of("error")
+            check("the data root is not unmounted while apps run", error and "Stop the apps" in error["text"]
+                  and len(seen) == 1, error)
+
+            ws.send({"type": "unmount", "target": "/mnt/hearth/old"})
+            ws.wait(lambda m: m["type"] == "storage" and m["change"])
+            undone = ws.wait(lambda m: m["type"] == "event" and "not kept" in m["text"], 8)
+            check("an unmount not kept is mounted again", undone is not None and seen[1:] == [
+                {"op": "umount", "target": "/mnt/hearth/old"},
+                {"op": "mount", "source": "/dev/sdc", "target": "/mnt/hearth/old", "fstype": "ext4"}], seen)
+
+            ws.send({"type": "set_usb_automount", "on": True})
+            ws.wait(lambda m: m["type"] == "event" and "USB auto-mount is on" in m["text"])
+            check("USB auto-mount goes through the helper", seen[-1] == {"op": "usb_automount", "enable": True}, seen)
+            ws.sock.close()
+        finally:
+            listener.close()
+            server.terminate()
+            server.wait()
+            log.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -798,6 +899,7 @@ def main():
     custom_install(args.hearthd)
     store_updates(args.hearthd)
     privileged_helper(args.hearthd)
+    disks(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
@@ -845,8 +947,8 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 6
-          and hello["caps"] == {"terminal": True, "files": True, "power": True}, hello and hello["caps"])
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 7
+          and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------
     apps = ws.apps(lambda a: len(a) == 8 and a["immich"]["mem"] > 0, 20)

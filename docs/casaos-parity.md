@@ -191,11 +191,11 @@ The file browser is off unless `hearthd --files DIR` (`crates/hearthd/src/files.
 | SSD / HDD kind | disk list | **Have**, when sysinfo knows |
 | SMART health, temperature, power-on hours | Installer pulls in `smartmontools`. Hearth reads `smartctl` | **Have.** `crates/hearthd/src/smart.rs`, every 30 minutes |
 | Alerts for a full disk, a failing drive, heat, memory, a crashed app | notify log | **Have.** `crates/hearthd/src/alerts.rs`, pushed through ntfy or a webhook when an address is set (`crates/kit/src/notify.rs`) |
-| List block devices that are not mounted | `GET /v1/disks` | **Missing.** Hearth lists mounted filesystems, not free disks |
-| Mount and unmount an existing filesystem | `POST/DELETE /v2/local_storage/mount`, `DELETE /v1/disks` | **Missing** |
+| List block devices that are not mounted | `GET /v1/disks` | **Have** with `--allow-mount` (phase 8): every disk and what is on it, from `lsblk` (`crates/hearthd/src/disks.rs`) |
+| Mount and unmount an existing filesystem | `POST/DELETE /v2/local_storage/mount`, `DELETE /v1/disks` | **Have** (phase 8), through `hearth-priv`, undone unless kept within a minute |
 | Format, create a storage volume, remove it | `PUT /v1/storage` format, `POST /v1/storage`, `DELETE /v1/storage` | **Missing** |
 | Merge disks with mergerfs ("CasaOS HD" at `/DATA`) | `GET/POST /v2/local_storage/merge`, `POST /merge/init`. OpenAPI `Merge` defaults `fstype` to `fuse.mergerfs`, `mount_point` example `/DATA`, options `defaults,allow_other,category.create=mfs,moveonenospc=true,minfreespace=1M` | **Missing** |
-| USB auto-mount | `GET/PUT /v1/usb/usb-auto-mount`. Installer enables `devmon@devmon` and points udevil at `/DATA` (`get` `casaos.sh` `Configuration_Addons`) | **Missing** |
+| USB auto-mount | `GET/PUT /v1/usb/usb-auto-mount`. Installer enables `devmon@devmon` and points udevil at `/DATA` (`get` `casaos.sh` `Configuration_Addons`) | **Have** (phase 8): `devmon@hearth` from the udevil package, turned on and off through `hearth-priv` |
 | Per-interface network, CPU power | `GetSystemUtilization` | **Partial.** Hearth sums physical NICs and skips `lo`, `docker`, `veth`, `br-`, `virbr`, `tailscale`, `tun`, `tap`, `wg`. No power reading |
 
 ### Shares and accounts
@@ -573,6 +573,15 @@ Hearth's mount, pool, and Samba edits use that confirm window. A file rename doe
 **Risks.** Unmounting `/` or `/DATA` while apps are running. The unmount call refuses the mount point `/`, the stacks directory, and `--data-root` while any managed app is running. A PATH shim in tests replaces `lsblk`, `findmnt`, `mount`, and `umount` so `check-server.py` never touches the developer's disks.
 
 **Tests.** Unit tests parse recorded `lsblk --json` and `findmnt --json` fixtures. `check-server.py` runs with the shim and checks a fake USB disk appears and that unmount of `/` is refused. `check-docker.py` is unchanged. A note in the phase PR says a real USB stick is a manual check, not CI.
+
+**As built.** `crates/hearthd/src/disks.rs` reads `lsblk --json --bytes --paths` (falling back to `MOUNTPOINT` for util-linux before 2.37) and `findmnt --json --list`, and asks the helper for `mount`, `umount` and a new op, `usb_automount`. The storage page lists each disk with what is on it, a Mount button for a free file system and an Unmount button for mounts under `/mnt/hearth` or the data root, and a USB auto-mount switch. Details beyond the text above:
+
+- A mount or unmount waits for Keep (kit's `Staged`, `HEARTH_CONFIRM_SECS`, default 60). Not kept, it is undone: an unmount mounts the same source again, a mount is unmounted. One change waits at a time; another is refused until it is kept or undone. Undoing remounts with the default options. An unmount is refused unless an undo could mount it back: the folder must be in `/mnt/hearth` or directly in the data root, the type one Hearth mounts (`nfs4` counts as `nfs`), and not a subvolume or bind mount (`/dev/sda1[/home]` in findmnt). The wait lives in `hearthd`'s memory: if `hearthd` restarts during it, the change stays as it is, neither kept nor undone. If an undo fails (say, something was written into the folder meanwhile), the change keeps waiting and the page says why.
+- The helper refuses a mount point that is not empty, and under the data root takes only a folder directly inside it that already exists. A whole disk with a file system and no partitions (some USB sticks) is mountable. A local source is mounted only as the type lsblk sees on it. The helper refuses to unmount anything that holds the stacks folder or the data root, not just those folders themselves.
+- Where Hearth mounts and what it mounts is one rule in kit (`crates/kit/src/places.rs`) that `hearthd` and the helper both use.
+- `hearthd` refuses to unmount `/`, and refuses to unmount the stacks folder, the data root, anything holding them or anything inside them while any app is running, managed or not, since a container Hearth did not install can still bind a folder there.
+- USB auto-mount is `systemctl enable --now devmon@hearth.service` (or `disable`). `systemctl enable` makes the link systemd needs, so no drop-in is written. Its state is read from that link; when the udevil package's `devmon@.service` is missing, the page says to install udevil and the helper refuses with the same reason.
+- A real USB stick and a real `mount` are manual checks: CI and `check-server.py` use `lsblk` and `findmnt` shims and a helper stand-in.
 
 ### Phase 9 — Mergerfs pool
 

@@ -7,6 +7,7 @@ mod adopt;
 mod alerts;
 mod apps;
 mod db;
+mod disks;
 mod docker;
 mod engine;
 mod fileops;
@@ -99,6 +100,8 @@ pub struct Shared {
     /// The missing buildx plugin was reported; it is said once.
     pub buildx_reported: std::sync::atomic::AtomicBool,
     pub health: RwLock<HashMap<String, DiskHealth>>,
+    /// A mount or unmount waiting for Keep.
+    pub mounts: disks::Staging,
 }
 
 impl Shared {
@@ -385,6 +388,7 @@ struct Args {
     demo: bool,
     terminal: bool,
     power: bool,
+    mount: bool,
     import_casaos: Option<PathBuf>,
     casaos_conf: PathBuf,
     apply: bool,
@@ -424,7 +428,9 @@ Off unless asked for, because each is as powerful as a root shell:
   --files DIR       a file browser confined to DIR
   --allow-power     restart and shut down the machine from the UI, through
                     hearth-priv; /etc/hearth/helper.conf must say
-                    allow_power = true as well";
+                    allow_power = true as well
+  --allow-mount     list disks, mount and unmount them, and turn USB
+                    auto-mount on or off, through hearth-priv";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -441,6 +447,7 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         terminal: false,
         power: false,
+        mount: false,
         import_casaos: None,
         casaos_conf: PathBuf::from("/etc/casaos/app-management.conf"),
         apply: false,
@@ -470,6 +477,7 @@ fn parse_args() -> Result<Args, String> {
             "--adopt-in-place" => args.in_place = true,
             "--allow-terminal" => args.terminal = true,
             "--allow-power" => args.power = true,
+            "--allow-mount" => args.mount = true,
             "-h" | "--help" => {
                 println!("{HELP}");
                 std::process::exit(0);
@@ -652,6 +660,7 @@ async fn main() {
                 terminal: args.terminal,
                 files: files.is_some(),
                 power: args.power,
+                mount: args.mount,
             },
             files,
             owner,
@@ -662,6 +671,7 @@ async fn main() {
         store_updates: RwLock::default(),
         buildx_reported: Default::default(),
         health: RwLock::default(),
+        mounts: disks::staging(),
     });
 
     tokio::spawn(host::sample_loop(shared.clone()));
