@@ -151,7 +151,13 @@ impl Docker {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let reason = stderr.lines().rev().find(|l| !l.trim().is_empty());
+            // The last line that says something: the CLI ends some errors
+            // with a "See 'docker --help'" hint after the reason.
+            let reason = stderr
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("See '"));
             Err(reason
                 .unwrap_or("docker failed without saying why")
                 .trim()
@@ -307,6 +313,15 @@ impl Docker {
             .map(|m| m.digest)
             .map_err(|e| format!("unexpected answer from the registry: {e}"))
     }
+}
+
+/// Whether a CLI error means the buildx plugin is not installed, as the
+/// docker CLI words it (`'buildx' is not a docker command`) or as a shim
+/// that knows no such command would.
+pub fn missing_buildx(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("buildx")
+        && (error.contains("not a docker command") || error.contains("unknown command"))
 }
 
 // ---- Parsing ---------------------------------------------------------------
@@ -587,6 +602,17 @@ mod tests {
             {"Type": "volume", "Name": "jf_config", "Source": "/var/lib/docker/volumes/jf_config/_data", "Destination": "/config"}
         ]
     }, {"Id": "bare"}]"#;
+
+    #[test]
+    fn a_missing_buildx_plugin_is_recognised() {
+        assert!(super::missing_buildx(
+            "docker: 'buildx' is not a docker command.\nSee 'docker --help'"
+        ));
+        assert!(super::missing_buildx(
+            "unknown command \"buildx\" for \"docker\""
+        ));
+        assert!(!super::missing_buildx("manifest unknown"));
+    }
 
     #[test]
     fn inspect_output_is_understood() {

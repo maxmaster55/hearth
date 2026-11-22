@@ -44,6 +44,9 @@ pub const MIGRATIONS: &[&str] = &[
         error TEXT
     );
 ",
+    "
+    CREATE TABLE installed (app TEXT PRIMARY KEY, text TEXT NOT NULL, store_text TEXT) WITHOUT ROWID;
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -62,6 +65,16 @@ pub struct Sample {
     pub temp_c: Option<f32>,
 }
 
+/// The compose file Hearth wrote for a managed app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Installed {
+    /// The file as written, to tell an admin's later edit from it.
+    pub text: String,
+    /// The store's file it came from, to tell when the store changes.
+    /// `None` for an app that did not come from a store.
+    pub store: Option<String>,
+}
+
 /// Hearth's own tables.
 pub trait Store {
     fn add_sample(&self, sample: &Sample);
@@ -72,6 +85,10 @@ pub trait Store {
     fn app_engine(&self, app: &str) -> Option<String>;
     /// Records the engine, or forgets it with `None`.
     fn set_app_engine(&self, app: &str, engine: Option<&str>);
+    /// What Hearth last wrote for a managed app.
+    fn installed_file(&self, app: &str) -> Option<Installed>;
+    /// Records what was written, or forgets it with `None`.
+    fn set_installed_file(&self, app: &str, installed: Option<&Installed>);
 }
 
 impl Store for Db {
@@ -162,6 +179,33 @@ impl Store for Db {
                 [app, engine],
             ),
             None => c.execute("DELETE FROM engines WHERE app = ?1", [app]),
+        });
+    }
+
+    fn installed_file(&self, app: &str) -> Option<Installed> {
+        self.run("read installed file", |c| {
+            c.query_row(
+                "SELECT text, store_text FROM installed WHERE app = ?1",
+                [app],
+                |row| {
+                    Ok(Installed {
+                        text: row.get(0)?,
+                        store: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .flatten()
+    }
+
+    fn set_installed_file(&self, app: &str, installed: Option<&Installed>) {
+        self.run("write installed file", |c| match installed {
+            Some(installed) => c.execute(
+                "INSERT OR REPLACE INTO installed (app, text, store_text) VALUES (?1, ?2, ?3)",
+                params![app, installed.text, installed.store],
+            ),
+            None => c.execute("DELETE FROM installed WHERE app = ?1", [app]),
         });
     }
 }

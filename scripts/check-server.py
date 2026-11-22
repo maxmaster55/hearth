@@ -669,6 +669,57 @@ def custom_install(hearthd):
             ws.sock.close()
 
 
+TINY = "name: tiny\nservices:\n  web:\n    image: example/tiny:{tag}\nx-casaos:\n  title: Tiny\n"
+
+
+def store_updates(hearthd):
+    """A store whose file changes offers an update that writes its new
+    file; an app whose file the admin edited is not overwritten; and a CLI
+    without buildx is named when checking images."""
+    with tempfile.TemporaryDirectory() as tmp:
+        store_file = os.path.join(tmp, "tiny-store", "Apps", "Tiny", "docker-compose.yml")
+        os.makedirs(os.path.dirname(store_file))
+        write = lambda tag: open(store_file, "w").write(TINY.format(tag=tag))
+        write(1)
+        env = os.environ.copy()
+        env["FAKE_DOCKER_NO_BUILDX"] = "1"
+        with demo_hearthd(hearthd, tmp, env, "Docker API", catalog=True) as (port, data, _):
+            status, ws = login(port)
+            installed = os.path.join(data, "demo", "stacks", "tiny", "compose.yaml")
+            ws.send({"type": "add_source", "location": os.path.join(tmp, "tiny-store")})
+            ws.of("store")
+            ws.send({"type": "install", "id": "tiny", "compose": TINY.format(tag=1)})
+            state, _ = ws.job("Installing Tiny")
+            check("the tiny store app installs", state == "done", state)
+            ws.send({"type": "check_updates"})
+            buildx = ws.wait(lambda m: m["type"] == "event" and "buildx" in m["text"], 15)
+            check("a CLI without buildx is named, not taken as up to date", buildx is not None, buildx)
+            apps = ws.apps(lambda a: "tiny" in a)
+            check("an unchanged store file is not an update", apps and not apps["tiny"]["update"], apps and apps["tiny"])
+            write(2)
+            ws.send({"type": "check_updates"})
+            flagged = ws.apps(lambda a: a.get("tiny", {}).get("update"), 15)
+            check("a changed store file makes the app updatable", flagged is not None)
+            ws.send({"type": "update", "id": "tiny"})
+            state, _ = ws.job("Updating Tiny")
+            done = ws.wait(lambda m: m["type"] == "event" and "store's new compose file" in m["text"], 10)
+            check("updating writes the store's new file and says so",
+                  state == "done" and open(installed).read() == TINY.format(tag=2) and done is not None, state)
+            cleared = ws.apps(lambda a: "tiny" in a and not a["tiny"]["update"], 15)
+            check("after the update the app is current", cleared is not None)
+            write(3)
+            edited = TINY.format(tag=2) + "# my change\n"
+            ws.send({"type": "save_compose", "id": "tiny", "text": edited})
+            state, _ = ws.job("Applying changes to Tiny")
+            ws.send({"type": "check_updates"})
+            ws.apps(lambda a: a.get("tiny", {}).get("update"), 15)
+            ws.send({"type": "update", "id": "tiny"})
+            error = ws.of("error")
+            check("an edited file is not overwritten by the store's",
+                  error and "not the store's file as installed" in error["text"] and open(installed).read() == edited, error)
+            ws.sock.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -684,6 +735,7 @@ def main():
     store_sources(args.hearthd)
     install_checks(args.hearthd)
     custom_install(args.hearthd)
+    store_updates(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")
