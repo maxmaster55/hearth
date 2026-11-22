@@ -207,14 +207,30 @@
     <div class="apps-head" data-enter>
       <h1>Files</h1>
       <div class="actions">
+        <button class="more" id="files-links" type="button">Shared links</button>
         <button class="more" id="files-mkdir" type="button">New folder</button>
+        <button class="more" id="files-new" type="button">New file</button>
         <label class="primary small" for="files-input">Upload</label>
         <input id="files-input" type="file" multiple hidden>
       </div>
     </div>
-    <nav class="crumbs" id="files-crumbs" aria-label="Folder" data-enter></nav>
+    <div class="files-bar" data-enter>
+      <nav class="crumbs" id="files-crumbs" aria-label="Folder"></nav>
+      <form class="files-find" id="files-find" role="search"><span class="icon" data-icon="search" aria-hidden="true"></span><input id="files-search" type="search" placeholder="Find by name in this folder" aria-label="Find by name in this folder" autocomplete="off" spellcheck="false"></form>
+    </div>
     <section class="panel" data-enter>
+      <div class="picked" id="files-picked" hidden>
+        <label class="check"><input type="checkbox" id="files-all" aria-label="Select all"><span id="files-picked-count"></span></label>
+        <span class="actions">
+          <button class="more" data-op="zip" type="button">Download</button>
+          <button class="more" data-op="copy" type="button">Copy to</button>
+          <button class="more" data-op="move" type="button">Move to</button>
+          <button class="more danger" data-op="delete" type="button">Delete</button>
+          <button class="icon-btn" data-op="clear" aria-label="Clear the selection" type="button"><span class="icon" data-icon="x"></span></button>
+        </span>
+      </div>
       <div class="files" id="files-list"></div>
+      <iframe name="files-zip" id="files-zip" title="Zip download" hidden></iframe>
       <p class="empty" id="files-empty" hidden>This folder is empty.</p>
     </section>
   </div>

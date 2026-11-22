@@ -284,7 +284,7 @@ PROBE = r"""
     // ---- Files -------------------------------------------------------------------
     location.hash = "#files";
     await until(() => $$("#files-list .file").length === 2);
-    await rep("the shared folder is listed, folders first", $$("#files-list .file a").map((a) => a.textContent).join(",") === "photos,readme.txt");
+    await rep("the shared folder is listed, folders first", $$("#files-list [data-pick]").map((a) => a.dataset.pick).join(",") === "photos,readme.txt");
     $("#files-mkdir").click();
     await until(() => $("#sheet").open);
     $("#sheet-input").value = "backups";
@@ -301,6 +301,47 @@ PROBE = r"""
     $("#sheet-ok").click();
     await until(() => $$("#files-list .file").length === 2);
     await rep("a folder is deleted after confirming", $$("#files-list .file").length === 2);
+
+    // A text file opens in the editor and saves.
+    const textOf = async () => (await (await fetch("/api/files/text?path=readme.txt")).json()).text;
+    $('[data-open="readme.txt"]').click();
+    await until(() => $("#sheet").open && !!$("#sheet-text"));
+    $("#sheet-text").value = "edited from the page";
+    $("#sheet-ok").click();
+    await wait(600);
+    await rep("a text file is edited and saved", (await textOf()) === "edited from the page");
+
+    // Ticking a name shows what can be done with it.
+    $('[data-pick="readme.txt"]').click();
+    await until(() => !$("#files-picked").hidden);
+    await rep("ticking a name shows the selection bar", $("#files-picked-count").textContent === "1 selected", $("#files-picked-count").textContent);
+    $('#files-picked [data-op="clear"]').click();
+    await until(() => $("#files-picked").hidden);
+
+    // A name search lists matches from below the folder.
+    $("#files-search").value = "READ";
+    $("#files-find").requestSubmit();
+    await until(() => $$("#files-list .file").length === 1);
+    await rep("a name search finds the file", /readme\.txt/.test($("#files-list").textContent));
+    $("#files-search").value = "";
+    $("#files-find").requestSubmit();
+    await until(() => $$("#files-list .file").length === 2);
+
+    // A share link works without a login, and revoking it ends it.
+    $('[data-share="readme.txt"]').click();
+    await until(() => $("#sheet").open && !!$("#share-days"));
+    $("#sheet-ok").click();
+    await until(() => !!$("#share-url"));
+    const link = $("#share-url").value;
+    const shared = await fetch(link, { credentials: "omit" });
+    await rep("a share link downloads without a login", shared.ok && (await shared.text()) === "edited from the page", link);
+    $("#sheet").close("cancel");
+    $("#files-links").click();
+    await until(() => $("#sheet").open && $$("[data-revoke]").length === 1);
+    $("[data-revoke]").click();
+    await until(() => $$("[data-revoke]").length === 0);
+    await rep("a revoked link stops working", (await fetch(link, { credentials: "omit" })).status === 404);
+    $("#sheet").close("cancel");
 
     // ---- Terminal ------------------------------------------------------------------
     location.hash = "#terminal";

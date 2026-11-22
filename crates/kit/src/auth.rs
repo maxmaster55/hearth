@@ -41,7 +41,16 @@ pub struct Auth {
     failures: Mutex<(u32, Instant)>,
 }
 
-fn hash_token(token: &str) -> String {
+/// A new secret: 32 random bytes, as hex. Store only its `hash_token`.
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What is stored in place of a token, so a copy of the database grants
+/// nothing.
+pub fn hash_token(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -99,9 +108,7 @@ impl Auth {
     }
 
     fn new_session(&self) -> String {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token = new_token();
         self.db
             .add_session(&hash_token(&token), now() + SESSION_LIFE.as_secs(), now());
         token
