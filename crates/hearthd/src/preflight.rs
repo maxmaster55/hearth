@@ -18,6 +18,7 @@ const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
 const CASAOS_ROOT: &str = "/DATA";
 
 /// What one install is checked against.
+#[derive(Clone)]
 pub struct Host {
     /// The app's stack folder, which may not exist yet.
     pub stack: PathBuf,

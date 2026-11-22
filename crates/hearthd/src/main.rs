@@ -292,8 +292,12 @@ async fn import_casaos(
     owner: (u32, u32),
     db: &Db,
 ) -> i32 {
+    // `compose` runs in each app's folder, so a relative path would not
+    // name the file from there.
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let (root, stacks) = (absolute(root), absolute(stacks));
     let options = adopt::Options {
-        root: root.to_owned(),
+        root: root.clone(),
         conf: args.casaos_conf.clone(),
         stacks: if args.in_place {
             root.join("apps")
@@ -305,15 +309,16 @@ async fn import_casaos(
         owner,
         in_place: args.in_place,
     };
+    // Hearth's own stacks folder, also when the import keeps files in place.
     let plan = adopt::plan(&options, |id| {
-        apps::compose_file(&options.stacks.join(id)).is_some()
+        apps::compose_file(&stacks.join(id)).is_some()
     });
     for line in &plan.lines {
         println!("{line}");
     }
     if !args.apply {
         println!(
-            "Dry run: nothing was changed. Run again with --apply to adopt {} {}.",
+            "Dry run: no app or CasaOS file was changed (Hearth's own data folder was set up). Run again with --apply to adopt {} {}.",
             plan.apps.len(),
             if plan.apps.len() == 1 { "app" } else { "apps" }
         );
@@ -351,7 +356,7 @@ pub fn compose_vars(id: &str, owner: (u32, u32)) -> Vec<(&'static str, String)> 
 }
 
 /// The zone name apps should use, as the system has it configured.
-fn timezone() -> String {
+pub fn timezone() -> String {
     std::env::var("TZ")
         .ok()
         .or_else(|| std::fs::read_to_string("/etc/timezone").ok())
@@ -474,7 +479,7 @@ async fn main() {
     if args.demo && args.import_casaos.is_some() {
         die("--import-casaos works on a real engine; it cannot be combined with --demo");
     }
-    if !args.web.join("index.html").is_file() {
+    if args.import_casaos.is_none() && !args.web.join("index.html").is_file() {
         die(format!(
             "no index.html in {}; pass --web or run from the project root",
             args.web.display()

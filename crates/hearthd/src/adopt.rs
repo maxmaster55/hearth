@@ -84,6 +84,18 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
     };
     folders.sort();
     let data_owner = owner_of(&options.data);
+    // What compose will be given. CasaOS runs apps as uid 1000; a file that
+    // uses these and gets other values would differ from what runs.
+    let (uid, gid) = options.owner;
+    plan.lines.push(format!(
+        "note   apps get PUID={uid} PGID={gid} TZ={} (from the owner of {} and this system)",
+        crate::timezone(),
+        options.data.display()
+    ));
+    if uid == 0 {
+        plan.lines.push("note   that is root. Give --data a folder owned by the user CasaOS ran apps as (usually uid 1000), so apps that use $PUID keep running as that user".into());
+    }
+    let mut seen = std::collections::HashSet::new();
     for folder in folders {
         let folder_name = folder
             .file_name()
@@ -112,6 +124,13 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
             continue;
         }
         let id = project;
+        if !seen.insert(id.clone()) {
+            plan.skip(
+                &folder_name,
+                format!("another CasaOS app also runs as Compose project {id}"),
+            );
+            continue;
+        }
         if options.in_place && folder_name != id {
             plan.skip(
                 &folder_name,
@@ -119,15 +138,20 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
             );
             continue;
         }
-        if !options.in_place && taken(&id) {
-            plan.skip(&id, "Hearth already has an app by that name");
-            continue;
-        }
         let target_dir = if options.in_place {
             folder.clone()
         } else {
             options.stacks.join(&id)
         };
+        // A copy left by an earlier --apply is this same app: adopt it again,
+        // so a failed `compose up` can be retried.
+        let copied = !options.in_place
+            && std::fs::read_to_string(target_dir.join(apps::COMPOSE_NAMES[0])).ok()
+                == Some(text.clone());
+        if taken(&id) && !copied {
+            plan.skip(&id, "Hearth already has an app by that name");
+            continue;
+        }
         let host = preflight::Host {
             stack: target_dir.clone(),
             data_root: options.data_root.clone(),
@@ -135,18 +159,19 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
             kiri: false,
             taken: Vec::new(),
         };
-        // A folder next to CasaOS's file would be a new, empty one beside
-        // the copy.
+        // A relative path resolves somewhere else beside the copy: a new,
+        // empty folder, or a different one.
         if !options.in_place {
-            let relative = preflight::bind_sources(&text, &host)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|source| source.starts_with(&target_dir));
-            if let Some(relative) = relative {
-                let shown = relative.strip_prefix(&target_dir).unwrap_or(&relative);
+            let here = preflight::Host {
+                stack: folder.clone(),
+                ..host.clone()
+            };
+            let theirs = preflight::bind_sources(&text, &here).unwrap_or_default();
+            let ours = preflight::bind_sources(&text, &host).unwrap_or_default();
+            if let Some((moved, _)) = theirs.iter().zip(&ours).find(|(a, b)| a != b) {
                 plan.skip(
                     &id,
-                    format!("it keeps data in ./{}, next to CasaOS's file; a copy would start empty. Import with --adopt-in-place", shown.display()),
+                    format!("it keeps data at {}, relative to CasaOS's file; a copy would use another folder. Import with --adopt-in-place", moved.display()),
                 );
                 continue;
             }
@@ -193,13 +218,12 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
     }
     for url in store_urls(&options.conf) {
         match sources::parse_location(&url) {
-            Ok((_, location)) => {
+            Ok((_, location)) if !plan.stores.contains(&location) => {
                 plan.lines.push(format!("store  {location}"));
                 plan.stores.push(location);
             }
-            Err(reason) => plan
-                .lines
-                .push(format!("store  {url} is not added: {reason}")),
+            Ok(_) => {}
+            Err(reason) => plan.skip(&format!("store {url}"), reason),
         }
     }
     plan
@@ -238,9 +262,7 @@ pub async fn apply(
         });
     }
     for app in &plan.apps {
-        let done = prepare(app, options)
-            .map(|()| crate::db::Store::set_app_engine(db, &app.id, Some(label)));
-        if let Err(reason) = done {
+        if let Err(reason) = prepare(app, options) {
             failed += 1;
             lines.push(format!("fail   {}: {reason}", app.id));
             continue;
@@ -255,12 +277,17 @@ pub async fn apply(
                 &file,
                 "up",
                 "--detach",
+                // Adopt what runs; never recreate it because a value differs.
+                "--no-recreate",
             ],
             app.target.parent(),
         );
         up.envs(crate::compose_vars(&app.id, options.owner));
         match up.output().await {
-            Ok(out) if out.status.success() => lines.push(format!("ok     {}", app.id)),
+            Ok(out) if out.status.success() => {
+                crate::db::Store::set_app_engine(db, &app.id, Some(label));
+                lines.push(format!("ok     {}", app.id));
+            }
             Ok(out) => {
                 failed += 1;
                 let reason = String::from_utf8_lossy(&out.stderr);
@@ -297,19 +324,22 @@ fn prepare(app: &Adopted, options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The Compose project name a file runs as: its `name:`, else its folder,
+/// The Compose project name a file runs as: its `name:` as written (Compose
+/// refuses an invalid one rather than fixing it), else its folder,
 /// normalised the way Compose does (lower case, only letters, digits, `-`
 /// and `_`).
 fn project_name(text: &str, folder: &str) -> String {
     let named = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
         .ok()
         .and_then(|doc| doc.get("name")?.as_str().map(str::to_owned));
-    named
-        .unwrap_or_else(|| folder.to_owned())
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
+    match named {
+        Some(name) => name,
+        None => folder
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect(),
+    }
 }
 
 /// The `appstore = URL` lines of CasaOS's `app-management.conf`.
@@ -423,10 +453,11 @@ mod tests {
             "{report}"
         );
         assert!(
-            report.contains("skip   relative: it keeps data in ./data"),
+            report.contains("skip   relative: it keeps data at")
+                && report.contains("apps/relative/data"),
             "{report}"
         );
-        assert_eq!(plan.skipped, 3, "{report}");
+        assert_eq!(plan.skipped, 4, "{report}");
         // A missing AppData folder is planned, not made.
         let config = dir.0.join("DATA/AppData/jellyfin/config");
         assert_eq!(
@@ -438,7 +469,7 @@ mod tests {
         // Stores: the https zip is kept, the plain-http one is reported.
         assert_eq!(plan.stores, vec!["https://example.com/store/main.zip"]);
         assert!(
-            report.contains("http://example.com/insecure.zip is not added"),
+            report.contains("skip   store http://example.com/insecure.zip"),
             "{report}"
         );
     }
@@ -518,7 +549,7 @@ mod tests {
     fn project_names_follow_compose() {
         assert_eq!(
             project_name("name: Jelly.Fin\nservices: {}\n", "x"),
-            "jellyfin"
+            "Jelly.Fin"
         );
         assert_eq!(project_name("services: {}\n", "Big_Bear-1"), "big_bear-1");
     }
