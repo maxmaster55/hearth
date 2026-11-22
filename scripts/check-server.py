@@ -716,7 +716,7 @@ def store_updates(hearthd):
             ws.send({"type": "update", "id": "tiny"})
             error = ws.of("error")
             check("an edited file is not overwritten by the store's",
-                  error and "changed after it was installed" in error["text"] and open(installed).read() == edited, error)
+                  error and "not the store's file as installed" in error["text"] and open(installed).read() == edited, error)
             ws.sock.close()
 
 

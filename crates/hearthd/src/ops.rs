@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hearth_proto::{App, ClientMsg, Level, PowerAction, ServerMsg};
 use tokio::process::Command;
 
-use crate::db::Store;
+use crate::db::{Installed, Store};
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
@@ -87,7 +87,11 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         }
         ClientMsg::Update { id } => {
             let app = find(shared, &id)?;
-            update(shared, &app)?;
+            // A store update reads every store and writes a file.
+            let shared = shared.clone();
+            tokio::task::spawn_blocking(move || update(&shared, &app))
+                .await
+                .map_err(|e| e.to_string())??;
             Ok(Vec::new())
         }
         ClientMsg::UpdateAll => {
@@ -99,10 +103,21 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 .filter(|a| a.update)
                 .cloned()
                 .collect();
+            let results = {
+                let shared = shared.clone();
+                tokio::task::spawn_blocking(move || {
+                    waiting
+                        .iter()
+                        .map(|app| update(&shared, app))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            };
             let mut started = 0;
             let mut skipped = Vec::new();
-            for app in &waiting {
-                match update(shared, app) {
+            for result in results {
+                match result {
                     Ok(()) => started += 1,
                     Err(reason) => skipped.push(reason),
                 }
@@ -192,7 +207,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         }
         ClientMsg::InstallCustom { name, text } => {
             let (id, text) = custom(shared, &name, &text)?;
-            install_file(shared, id, text)
+            install_file(shared, id, text, None)
         }
         ClientMsg::CloneApp { id, name } => {
             let text = std::fs::read_to_string(managed_file(shared, &id)?)
@@ -397,22 +412,24 @@ async fn set_app(shared: &Arc<Shared>, id: &str, running: bool) -> Reply {
     refreshed(shared).await
 }
 
-/// Pulls newer images for a Compose app and recreates what changed.
+/// Pulls newer images for a Compose app and recreates what changed. An app
+/// whose store has a new file takes that file first.
 fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     let file = apps::compose_path(&app.id, &shared.containers.read().unwrap(), &shared.config.stacks).ok_or_else(|| {
         format!("{} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.", app.name)
     })?;
-    let from_store = shared.store_updates.read().unwrap().contains(&app.id);
-    if from_store {
-        // Busy now means busy later too; refuse before the file changes.
-        drop(shared.jobs.claim(&app.id)?);
-        take_store_file(shared, app, &file)?;
-    }
+    let taken = if shared.store_updates.read().unwrap().contains(&app.id) {
+        // Held while the file changes, so no other job runs on the app.
+        let _busy = shared.jobs.claim(&app.id)?;
+        Some(take_store_file(shared, app, &file)?)
+    } else {
+        None
+    };
     let steps = vec![
         shared.compose(&app.id, &file, &["pull"]),
         shared.compose(&app.id, &file, &["up", "--detach", "--remove-orphans"]),
     ];
-    let name = app.name.clone();
+    let (name, id) = (app.name.clone(), app.id.clone());
     let images: Vec<String> = app.containers.iter().map(|c| c.image.clone()).collect();
     spawn_job(
         shared,
@@ -420,37 +437,60 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
         format!("Updating {}", app.name),
         steps,
         move |shared, ok| {
-            if ok {
-                let mut updatable = shared.updatable.write().unwrap();
-                for image in &images {
-                    updatable.remove(image);
-                }
-                let how = if from_store {
-                    " to its store's new compose file"
-                } else {
-                    ""
-                };
-                shared.emit(Some(&name), format!("{name} updated{how}"));
-            } else {
+            if !ok {
+                // The store's file stays written; a retry finds it already
+                // in place and takes it as is.
                 shared.emit(Some(&name), format!("Updating {name} failed"));
+                return;
             }
+            let mut updatable = shared.updatable.write().unwrap();
+            for image in &images {
+                updatable.remove(image);
+            }
+            let how = match taken {
+                Some(installed) => {
+                    shared.db.set_installed_file(&id, Some(&installed));
+                    shared.store_updates.write().unwrap().remove(&id);
+                    " to its store's new compose file"
+                }
+                None => "",
+            };
+            shared.emit(Some(&name), format!("{name} updated{how}"));
         },
     )
 }
 
 /// Writes the store's newer compose file over a managed app's, the way an
-/// edit is saved, unless the admin changed the file since Hearth wrote it.
-fn take_store_file(shared: &Arc<Shared>, app: &App, file: &Path) -> Result<(), String> {
-    let new = store::entry(&shared.catalogs(), &app.id)
-        .map(|entry| entry.text)
+/// edit is saved. Only a file that is still the store's own, as installed,
+/// is replaced: an admin's edit, at install or later, is never overwritten,
+/// since Hearth does not merge YAML. Returns what to record once the app is
+/// up on the new file.
+fn take_store_file(shared: &Arc<Shared>, app: &App, file: &Path) -> Result<Installed, String> {
+    let entry = store::entry(&shared.catalogs(), &app.id)
         .ok_or_else(|| format!("{} is no longer in any store.", app.name))?;
+    let new = entry.text;
     let current = std::fs::read_to_string(file)
         .map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
-    if shared.db.installed_file(&app.id).as_deref() != Some(current.as_str()) {
+    let installed = Installed {
+        text: new.clone(),
+        store: Some(new.clone()),
+    };
+    // Already the new file: an admin copied it, or a failed update wrote it.
+    if current == new {
+        return Ok(installed);
+    }
+    let record = shared.db.installed_file(&app.id);
+    let unchanged = record
+        .as_ref()
+        .is_some_and(|r| r.text == current && r.store.as_deref() == Some(current.as_str()));
+    if !unchanged {
         return Err(format!(
-            "{}'s compose file was changed after it was installed, so Hearth does not write the store's new file over it. Open the file to compare it with the store's, or remove the app and install it again.",
+            "{}'s compose file is not the store's file as installed (it was changed at install or since), so Hearth does not write the store's new file over it. Open the file to compare it with the store's, or remove the app and install it again.",
             app.name
         ));
+    }
+    if let Some(reason) = entry.meta.unavailable_reason() {
+        return Err(reason);
     }
     store::check_compose(&new)?;
     fits_engine(shared, &app.id, &new)?;
@@ -458,15 +498,14 @@ fn take_store_file(shared: &Arc<Shared>, app: &App, file: &Path) -> Result<(), S
     let plan = preflight::check(&new, &host(shared, &app.id, dir, shared.side_for(&app.id)))?;
     make_folders(&plan)?;
     write_compose(file, &new)?;
-    shared.db.set_installed_file(&app.id, Some(&new));
-    shared.store_updates.write().unwrap().remove(&app.id);
-    Ok(())
+    Ok(installed)
 }
 
-/// Finds the managed apps whose store now has a different compose file
-/// than the one Hearth installed, and tells the admin about new ones. An
-/// app installed before Hearth kept the installed file takes the store's
-/// current file as its baseline when the two still match.
+/// Finds the managed apps whose store file changed since Hearth installed
+/// them, and tells the admin about new ones. An app installed before
+/// Hearth kept a record takes the store's current file as its baseline
+/// when its file still matches it; one that does not is left alone, since
+/// there is no telling which side changed.
 pub fn note_store_updates(shared: &Arc<Shared>) {
     let files = store::files(&shared.catalogs());
     let managed: Vec<String> = shared
@@ -482,18 +521,23 @@ pub fn note_store_updates(shared: &Arc<Shared>) {
         let Some(store_text) = files.get(&id) else {
             continue;
         };
-        let installed = match shared.db.installed_file(&id) {
-            Some(text) => text,
+        let record = match shared.db.installed_file(&id) {
+            Some(record) => record,
             None => {
                 let current = apps::compose_file(&shared.config.stacks.join(&id))
                     .and_then(|file| std::fs::read_to_string(file).ok());
                 if current.as_deref() == Some(store_text.as_str()) {
-                    shared.db.set_installed_file(&id, Some(store_text));
+                    let baseline = Installed {
+                        text: store_text.clone(),
+                        store: Some(store_text.clone()),
+                    };
+                    shared.db.set_installed_file(&id, Some(&baseline));
                 }
                 continue;
             }
         };
-        if &installed != store_text {
+        // Only an app that came from a store follows it.
+        if record.store.as_ref().is_some_and(|was| was != store_text) {
             found.insert(id);
         }
     }
@@ -551,10 +595,13 @@ pub async fn check_updates(shared: &Arc<Shared>) {
             Ok(_) => {}
             // Without the plugin no image can be checked: say so once.
             Err(e) if docker::missing_buildx(&e) => {
-                shared.emit(
-                    None,
-                    "Hearth cannot check images for updates: the docker CLI has no buildx plugin. Install docker-buildx (Kiri's full package includes it).",
-                );
+                use std::sync::atomic::Ordering;
+                if !shared.buildx_reported.swap(true, Ordering::Relaxed) {
+                    shared.emit(
+                        None,
+                        "Hearth cannot check images for updates: the docker CLI has no buildx plugin. Install docker-buildx (Kiri's full package includes it).",
+                    );
+                }
                 break;
             }
             Err(_) => {}
@@ -610,7 +657,7 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     if let Some(reason) = found.meta.unavailable_reason() {
         return Err(reason);
     }
-    install_file(shared, id, compose)
+    install_file(shared, id, compose, Some(found.text))
 }
 
 /// A compose file to show before installing it as app `id`.
@@ -673,7 +720,8 @@ fn custom(shared: &Shared, name: &str, text: &str) -> Result<(String, String), S
 
 /// Installs compose text as app `id`: the phase 3 checks, then the file
 /// exactly as confirmed, then `compose up`.
-fn install_file(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
+/// `store` is the store's file the app came from, if it came from one.
+fn install_file(shared: &Arc<Shared>, id: String, compose: String, store: Option<String>) -> Reply {
     let dir = shared.config.stacks.join(&id);
     store::check_compose(&compose)?;
     // The file as confirmed decides the engine, not the catalog's copy.
@@ -689,7 +737,13 @@ fn install_file(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
         .map_err(|e| format!("Cannot write {}: {e}", file.display()))?;
     // What the store's later files are compared against, and what tells an
     // admin's edit apart from the file as installed.
-    shared.db.set_installed_file(&id, Some(&compose));
+    shared.db.set_installed_file(
+        &id,
+        Some(&Installed {
+            text: compose.clone(),
+            store,
+        }),
+    );
     // Recorded before anything starts, so every later command for this app,
     // including a retry after a failed install, goes to the same engine.
     shared
@@ -853,6 +907,7 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
             shared.db.set_pin(&app_id, false);
             shared.db.set_app_engine(&app_id, None);
             shared.db.set_installed_file(&app_id, None);
+            shared.store_updates.write().unwrap().remove(&app_id);
             match (deleted, delete_data) {
                 (Ok(()), true) => {
                     shared.emit(Some(&title), format!("{title} and its data were removed"))

@@ -89,6 +89,8 @@ pub struct Shared {
     pub updatable: RwLock<HashSet<String>>,
     /// Managed apps whose store now offers a different compose file.
     pub store_updates: RwLock<HashSet<String>>,
+    /// The missing buildx plugin was reported; it is said once.
+    pub buildx_reported: std::sync::atomic::AtomicBool,
     pub health: RwLock<HashMap<String, DiskHealth>>,
 }
 
@@ -555,6 +557,7 @@ async fn main() {
         usage: RwLock::default(),
         updatable: RwLock::default(),
         store_updates: RwLock::default(),
+        buildx_reported: Default::default(),
         health: RwLock::default(),
     });
 
