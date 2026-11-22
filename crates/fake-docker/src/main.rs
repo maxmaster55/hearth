@@ -648,6 +648,7 @@ fn compose(args: &[String], state: &mut State) {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let sick = image.contains("unhealthy");
                 let labels = BTreeMap::from([
                     ("com.docker.compose.project".to_owned(), project.to_owned()),
                     ("com.docker.compose.service".to_owned(), name.clone()),
@@ -668,6 +669,11 @@ fn compose(args: &[String], state: &mut State) {
                     env,
                 });
                 println!(" Container {container}  Started");
+                // `up --wait` gives up on a container whose health check fails.
+                if sick && args.iter().any(|a| a == "--wait") {
+                    save(state);
+                    fail(&format!("container {container} is unhealthy"));
+                }
             }
         }
         "down" => {

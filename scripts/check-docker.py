@@ -139,7 +139,9 @@ x-casaos:
 """
 
 
-def host_compose(app_id):
+def host_compose(app_id, data_root):
+    # The bind is the official store's shape: `/DATA/AppData/$AppID/...`,
+    # here under a data root of the check's own.
     return f"""name: {app_id}
 services:
   web:
@@ -147,6 +149,8 @@ services:
     command: ["sh", "-c", "echo hearth-host-ready; sleep 3600"]
     network_mode: host
     restart: unless-stopped
+    volumes:
+      - {data_root}/AppData/$AppID/config:/config
 
 x-casaos:
   title:
@@ -157,9 +161,9 @@ x-casaos:
 """
 
 
-def write_catalog(root, app_id, host_id, port):
+def write_catalog(root, app_id, host_id, port, data_root):
     files = {}
-    for folder, text in ((app_id, bridge_compose(app_id, port)), (host_id, host_compose(host_id))):
+    for folder, text in ((app_id, bridge_compose(app_id, port)), (host_id, host_compose(host_id, data_root))):
         dest = os.path.join(root, "Apps", folder)
         os.makedirs(dest)
         path = os.path.join(dest, "docker-compose.yml")
@@ -316,7 +320,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         catalog = os.path.join(tmp, "catalog")
         data = os.path.join(tmp, "data")
-        files = write_catalog(catalog, app_id, host_id, published)
+        data_root = os.path.join(tmp, "DATA")
+        os.makedirs(data_root)
+        files = write_catalog(catalog, app_id, host_id, published, data_root)
         log_path = os.path.join(tmp, "hearthd.log")
         procs = []
         log = open(log_path, "w")
@@ -363,6 +369,7 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
         args.hearthd, "--bind", f"127.0.0.1:{port}",
         "--web", os.path.join(ROOT, "web"),
         "--catalog", catalog, "--data", data, "--docker", docker,
+        "--data-root", os.path.join(os.path.dirname(data), "DATA"),
     ]
     server = subprocess.Popen(command, stderr=log, env=env)
     procs.append(server)
@@ -385,7 +392,7 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
     if ws.status != 101:
         return
     hello = ws.of("hello")
-    base.check("hello is a real engine, not demo mode", hello and hello["demo"] is False and hello["version"] == 3, hello)
+    base.check("hello is a real engine, not demo mode", hello and hello["demo"] is False and hello["version"] == 5, hello)
 
     ws.send({"type": "store"})
     store = ws.of("store")
@@ -472,6 +479,8 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
     host_apps = ws.apps(lambda found: found.get(host_id, {}).get("state") == "running", 40)
     host = host_apps[host_id] if host_apps else None
     base.check("the host-network app is running", host and host["managed"] and host["port"] is None, host)
+    host_data = os.path.join(os.path.dirname(data), "DATA", "AppData", host_id)
+    base.check("its bind folder under the data root was created", os.path.isdir(os.path.join(host_data, "config")), host_data)
     if host and host["containers"]:
         ws.send({"type": "watch", "id": host_id})
         host_detail = ws.of("app_detail", 15)
@@ -545,8 +554,10 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
     remove(ws, host_id, True)
     host_gone = ws.apps(lambda found: host_id not in found, 30)
     base.check(
-        "removing the host-network app deletes its folder",
-        host_gone is not None and not os.path.exists(os.path.join(data, "stacks", host_id)),
+        "removing the host-network app deletes its folder and its data-root folder",
+        host_gone is not None and not os.path.exists(os.path.join(data, "stacks", host_id))
+        and not os.path.exists(os.path.join(os.path.dirname(data), "DATA", "AppData", host_id))
+        and os.path.isdir(os.path.join(os.path.dirname(data), "DATA")),
     )
     ws.sock.close()
 
@@ -561,7 +572,7 @@ def install(ws, app_id, title):
     state, lines = ws.job(f"Installing {title}", 180)
     base.check(
         f"installing {title} runs compose up",
-        state == "done" and any("up --detach" in line for line in lines),
+        state == "done" and any("up --detach --wait" in line for line in lines),
         (state, lines[-4:]),
     )
 

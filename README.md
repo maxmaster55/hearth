@@ -138,6 +138,7 @@ light or dark setting.
 | `--web DIR` | `./web` | Folder with `index.html` and `pkg/` |
 | `--data DIR` | `~/.local/share/hearth` | Database, stacks and backups |
 | `--stacks DIR` | `DATA/stacks` | One sub-folder with a compose file per app |
+| `--data-root DIR` | `/DATA` if it exists, else `DATA/DATA` | Where app data lives. Missing bind sources below it are created at install; anything else missing is refused |
 | `--catalog DIR` | `./catalog` | Bundled app catalog, always the first store |
 | `--docker PATH` | `docker` | Docker executable |
 | `--docker-host URI` | the CLI's own | Engine socket, set as `DOCKER_HOST`; `unix:///run/kiri/docker.sock` is Kiri |
