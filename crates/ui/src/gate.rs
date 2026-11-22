@@ -165,7 +165,8 @@ pub fn submit() {
         return refuse("Use at least 8 characters.");
     }
     let name = name_field()
-        .map(|n| n.value().trim().to_owned())
+        // Names are lowercase; a phone may have capitalised the first letter.
+        .map(|n| n.value().trim().to_lowercase())
         .unwrap_or_default();
     let (path, body) = if setup {
         (

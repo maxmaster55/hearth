@@ -151,6 +151,10 @@ pub fn share_people(group: &str, passwd: &str) -> Vec<String> {
 /// What an account Hearth creates carries in `/etc/passwd`'s comment
 /// field, so Hearth deletes only accounts it made.
 pub const ACCOUNT_MARK: &str = "Hearth account";
+/// The home and shell of an account Hearth creates. A person can change
+/// their own comment with `chfn`, but not their home, so all three mark it.
+pub const ACCOUNT_HOME: &str = "/nonexistent";
+pub const ACCOUNT_SHELL: &str = "/usr/sbin/nologin";
 
 /// A name a person can have: in Hearth, in Samba and as a Unix account.
 pub fn account_name(name: &str) -> bool {
@@ -166,11 +170,11 @@ pub fn passwd_accounts(passwd: &str) -> (Vec<String>, Vec<String>) {
     let mut made = Vec::new();
     for line in passwd.lines() {
         let fields: Vec<&str> = line.split(':').collect();
-        if fields.len() < 5 || fields[0].is_empty() {
+        if fields.len() < 7 || fields[0].is_empty() {
             continue;
         }
         all.push(fields[0].to_owned());
-        if fields[4] == ACCOUNT_MARK {
+        if fields[4] == ACCOUNT_MARK && fields[5] == ACCOUNT_HOME && fields[6] == ACCOUNT_SHELL {
             made.push(fields[0].to_owned());
         }
     }
@@ -308,10 +312,10 @@ mod tests {
             assert!(!account_name(bad), "{bad:?}");
         }
         let passwd =
-            format!("{passwd}dana:x:1003:1003:{ACCOUNT_MARK}:/nonexistent:/usr/sbin/nologin\n");
+            format!("{passwd}dana:x:1003:1003:{ACCOUNT_MARK}:/nonexistent:/usr/sbin/nologin\nerin:x:1004:1004:{ACCOUNT_MARK}:/home/erin:/bin/sh\n");
         let (all, made) = passwd_accounts(&passwd);
         assert!(all.contains(&"root".to_owned()) && all.contains(&"dana".to_owned()));
-        assert_eq!(made, ["dana"]);
+        assert_eq!(made, ["dana"], "erin set the comment herself with chfn");
         for bad in ["", "global", "IPC$", " x", "a]\n[b", "x/y"] {
             assert!(!share_name(bad), "{bad:?}");
         }

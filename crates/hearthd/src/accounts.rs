@@ -41,12 +41,21 @@ impl People {
     /// person, with the sessions it had.
     pub fn new(db: Arc<Db>, mount: bool) -> People {
         if db.users().is_empty() {
-            if let Some(hash) = db.take_legacy_hash() {
-                db.put_user(FIRST, &hash);
-                db.claim_old_sessions(FIRST);
-            }
+            db.adopt_legacy_hash(FIRST);
         }
+        db.claim_old_sessions();
         People { db, mount }
+    }
+
+    /// The person a name means: an empty one means the only person.
+    fn resolve(&self, name: &str) -> Option<String> {
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+        match self.db.users().as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -55,67 +64,65 @@ fn samba_follows(mount: bool) -> bool {
     mount && find("smbd").is_some()
 }
 
-/// Makes `name`'s Samba account match a password just typed.
+/// Makes `name`'s Samba account match a password just typed. An account
+/// made here is taken away again when its password cannot be set.
 async fn samba_account(db: &Db, name: &str, password: &str) -> Result<(), String> {
+    let existed = shares::people().iter().any(|p| p == name);
     ask(json!({ "op": "add_person", "username": name }))
         .await
         .map_err(|e| format!("Samba's account for {name} could not be made: {e}"))?;
-    shares::set_samba_password(db, name, password).await
+    let set = shares::set_samba_password(db, name, password).await;
+    if set.is_err() && !existed {
+        let _ = ask(json!({ "op": "remove_person", "username": name })).await;
+    }
+    set
 }
 
 impl Accounts for People {
+    fn named(&self) -> bool {
+        true
+    }
+
     fn has_any(&self) -> bool {
         !self.db.users().is_empty()
     }
 
     fn find(&self, name: &str) -> Option<(String, String)> {
-        let name = if name.is_empty() {
-            // Without a name, only when there is one person to mean.
-            match self.db.users().as_slice() {
-                [only] => only.clone(),
-                _ => return None,
-            }
-        } else {
-            name.to_owned()
-        };
+        let name = self.resolve(name)?;
         self.db.user_hash(&name).map(|hash| (name, hash))
     }
 
-    fn store(&self, name: &str, hash: &str) -> Result<String, String> {
-        let name = if name.is_empty() {
-            match self.db.users().as_slice() {
-                [] => FIRST.to_owned(),
-                [only] => only.clone(),
-                _ => return Err("give a name".into()),
-            }
-        } else {
-            name.to_owned()
-        };
-        if !places::account_name(&name) {
+    fn create(&self, name: &str, hash: &str) -> Result<String, String> {
+        let name = if name.is_empty() { FIRST } else { name };
+        if !places::account_name(name) {
             return Err(format!(
                 "{name:?} is not a name Hearth takes: up to 31 lowercase letters, digits, - and _, starting with a letter"
             ));
         }
-        if self.db.put_user(&name, hash) {
-            Ok(name)
+        if self.db.add_user(name, hash) {
+            Ok(name.to_owned())
         } else {
-            Err("the database could not be written".into())
+            Err(format!("{name} has an account already, or the database could not be written"))
         }
+    }
+
+    fn replace(&self, name: &str, hash: &str) -> bool {
+        self.db.set_user_hash(name, hash)
     }
 
     fn forget(&self, name: &str) {
         self.db.remove_user(name);
     }
 
-    fn bind_session(&self, token_hash: &str, name: &str) {
-        self.db.bind_session(token_hash, name);
+    fn bind_session(&self, token_hash: &str, name: &str) -> bool {
+        self.db.bind_session(token_hash, name)
     }
 
     fn session_account(&self, token_hash: &str) -> Option<String> {
         self.db.session_user(token_hash)
     }
 
-    fn end_other_sessions(&self, _db: &Db, keep: &str, name: &str) {
+    fn end_other_sessions(&self, keep: &str, name: &str) {
         self.db.drop_user_sessions_except(name, keep);
     }
 
@@ -159,9 +166,9 @@ pub async fn add(shared: &Arc<Shared>, name: String, password: String) -> Reply 
     let hash = tokio::task::spawn_blocking(move || hash_password(&typed))
         .await
         .map_err(|_| "The server was interrupted.".to_owned())??;
-    if !shared.db.put_user(&name, &hash) {
+    if !shared.db.add_user(&name, &hash) {
         return Err(format!(
-            "{name} was not added: the database could not be written."
+            "{name} was not added: they can log in already, or the database could not be written."
         ));
     }
     if samba_follows(shared.config.caps.mount) {
@@ -230,13 +237,16 @@ mod tests {
         let db = Arc::new(Db::in_memory(MIGRATIONS));
         let people = People::new(db.clone(), false);
         assert!(!people.has_any());
-        assert_eq!(people.store("", "h1").as_deref(), Ok("admin"));
-        assert_eq!(people.store("bob", "h2").as_deref(), Ok("bob"));
+        assert_eq!(people.create("", "h1").as_deref(), Ok("admin"));
+        assert_eq!(people.find("").map(|(n, _)| n).as_deref(), Some("admin"));
+        assert_eq!(people.create("bob", "h2").as_deref(), Ok("bob"));
         assert!(people.find("").is_none(), "which one?");
-        assert!(people.store("", "h3").is_err());
-        assert!(people.store("Bob Smith", "h3").is_err());
+        assert!(people.create("bob", "h3").is_err(), "taken");
+        assert!(people.create("Bob Smith", "h3").is_err());
         assert_eq!(people.find("bob").map(|(_, h)| h).as_deref(), Some("h2"));
         people.forget("bob");
+        assert!(!people.replace("bob", "h4"), "a removed person stays removed");
+        assert!(people.find("bob").is_none());
         assert_eq!(people.find("").map(|(n, _)| n).as_deref(), Some("admin"));
     }
 }

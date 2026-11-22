@@ -1216,6 +1216,12 @@ def accounts(hearthd):
             listed = ws.wait(lambda m: m["type"] in ("accounts", "error"))
             check("removing a person takes their Samba account away", listed and listed.get("names") == ["admin"]
                   and seen == [{"op": "remove_person", "username": "bob"}], (listed, seen))
+            # A quiet page is cut off too: it never hears of its own removal.
+            try:
+                heard = bob.wait(lambda m: m["type"] == "event" and "no longer" in m["text"], 2)
+            except Exception:
+                heard = None
+            check("a removed person's open page hears nothing more", heard is None, heard)
             bob.send({"type": "accounts"})
             try:
                 answered = bob.of("accounts", 3)
@@ -1348,6 +1354,12 @@ def run(port, tmp, files):
           and detail["containers"][1]["ports"] == [{"host": 2283, "container": 2283, "proto": "tcp"}], detail)
     check("secrets in the environment are masked", env.get("POSTGRES_PASSWORD") == "••••••••" and env.get("TZ") == "Etc/UTC", env)
     first = ws.of("log")
+    # The backlog can arrive in more than one message, as docker writes it.
+    while first and len(first["lines"]) <= 10:
+        more = ws.of("log", 1.0)
+        if more is None:
+            break
+        first["lines"] += more["lines"]
     check("its recent logs arrive, labelled per container", first and first["id"] == "immich" and len(first["lines"]) > 10
           and all(l.startswith(("immich-server-1 | ", "immich-database-1 | ")) for l in first["lines"]), first and first["lines"][:1])
     more = ws.of("log", 6)

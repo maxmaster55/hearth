@@ -389,7 +389,7 @@ PROBE = r"""
     $("#gate-password").value = "not the password";
     $("#gate-form").requestSubmit();
     const nudges = await sample(1500, () => num($("#gate-form").style.translate, /([-\d.]+)px/));
-    await rep("a wrong password is refused and the card flinches", gateVisible() && /not right/.test($("#gate-error").textContent) && Math.max(...nudges) > 2 && Math.abs(nudges[nudges.length - 1]) < 0.3, `${$("#gate-error").textContent} peak ${Math.max(...nudges).toFixed(1)}px`);
+    await rep("a wrong password is refused and the card flinches", gateVisible() && /do not match/.test($("#gate-error").textContent) && Math.max(...nudges) > 2 && Math.abs(nudges[nudges.length - 1]) < 0.3, `${$("#gate-error").textContent} peak ${Math.max(...nudges).toFixed(1)}px`);
     await submit("correct horse battery");
     await wait(1500);
     await rep("the right password logs back in with live data", !gateVisible() && $$("#grid .tile").length === 8 && parseFloat($("#mem-num").textContent) > 0);

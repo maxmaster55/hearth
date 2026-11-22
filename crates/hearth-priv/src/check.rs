@@ -85,8 +85,8 @@ pub enum Request {
     AddPerson {
         username: String,
     },
-    /// Takes a person's Samba password away, and deletes their account if
-    /// Hearth made it.
+    /// Takes a person's Samba password and account away, when Hearth made
+    /// the account. Anyone else's account, and its Samba password, stay.
     RemovePerson {
         username: String,
     },
@@ -1010,9 +1010,9 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                         vec![
                             "--no-create-home",
                             "--home-dir",
-                            "/nonexistent",
+                            places::ACCOUNT_HOME,
                             "--shell",
-                            "/usr/sbin/nologin",
+                            places::ACCOUNT_SHELL,
                             "--comment",
                             places::ACCOUNT_MARK,
                             "--groups",
@@ -1029,10 +1029,10 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
         Request::RemovePerson { username: name } => {
             person(machine, &name)?;
             let mut steps = Vec::new();
-            if machine.samba_users.contains(&name) {
-                steps.push(run(Program::Smbpasswd, vec!["-x", &name]));
-            }
             if machine.made.contains(&name) {
+                if machine.samba_users.contains(&name) {
+                    steps.push(run(Program::Smbpasswd, vec!["-x", &name]));
+                }
                 steps.push(run(Program::Userdel, vec!["--", &name]));
             }
             steps
@@ -1085,12 +1085,12 @@ mod tests {
             own_units: vec!["mnt-hearth-pool.mount".into()],
             foreign_units: vec!["mnt-admin.mount".into()],
             pools: vec![("mnt-hearth-pool.mount".into(), vec!["/tmp/pooled".into()])],
-            users: vec!["alex".into()],
+            users: vec!["alex".into(), "kim".into()],
             root_only: |path| !path.starts_with("/tmp/open"),
             usb_tools: true,
-            accounts: vec!["root".into(), "alex".into(), "bin".into()],
+            accounts: vec!["root".into(), "alex".into(), "bin".into(), "kim".into()],
             made: vec!["alex".into()],
-            samba_users: vec!["alex".into()],
+            samba_users: vec!["alex".into(), "kim".into()],
         }
     }
 
@@ -1448,6 +1448,11 @@ mod tests {
         let steps = ask(json!({ "op": "remove_person", "username": "alex" })).unwrap();
         let described: Vec<String> = steps.iter().map(Step::describe).collect();
         assert_eq!(described, ["run smbpasswd -x alex", "run userdel -- alex"]);
+        // kim's account was there before Hearth: it and its Samba
+        // password stay.
+        assert!(ask(json!({ "op": "remove_person", "username": "kim" }))
+            .unwrap()
+            .is_empty());
         assert!(ask(json!({ "op": "remove_person", "username": "root" })).is_err());
         assert!(ask(json!({ "op": "remove_person", "username": "bin" })).is_err());
     }

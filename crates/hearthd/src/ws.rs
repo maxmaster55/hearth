@@ -35,6 +35,13 @@ async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
     socket.send(Message::Text(text.into())).await.is_ok()
 }
 
+/// Sends while the socket's session still holds. A person removed, logged
+/// out, or whose password changed elsewhere gets nothing more, and the
+/// socket closes; the page then finds no session and shows the login.
+async fn send_live(socket: &mut WebSocket, shared: &Shared, headers: &HeaderMap, msg: &ServerMsg) -> bool {
+    shared.auth.is_authed(headers) && send(socket, msg).await
+}
+
 /// The app a tab is following. Dropping it stops the log readers, which
 /// kills their `docker logs` processes.
 struct Watch {
@@ -146,7 +153,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                     return;
                 }
                 let msg = ServerMsg::Snapshot(snapshots.borrow_and_update().clone());
-                if !send(&mut socket, &msg).await {
+                if !send_live(&mut socket, &shared, &headers, &msg).await {
                     return;
                 }
                 // Keep the followed app's page current, and re-attach the
@@ -160,7 +167,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                         } else {
                             Some(Watch::start(&shared, current.id.clone()))
                         };
-                        if !send(&mut socket, &ServerMsg::AppDetail(detail.clone())).await {
+                        if !send_live(&mut socket, &shared, &headers, &ServerMsg::AppDetail(detail.clone())).await {
                             return;
                         }
                         match fresh {
@@ -172,7 +179,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
             }
             shared_msg = wire.recv() => match shared_msg {
                 Ok(msg) => {
-                    if !send(&mut socket, &msg).await {
+                    if !send_live(&mut socket, &shared, &headers, &msg).await {
                         return;
                     }
                 }
@@ -182,15 +189,13 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
             },
             lines = next_lines(&mut watch) => {
                 let id = watch.as_ref().map(|w| w.id.clone()).unwrap_or_default();
-                if !send(&mut socket, &ServerMsg::Log { id, lines }).await {
+                if !send_live(&mut socket, &shared, &headers, &ServerMsg::Log { id, lines }).await {
                     return;
                 }
             }
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) => {
-                    // A person removed, logged out or whose password
-                    // changed elsewhere loses the socket at once; the page
-                    // then finds no session and shows the login.
+                    // Nor does such a person's command run.
                     if !shared.auth.is_authed(&headers) {
                         return;
                     }
@@ -203,7 +208,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                         Err(e) => vec![ServerMsg::Error { text: format!("Unreadable command: {e}") }],
                     };
                     for reply in &replies {
-                        if !send(&mut socket, reply).await {
+                        if !send_live(&mut socket, &shared, &headers, reply).await {
                             return;
                         }
                     }

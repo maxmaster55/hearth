@@ -101,7 +101,7 @@ pub(crate) fn wire() {
 <label class="field">Password (8 characters or more)<input id="account-password" type="password" autocomplete="new-password" required></label>
 <p>They can do everything you can. Names are lowercase letters, digits, - and _.</p>"#;
         sheet::ask("Add a person", body, "Add", false, || {
-            let name = dom::input("account-name").value();
+            let name = dom::input("account-name").value().trim().to_lowercase();
             let password = dom::input("account-password").value();
             with(|ui| ui.request(ClientMsg::AddAccount { name, password }));
         });
