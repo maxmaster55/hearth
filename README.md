@@ -92,6 +92,8 @@ light or dark setting.
 | `--stacks DIR` | `DATA/stacks` | One sub-folder with a compose file per app |
 | `--catalog DIR` | `./catalog` | App catalog |
 | `--docker PATH` | `docker` | Docker executable |
+| `--docker-host URI` | the CLI's own | Engine socket, set as `DOCKER_HOST`; `unix:///run/kiri/docker.sock` is Kiri |
+| `--docker-fallback-host URI` | `unix:///var/run/docker.sock` | Docker Engine for files Kiri refuses; only used when the main engine is Kiri |
 | `--demo` | off | Simulate Docker with `fake-docker` |
 | `--allow-terminal` | off | Web terminal on the host and in containers |
 | `--files DIR` | off | File browser confined to `DIR` |
@@ -103,6 +105,14 @@ catalog folder name instead. When those differ, the store still shows that
 app as installed and will not install it again, so a second copy is not
 started. The existing folder stays where it is: renaming it would change
 the Compose project.
+
+With Kiri as the engine, the store checks each compose file against what
+Kiri refuses (a network driver other than bridge, a port that is not TCP or
+UDP, a mount type other than bind, volume or tmpfs, a volume driver other
+than local, a GPU). Such a file is installed on Docker Engine at
+`--docker-fallback-host` instead, and the store says so before you install;
+if Docker Engine is not answering there, it cannot be installed. An app stays
+on the engine it was installed on.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's

@@ -5,6 +5,12 @@
 //!
 //! An image whose name contains "fail" cannot be started, to show what a
 //! failed install looks like.
+//!
+//! `FAKE_DOCKER_ENGINE=kiri` answers as Kiri: `version` names Kiri and lists
+//! no containerd, and `compose up` refuses a GPU with Kiri's own wording.
+//! `hearthd --demo` runs a second copy as the fallback engine with
+//! `FAKE_DOCKER_ROLE=fallback`; that copy is always Docker Engine, and
+//! `FAKE_DOCKER_FALLBACK_DOWN=1` makes it the one that is not answering.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -88,7 +94,8 @@ fn load() -> State {
     match std::fs::read_to_string(state_path()) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => {
-            let state = seed();
+            // The fallback starts empty: it only runs what Kiri refused.
+            let state = if fallback() { State::default() } else { seed() };
             save(&state);
             state
         }
@@ -247,7 +254,7 @@ fn version_output(format: Option<&str>) -> Result<String, (i32, String)> {
     if trimmed == "{{json .}}" || trimmed == "{{ json . }}" {
         return Ok(serde_json::json!({
             "Client": {"Version": ENGINE_VERSION, "ApiVersion": reported_api()},
-            "Server": {"Version": ENGINE_VERSION, "ApiVersion": reported_api()},
+            "Server": server_version(),
         })
         .to_string());
     }
@@ -352,7 +359,7 @@ fn find<'a>(state: &'a mut State, reference: &str) -> &'a mut Container {
 
 fn main() {
     // A daemon that is not there fails every subcommand the same way.
-    if std::env::var("FAKE_DOCKER_DOWN").ok().as_deref() == Some("1") {
+    if env_is("FAKE_DOCKER_DOWN", "1") || (fallback() && env_is("FAKE_DOCKER_FALLBACK_DOWN", "1")) {
         fail("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?");
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -499,6 +506,55 @@ struct Service {
     ports: Vec<Value>,
     #[serde(default)]
     environment: Value,
+    #[serde(default)]
+    gpus: Value,
+    #[serde(default)]
+    deploy: Value,
+}
+
+impl Service {
+    /// `gpus:`, or a device reservation, which Kiri refuses.
+    fn device_request(&self) -> bool {
+        !self.gpus.is_null()
+            || self.deploy["resources"]["reservations"]["devices"]
+                .as_array()
+                .is_some_and(|devices| !devices.is_empty())
+    }
+}
+
+fn env_is(name: &str, value: &str) -> bool {
+    std::env::var(name).ok().as_deref() == Some(value)
+}
+
+/// Whether this copy is hearthd's fallback engine.
+fn fallback() -> bool {
+    env_is("FAKE_DOCKER_ROLE", "fallback")
+}
+
+/// Whether this fake answers as Kiri. The fallback never does.
+fn kiri() -> bool {
+    env_is("FAKE_DOCKER_ENGINE", "kiri") && !fallback()
+}
+
+/// The `Server` part of `docker version`, as each engine describes itself.
+fn server_version() -> Value {
+    if kiri() {
+        json!({
+            "Version": "0.2.1", "ApiVersion": reported_api(),
+            "Platform": {"Name": "Kiri"},
+            "Components": [{"Name": "kiri", "Version": "0.2.1"}],
+        })
+    } else {
+        json!({
+            "Version": ENGINE_VERSION, "ApiVersion": reported_api(),
+            "Platform": {"Name": "Docker Engine - Community"},
+            "Components": [
+                {"Name": "Engine", "Version": ENGINE_VERSION},
+                {"Name": "containerd", "Version": "1.7.22"},
+                {"Name": "runc", "Version": "1.1.14"},
+            ],
+        })
+    }
 }
 
 /// "8096:8096", "127.0.0.1:53:53/udp" or 8096 as (host, container).
@@ -552,6 +608,16 @@ fn compose(args: &[String], state: &mut State) {
             }
         }
         "up" => {
+            if kiri() {
+                if let Some(name) = parsed
+                    .services
+                    .iter()
+                    .find(|(_, s)| s.device_request())
+                    .map(|(n, _)| n)
+                {
+                    fail(&format!("Error response from daemon: Kiri does not support device requests yet (service {name})"));
+                }
+            }
             state.containers.retain(|c| !belongs(c));
             for (name, service) in &parsed.services {
                 let image = service.image.clone().unwrap_or_else(|| {

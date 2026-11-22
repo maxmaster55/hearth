@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -81,6 +81,9 @@ pub struct App {
     /// Path appended when opening the app, such as `/`. Empty means the port alone.
     #[serde(default)]
     pub index: String,
+    /// `kiri` or `docker`: the engine the app runs on.
+    #[serde(default)]
+    pub engine: String,
     pub containers: Vec<Container>,
     /// True for a Compose project.
     pub stack: bool,
@@ -257,6 +260,10 @@ pub struct StoreApp {
     /// Guidance shown before install. Empty when the file has none.
     #[serde(default)]
     pub tips: String,
+    /// Set when the main engine is Kiri and would refuse this file: why, and
+    /// that Docker Engine will run it instead. Empty otherwise.
+    #[serde(default)]
+    pub engine_note: String,
 }
 
 /// `http` or `https`, or nothing when `raw` is not one of those.

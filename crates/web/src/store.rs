@@ -76,8 +76,13 @@ impl Ui {
             } else if app.installed {
                 installed
             } else {
+                let note = if app.engine_note.is_empty() {
+                    String::new()
+                } else {
+                    format!("<p>{}</p>", dom::esc(&app.engine_note))
+                };
                 format!(
-                    r#"<button class="primary small" data-install="{}" type="button">Install</button>"#,
+                    r#"{note}<button class="primary small" data-install="{}" type="button">Install</button>"#,
                     dom::esc(&app.id)
                 )
             };
@@ -104,12 +109,13 @@ impl Ui {
                 let app = self.store.apps.iter().find(|a| a.id == id);
                 let name = app.map_or(id.as_str(), |a| a.name.as_str());
                 let about = app.map(|a| a.description.as_str()).unwrap_or_default();
-                let tips = app.map(|a| a.tips.as_str()).unwrap_or("");
-                let tips = if tips.is_empty() {
-                    String::new()
-                } else {
-                    format!("<p>{}</p>", dom::esc(tips))
-                };
+                // Tips from the file, then which engine will run it.
+                let tips: String = app
+                    .into_iter()
+                    .flat_map(|a| [a.tips.as_str(), a.engine_note.as_str()])
+                    .filter(|text| !text.is_empty())
+                    .map(|text| format!("<p>{}</p>", dom::esc(text)))
+                    .collect();
                 (
                     format!("Install {name}"),
                     format!("<p>{}</p>{tips}<p>This is the compose file that will be written. Change ports, folders or passwords here before installing.</p>", dom::esc(about)),

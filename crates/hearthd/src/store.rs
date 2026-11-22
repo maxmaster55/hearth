@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use hearth_proto::StoreApp;
 
 use crate::apps::{self, Meta};
+use crate::engine;
 
 /// The id an entry installs as when its compose file has no legal `name`:
 /// the folder name in Compose-project form.
@@ -98,11 +99,24 @@ fn published_id(entry: &Entry, installed: &[String]) -> String {
     entry.id.clone()
 }
 
-fn to_store_app(entry: Entry, installed: &[String]) -> StoreApp {
+fn to_store_app(entry: Entry, installed: &[String], engines: engine::State) -> StoreApp {
     let id = published_id(&entry, installed);
     let installed_here = installed.iter().any(|have| have == &id);
-    let Entry { meta, .. } = entry;
-    let unavailable = meta.unavailable_reason().unwrap_or_default();
+    let Entry { meta, text, .. } = entry;
+    // Which engine would run it. An app already installed stays where it is.
+    let (engine_note, refused) = match engines.place(&text) {
+        Ok(placement) => (placement.note.unwrap_or_default(), None),
+        Err(reason) => (String::new(), Some(reason)),
+    };
+    let unavailable = meta
+        .unavailable_reason()
+        .or(refused.filter(|_| !installed_here))
+        .unwrap_or_default();
+    let engine_note = if installed_here {
+        String::new()
+    } else {
+        engine_note
+    };
     let scheme = meta.scheme.clone().unwrap_or_else(|| "http".into());
     let index = meta.index.clone().unwrap_or_default();
     StoreApp {
@@ -120,6 +134,7 @@ fn to_store_app(entry: Entry, installed: &[String]) -> StoreApp {
         store_id: meta.store_id,
         unavailable,
         tips: meta.tips.unwrap_or_default(),
+        engine_note,
         id,
     }
 }
@@ -137,10 +152,10 @@ pub fn entry(catalog: &Path, id: &str) -> Option<CatalogEntry> {
         })
 }
 
-pub fn list(catalog: &Path, installed: &[String]) -> Vec<StoreApp> {
+pub fn list(catalog: &Path, installed: &[String], engines: engine::State) -> Vec<StoreApp> {
     let mut list: Vec<StoreApp> = entries(catalog)
         .into_iter()
-        .map(|entry| to_store_app(entry, installed))
+        .map(|entry| to_store_app(entry, installed, engines))
         .collect();
     list.sort_by_key(|a| a.name.to_lowercase());
     list
@@ -190,7 +205,7 @@ mod tests {
     #[test]
     fn the_bundled_catalog_is_well_formed() {
         let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog");
-        let list = list(&catalog, &["jellyfin".to_owned()]);
+        let list = list(&catalog, &["jellyfin".to_owned()], engine::State::default());
         assert!(list.len() >= 8, "only {} entries", list.len());
         for app in &list {
             let text = compose(&catalog, &app.id).unwrap();
@@ -253,7 +268,7 @@ mod tests {
         )
         .unwrap();
         let dir = scratch(&[("NotTheName", &sample)]);
-        let apps = list(dir.path(), &[]);
+        let apps = list(dir.path(), &[], engine::State::default());
         assert_eq!(apps.len(), 1);
         let app = &apps[0];
         assert_eq!(app.id, "syncthing");
@@ -278,10 +293,14 @@ mod tests {
     fn an_older_folder_install_is_the_same_app() {
         let text = "name: syncthing\nservices:\n  web:\n    image: example/s\nx-casaos:\n  title: Syncthing\n  port_map: \"1\"\n";
         let dir = scratch(&[("NotTheName", text)]);
-        let fresh = list(dir.path(), &[]);
+        let fresh = list(dir.path(), &[], engine::State::default());
         assert_eq!(fresh[0].id, "syncthing");
         assert!(!fresh[0].installed);
-        let kept = list(dir.path(), &["notthename".to_owned()]);
+        let kept = list(
+            dir.path(),
+            &["notthename".to_owned()],
+            engine::State::default(),
+        );
         assert_eq!(kept[0].id, "notthename");
         assert!(kept[0].installed);
         assert_eq!(kept[0].name, "Syncthing");
@@ -291,7 +310,7 @@ mod tests {
     fn an_illegal_compose_name_falls_back_to_the_folder() {
         let text = "name: Not Legal\nservices:\n  web:\n    image: example/app\nx-casaos:\n  title: Named\n  port_map: \"9\"\n";
         let dir = scratch(&[("My App", text)]);
-        let apps = list(dir.path(), &[]);
+        let apps = list(dir.path(), &[], engine::State::default());
         assert_eq!(apps[0].id, "my-app");
         assert_eq!(compose(dir.path(), "my-app").as_deref(), Some(text));
     }
@@ -301,7 +320,7 @@ mod tests {
         let a = "name: jellyfin\nservices:\n  web:\n    image: example/a\nx-casaos:\n  title: From A\n  port_map: \"1\"\n";
         let b = "name: jellyfin\nservices:\n  web:\n    image: example/b\nx-casaos:\n  title: From B\n  port_map: \"2\"\n";
         let dir = scratch(&[("B", b), ("A", a)]);
-        let apps = list(dir.path(), &[]);
+        let apps = list(dir.path(), &[], engine::State::default());
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "From A");
         assert_eq!(apps[0].port, Some(1));
@@ -315,10 +334,14 @@ mod tests {
             "name: otherarch\nservices:\n  web:\n    image: example/other\nx-casaos:\n  id: com.example.other\n  title: Other\n  tagline: Wrong machine.\n  port_map: \"9\"\n  architectures:\n    - {other}\n"
         );
         let dir = scratch(&[("Elsewhere", &text)]);
-        let hidden = list(dir.path(), &[]);
+        let hidden = list(dir.path(), &[], engine::State::default());
         assert_eq!(hidden.len(), 1);
         assert!(!hidden[0].installed);
-        let apps = list(dir.path(), &["otherarch".to_owned()]);
+        let apps = list(
+            dir.path(),
+            &["otherarch".to_owned()],
+            engine::State::default(),
+        );
         assert_eq!(apps.len(), 1);
         let app = &apps[0];
         assert!(app.installed);

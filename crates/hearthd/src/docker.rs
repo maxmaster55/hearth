@@ -14,6 +14,8 @@ use hearth_proto::{Mount, PortMap};
 use serde::Deserialize;
 use tokio::process::{Child, Command};
 
+use crate::engine::{self, Kind, Side};
+
 #[derive(Clone)]
 pub struct Docker {
     bin: PathBuf,
@@ -23,6 +25,8 @@ pub struct Docker {
     /// the last look failed, so the next call looks again: the same retry as
     /// a daemon that is not answering yet.
     ready: Arc<Mutex<Option<String>>>,
+    /// What answered, once it has. Kept for the life of the process, like `ready`.
+    kind: Arc<Mutex<Option<Kind>>>,
 }
 
 /// One container, as `docker inspect` describes it.
@@ -42,6 +46,8 @@ pub struct Inspected {
     pub mounts: Vec<Mount>,
     pub env: Vec<(String, String)>,
     pub networks: Vec<String>,
+    /// Which socket listed it. Set by the caller that asked.
+    pub side: Side,
 }
 
 impl Inspected {
@@ -66,7 +72,40 @@ impl Docker {
             bin,
             env,
             ready: Arc::new(Mutex::new(None)),
+            kind: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The same CLI pointed at another engine with `DOCKER_HOST`.
+    pub fn with_host(mut self, host: &str) -> Docker {
+        self.env.retain(|(key, _)| key != "DOCKER_HOST");
+        self.env.push(("DOCKER_HOST".into(), host.to_owned()));
+        self
+    }
+
+    /// The `DOCKER_HOST` this CLI is pointed at, if one is set.
+    pub fn host(&self) -> Option<String> {
+        self.env
+            .iter()
+            .find(|(key, _)| key == "DOCKER_HOST")
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var("DOCKER_HOST").ok())
+    }
+
+    /// Which engine answers, once one with a new enough API has.
+    pub async fn kind(&self) -> Option<Kind> {
+        if let Some(kind) = *self.kind.lock().unwrap() {
+            return Some(kind);
+        }
+        self.api_version().await.ok()?;
+        let text = self
+            .run(&["version", "--format", "{{json .}}"])
+            .await
+            .ok()?;
+        let answer: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+        let kind = engine::classify(&answer["Server"], self.host().as_deref());
+        *self.kind.lock().unwrap() = Some(kind);
+        Some(kind)
     }
 
     pub fn bin(&self) -> &Path {
@@ -416,6 +455,7 @@ fn convert(raw: RawContainer) -> Inspected {
             .collect(),
         env,
         networks,
+        side: Side::Main,
     }
 }
 
