@@ -34,6 +34,16 @@ pub const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE engines (app TEXT PRIMARY KEY, engine TEXT NOT NULL) WITHOUT ROWID;
 ",
+    "
+    CREATE TABLE sources (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        url_or_path TEXT NOT NULL,
+        etag TEXT,
+        fetched_at INTEGER,
+        error TEXT
+    );
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;

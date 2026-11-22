@@ -1,6 +1,7 @@
-//! The app catalog: a folder of compose files in the CasaOS app store
+//! The app catalog: folders of compose files in the CasaOS app store
 //! layout, `Apps/<Name>/docker-compose.yml`, each with an `x-casaos` block.
-//! Hearth ships a small one and `--catalog` can point at any other.
+//! Hearth ships a small one (`--catalog`); `sources.rs` adds more, and the
+//! store lists all of them as one.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -28,9 +29,21 @@ fn entry_id(folder: &str) -> Option<String> {
     apps::valid_id(&id).then_some(id)
 }
 
+/// One store on disk: a directory holding `Apps/`, and the name it is
+/// shown under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalog {
+    pub name: String,
+    pub root: PathBuf,
+}
+
 struct Entry {
     /// Compose `name` when it is a legal id, otherwise the folder id.
     id: String,
+    /// Every catalog that offers this id, the one installs use first.
+    sources: Vec<String>,
+    /// Listed in its first catalog's `recommend-list.json`.
+    recommended: bool,
     /// The folder id when an older Hearth would have installed under it
     /// and that name differs from `id`.
     legacy_id: Option<String>,
@@ -46,10 +59,60 @@ pub struct CatalogEntry {
     pub text: String,
 }
 
-fn entries(catalog: &Path) -> Vec<Entry> {
-    let Ok(folders) = std::fs::read_dir(catalog.join("Apps")) else {
+/// Every app in every catalog. The same install id in a later catalog adds
+/// that catalog's name to the first row instead of a second row.
+fn entries(catalogs: &[Catalog]) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for catalog in catalogs {
+        for entry in catalog_entries(catalog) {
+            match out.iter_mut().find(|have| have.id == entry.id) {
+                Some(have) => have.sources.push(catalog.name.clone()),
+                None => out.push(entry),
+            }
+        }
+    }
+    out
+}
+
+/// The app ids `recommend-list.json` names: `[{"appid": "..."}]`. The ids
+/// are compared without case with the install id and the folder id.
+fn recommended(root: &Path) -> HashSet<String> {
+    #[derive(serde::Deserialize)]
+    struct Pick {
+        appid: String,
+    }
+    std::fs::read_to_string(root.join("recommend-list.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<Pick>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pick| pick.appid.to_lowercase())
+        .collect()
+}
+
+/// The category names `category-list.json` spells:
+/// `[{"name": "Media", ...}]`. A file's own category is shown in that
+/// spelling when the two differ only by case.
+fn category_names(root: &Path) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Category {
+        name: String,
+    }
+    std::fs::read_to_string(root.join("category-list.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<Category>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|category| category.name)
+        .collect()
+}
+
+fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
+    let Ok(folders) = std::fs::read_dir(catalog.root.join("Apps")) else {
         return Vec::new();
     };
+    let picks = recommended(&catalog.root);
+    let categories = category_names(&catalog.root);
     let mut folders: Vec<(String, PathBuf)> = folders
         .flatten()
         .filter_map(|folder| {
@@ -74,11 +137,23 @@ fn entries(catalog: &Path) -> Vec<Entry> {
         if !seen.insert(id.clone()) {
             continue;
         }
+        let recommended = picks.contains(&id)
+            || folder_id
+                .as_ref()
+                .is_some_and(|folder| picks.contains(folder));
         let legacy_id = folder_id.filter(|folder| folder != &id);
+        let mut meta = Meta::parse(&text);
+        if let Some(category) = &meta.category {
+            if let Some(known) = categories.iter().find(|c| c.eq_ignore_ascii_case(category)) {
+                meta.category = Some(known.clone());
+            }
+        }
         out.push(Entry {
             id,
+            sources: vec![catalog.name.clone()],
+            recommended,
             legacy_id,
-            meta: Meta::parse(&text),
+            meta,
             text,
         });
     }
@@ -102,7 +177,13 @@ fn published_id(entry: &Entry, installed: &[String]) -> String {
 fn to_store_app(entry: Entry, installed: &[String], engines: engine::State) -> StoreApp {
     let id = published_id(&entry, installed);
     let installed_here = installed.iter().any(|have| have == &id);
-    let Entry { meta, text, .. } = entry;
+    let Entry {
+        meta,
+        text,
+        sources,
+        recommended,
+        ..
+    } = entry;
     // Which engine would run it. An app already installed stays where it is.
     let (engine_note, refused) = match engines.place(&text) {
         Ok(placement) => (placement.note.unwrap_or_default(), None),
@@ -135,13 +216,15 @@ fn to_store_app(entry: Entry, installed: &[String], engines: engine::State) -> S
         unavailable,
         tips: meta.tips.unwrap_or_default(),
         engine_note,
+        sources,
+        recommended,
         id,
     }
 }
 
 /// The catalog app whose install id or older folder id is `id`.
-pub fn entry(catalog: &Path, id: &str) -> Option<CatalogEntry> {
-    entries(catalog)
+pub fn entry(catalogs: &[Catalog], id: &str) -> Option<CatalogEntry> {
+    entries(catalogs)
         .into_iter()
         .find(|entry| entry.id == id || entry.legacy_id.as_deref() == Some(id))
         .map(|entry| CatalogEntry {
@@ -152,8 +235,8 @@ pub fn entry(catalog: &Path, id: &str) -> Option<CatalogEntry> {
         })
 }
 
-pub fn list(catalog: &Path, installed: &[String], engines: engine::State) -> Vec<StoreApp> {
-    let mut list: Vec<StoreApp> = entries(catalog)
+pub fn list(catalogs: &[Catalog], installed: &[String], engines: engine::State) -> Vec<StoreApp> {
+    let mut list: Vec<StoreApp> = entries(catalogs)
         .into_iter()
         .map(|entry| to_store_app(entry, installed, engines))
         .collect();
@@ -162,8 +245,8 @@ pub fn list(catalog: &Path, installed: &[String], engines: engine::State) -> Vec
 }
 
 /// The compose text of one catalog entry.
-pub fn compose(catalog: &Path, id: &str) -> Option<String> {
-    entry(catalog, id).map(|found| found.text)
+pub fn compose(catalogs: &[Catalog], id: &str) -> Option<String> {
+    entry(catalogs, id).map(|found| found.text)
 }
 
 /// Checks that `text` is a compose file with at least one service, and
@@ -180,6 +263,14 @@ pub fn check_compose(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One catalog, under a fixed name.
+    fn one(root: &Path) -> Vec<Catalog> {
+        vec![Catalog {
+            name: "Test".into(),
+            root: root.to_owned(),
+        }]
+    }
 
     #[test]
     fn folder_names_become_ids() {
@@ -205,10 +296,14 @@ mod tests {
     #[test]
     fn the_bundled_catalog_is_well_formed() {
         let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog");
-        let list = list(&catalog, &["jellyfin".to_owned()], engine::State::default());
+        let list = list(
+            &one(&catalog),
+            &["jellyfin".to_owned()],
+            engine::State::default(),
+        );
         assert!(list.len() >= 8, "only {} entries", list.len());
         for app in &list {
-            let text = compose(&catalog, &app.id).unwrap();
+            let text = compose(&one(&catalog), &app.id).unwrap();
             check_compose(&text).unwrap_or_else(|e| panic!("{}: {e}", app.id));
             // Bundled folder names and compose `name` values already match.
             assert_eq!(
@@ -268,7 +363,7 @@ mod tests {
         )
         .unwrap();
         let dir = scratch(&[("NotTheName", &sample)]);
-        let apps = list(dir.path(), &[], engine::State::default());
+        let apps = list(&one(dir.path()), &[], engine::State::default());
         assert_eq!(apps.len(), 1);
         let app = &apps[0];
         assert_eq!(app.id, "syncthing");
@@ -282,9 +377,9 @@ mod tests {
             hearth_proto::open_url(&app.scheme, "box", app.port.unwrap(), &app.index),
             "http://box:8384/"
         );
-        let text = compose(dir.path(), "syncthing").unwrap();
+        let text = compose(&one(dir.path()), "syncthing").unwrap();
         assert!(text.contains("linuxserver/syncthing"));
-        let legacy = entry(dir.path(), "notthename").unwrap();
+        let legacy = entry(&one(dir.path()), "notthename").unwrap();
         assert_eq!(legacy.id, "syncthing");
         assert_eq!(legacy.legacy_id.as_deref(), Some("notthename"));
     }
@@ -293,11 +388,11 @@ mod tests {
     fn an_older_folder_install_is_the_same_app() {
         let text = "name: syncthing\nservices:\n  web:\n    image: example/s\nx-casaos:\n  title: Syncthing\n  port_map: \"1\"\n";
         let dir = scratch(&[("NotTheName", text)]);
-        let fresh = list(dir.path(), &[], engine::State::default());
+        let fresh = list(&one(dir.path()), &[], engine::State::default());
         assert_eq!(fresh[0].id, "syncthing");
         assert!(!fresh[0].installed);
         let kept = list(
-            dir.path(),
+            &one(dir.path()),
             &["notthename".to_owned()],
             engine::State::default(),
         );
@@ -310,9 +405,9 @@ mod tests {
     fn an_illegal_compose_name_falls_back_to_the_folder() {
         let text = "name: Not Legal\nservices:\n  web:\n    image: example/app\nx-casaos:\n  title: Named\n  port_map: \"9\"\n";
         let dir = scratch(&[("My App", text)]);
-        let apps = list(dir.path(), &[], engine::State::default());
+        let apps = list(&one(dir.path()), &[], engine::State::default());
         assert_eq!(apps[0].id, "my-app");
-        assert_eq!(compose(dir.path(), "my-app").as_deref(), Some(text));
+        assert_eq!(compose(&one(dir.path()), "my-app").as_deref(), Some(text));
     }
 
     #[test]
@@ -320,7 +415,7 @@ mod tests {
         let a = "name: jellyfin\nservices:\n  web:\n    image: example/a\nx-casaos:\n  title: From A\n  port_map: \"1\"\n";
         let b = "name: jellyfin\nservices:\n  web:\n    image: example/b\nx-casaos:\n  title: From B\n  port_map: \"2\"\n";
         let dir = scratch(&[("B", b), ("A", a)]);
-        let apps = list(dir.path(), &[], engine::State::default());
+        let apps = list(&one(dir.path()), &[], engine::State::default());
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "From A");
         assert_eq!(apps[0].port, Some(1));
@@ -334,11 +429,11 @@ mod tests {
             "name: otherarch\nservices:\n  web:\n    image: example/other\nx-casaos:\n  id: com.example.other\n  title: Other\n  tagline: Wrong machine.\n  port_map: \"9\"\n  architectures:\n    - {other}\n"
         );
         let dir = scratch(&[("Elsewhere", &text)]);
-        let hidden = list(dir.path(), &[], engine::State::default());
+        let hidden = list(&one(dir.path()), &[], engine::State::default());
         assert_eq!(hidden.len(), 1);
         assert!(!hidden[0].installed);
         let apps = list(
-            dir.path(),
+            &one(dir.path()),
             &["otherarch".to_owned()],
             engine::State::default(),
         );
@@ -354,7 +449,7 @@ mod tests {
         assert!(app.unavailable.contains(other), "{}", app.unavailable);
         assert_eq!(app.unavailable, hidden[0].unavailable);
         assert_eq!(
-            entry(dir.path(), "otherarch")
+            entry(&one(dir.path()), "otherarch")
                 .unwrap()
                 .meta
                 .unavailable_reason()

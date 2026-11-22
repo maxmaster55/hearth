@@ -347,3 +347,9 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   /* Leave room for the toast under the jobs panel. */
   .jobs{bottom:92px}
 }
+/* The stores the catalog comes from */
+.panel-head .more+.more{margin-left:12px}
+.sources{display:flex;flex-direction:column;gap:16px}
+.source{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.source p{margin:2px 0 0;color:var(--mut);font-size:14px;overflow-wrap:anywhere}
+.source .path{font-size:13px}
