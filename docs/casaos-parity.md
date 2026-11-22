@@ -152,7 +152,7 @@ Hearth's own "Not built" list (`README.md`) is the start: several servers in one
 | CPU and memory per app | v1 `AppUsageList` | **Have.** `docker stats` polling (`crates/hearthd/src/docker.rs`) |
 | Pinned apps on the home grid | CasaOS app grid | **Have.** Pins in SQLite (`crates/hearthd/src/db.rs`) |
 | Unmanaged containers still listed | CasaOS shows containers it did not install | **Have.** `apps::assemble` lists every Compose project and lone container. Only stacks under `--stacks` are `managed` |
-| Backup of an app's folder | v1 `ArchiveContainer` | **Partial.** `Backup` tars the stack folder while the app is stopped (`ops::backup`). Restore is the manual `tar` command in the README. A schedule and one-click restore are phase 15 (decision 20) |
+| Backup of an app's folder | v1 `ArchiveContainer` | **Have** (phase 15). `Backup` tars the stack folder while the app is stopped, by hand or on a daily or weekly schedule, and Restore puts an archive back from the app page (`backups.rs`) |
 | Service-level `x-casaos` ports, volumes, env descriptions | Present on current store files (the Syncthing fixture). The v2 spec says the build strips them | **Missing**, on purpose. The admin edits the compose text. See decision 4 |
 
 ### Container engine
@@ -755,6 +755,14 @@ Sessions stay the table kit already queries. The `sessions` rows are created by 
 **Risks.** A restore over a stack the admin edited after the archive was taken. The confirmation names the archive's time and the app. The aside folder is the rollback. A schedule that stops an app every night is visible on the app page, and the default is off, so installing Hearth does not start stopping apps.
 
 **Tests.** `check-server.py` sets a schedule, marks it due, checks a new archive appears and an eighth archive is pruned, then restores an older archive and checks the compose file matches that archive. A `..` archive name is refused and the stack folder is unchanged. `check-docker.py` restores the tiny app on Kiri and checks the same container name comes back running. `check-web.py` opens the app page, sees the schedule control, and confirms a restore.
+
+**As built.**
+
+- The backup code moved from `ops.rs` into `crates/hearthd/src/backups.rs`. Seven archives are kept per app (it was five). An archive belongs to an app only when its name is exactly `<id>-<YYYYMMDD-HHMMSS>.tar.gz`, so pruning `app` no longer deletes `app-two`'s archives, and Restore accepts only such a name.
+- `backup_schedules` holds `(app, every, last)`. Choosing daily or weekly counts from that moment, so switching it on does not stop the app at once. The schedule is looked at once a minute by `backup_loop` in `main.rs` (`HEARTH_BACKUP_CHECK_SECS` shortens it for tests). An app busy with another job is tried on the next look. Removing an app forgets its schedule; its archives stay.
+- `ClientMsg::Backups { id }` answers with `ServerMsg::Backups { id, every, files }`, newest first. A backup, a restore or a schedule change sends it to every open page. The app page has a Backups panel with the schedule and a Restore button per archive. The confirmation names the app and the archive's time.
+- Restore is one job. It stops the app's running containers, then lists the archive and refuses one holding anything but `<id>/`. It unpacks into `<stacks>/.restore-<id>`, renames `<id>` to `<id>.before-restore`, moves the unpacked folder in, and runs `compose up --detach --remove-orphans`. On success the aside folder is deleted. On any failure the restored folder is deleted (the archive still has it), the aside folder is moved back, and the app is started again from it if it was running. A `<id>.before-restore` left over is refused rather than overwritten.
+- `check-server.py` covers the schedule, a due backup being taken on its own, pruning to 7 while another app's archive stays, a restore, refused names (`..`, another app's, missing), an archive holding another folder, and a restore whose app does not start. `check-docker.py` restores the probe app and checks that the same container name comes back running from the archived file. It needs a real engine, so it did not run here. `check-web.py` is unchanged; the panel was driven in Chromium instead.
 
 ## What this plan will not regress
 

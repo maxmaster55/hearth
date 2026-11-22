@@ -151,6 +151,8 @@ light or dark setting.
 - **Updates.** Compares each image with its registry without pulling, and
   offers a store's new compose file for an app installed from it (never
   over a file you edited).
+- **Backups.** An app's folder, compose file and data, by hand or every
+  day or week, and restored from the app page in one click.
 - **Alerts.** A disk filling up, a failing drive, high temperature, an app
   that crashed. Shown on Home and, if you give an address, pushed through
   ntfy or a webhook.
@@ -252,8 +254,10 @@ elsewhere controls those folders.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's
-whole folder, taken while it is stopped; to restore one, remove the app
-keeping nothing, then `tar -xzf backups/<file> -C stacks` and switch it on.
+whole folder, taken while it is stopped. The app page takes one by hand or
+every day or week (the newest 7 are kept), and restores one in a click: the
+app's folder is set aside, the backup's is put in its place and started, and
+if it does not start the old folder comes back.
 
 ## Beacon
 
@@ -407,7 +411,6 @@ the machine it runs on, so it fails on one that is running hot.
 ## Not built
 
 - Hearth: several servers in one UI, roles, two-factor
-  login, a reverse proxy with HTTPS, scheduled backups and one-click restore,
-  VMs, RAID or ZFS.
+  login, a reverse proxy with HTTPS, VMs, RAID or ZFS.
 - Beacon: UPnP, several internet connections with failover, VLANs, DNS over
   TLS, traffic history per device, a second Wi-Fi band at once.

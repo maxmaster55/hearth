@@ -430,7 +430,7 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
     if ws.status != 101:
         return
     hello = ws.of("hello")
-    base.check("hello is a real engine, not demo mode", hello and hello["demo"] is False and hello["version"] == 11, hello)
+    base.check("hello is a real engine, not demo mode", hello and hello["demo"] is False and hello["version"] == 12, hello)
 
     ws.send({"type": "store"})
     store = ws.of("store")
@@ -580,6 +580,24 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
     base.check("the archive holds the compose file", f"{app_id}/compose.yaml" in listing, listing.strip())
     again = ws.apps(lambda found: found.get(app_id, {}).get("state") == "running", 40)
     base.check("the app is started again after backup", again is not None)
+
+    # Restore the archive over a changed compose file: the same container
+    # name comes back running, from the archived file.
+    compose_file = os.path.join(data, "stacks", app_id, "compose.yaml")
+    archived = open(compose_file).read()
+    with open(compose_file, "a") as f:
+        f.write("# changed after the backup\n")
+    names_before = sorted(c["name"] for c in (again or {}).get(app_id, {}).get("containers", []))
+    ws.send({"type": "restore", "id": app_id, "file": names[0] if names else ""})
+    state, lines = ws.job("Restoring Probe", 120)
+    back = ws.apps(lambda found: found.get(app_id, {}).get("state") == "running", 40)
+    names_after = sorted(c["name"] for c in (back or {}).get(app_id, {}).get("containers", []))
+    base.check(
+        "restoring brings the archived folder back, and the same container runs",
+        state == "done" and back is not None and open(compose_file).read() == archived
+        and names_after == names_before and names_after,
+        (state, lines[-3:], names_before, names_after),
+    )
 
     remove(ws, app_id, False)
     kept = os.path.join(data, "stacks", app_id)

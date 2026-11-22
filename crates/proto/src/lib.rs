@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -530,6 +530,32 @@ pub enum ServerMsg {
     CloudAuthorize {
         url: String,
     },
+    /// An app's backups, newest first, and how often one is taken.
+    Backups {
+        id: String,
+        every: BackupEvery,
+        files: Vec<BackupFile>,
+    },
+}
+
+/// How often an app is backed up on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupEvery {
+    #[default]
+    Off,
+    Daily,
+    Weekly,
+}
+
+/// One archive of an app's folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFile {
+    /// Its name in the backups folder.
+    pub file: String,
+    /// When it was taken, Unix seconds.
+    pub time: u64,
+    pub size: u64,
 }
 
 /// A Dropbox, Google Drive or OneDrive account, mounted by rclone.
@@ -647,6 +673,19 @@ pub enum ClientMsg {
     },
     Backup {
         id: String,
+    },
+    /// An app's backups. Answered with `Backups`.
+    Backups {
+        id: String,
+    },
+    SetBackupSchedule {
+        id: String,
+        every: BackupEvery,
+    },
+    /// Put an app's folder back as `file`, one of its backups, had it.
+    Restore {
+        id: String,
+        file: String,
     },
     Power {
         action: PowerAction,

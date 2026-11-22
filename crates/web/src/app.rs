@@ -1,6 +1,7 @@
-//! One app's page: what it is made of, what it is doing, and its logs.
+//! One app's page: what it is made of, what it is doing, its backups, and
+//! its logs.
 
-use hearth_proto::{App, AppDetail, AppState, ClientMsg, ContainerDetail};
+use hearth_proto::{App, AppDetail, AppState, BackupEvery, BackupFile, ClientMsg, ContainerDetail};
 
 use crate::{dom, fmt, shapes, sheet, store, tiles, with, Ui};
 
@@ -131,6 +132,10 @@ impl Ui {
         let first = self.app_page.shown_for != app.id;
         if first {
             self.app_page.shown_for.clone_from(&app.id);
+            dom::id("app-backups-panel").set_hidden(!app.managed);
+            if app.managed {
+                self.load(ClientMsg::Backups { id: app.id.clone() });
+            }
             let outline = shapes::Morph::new(&shapes::cookie(), &shapes::cookie()).points(0.0);
             dom::id("app-avatar").set_inner_html(&format!(
                 r#"<svg viewBox="-0.08 -0.08 1.16 1.16"><polygon points="{outline}"></polygon></svg><b>{}</b>"#,
@@ -276,6 +281,34 @@ impl Ui {
         self.html("app-containers", markup);
     }
 
+    /// The backups panel: how often, and each archive with Restore.
+    pub(crate) fn on_backups(&mut self, id: &str, every: BackupEvery, files: Vec<BackupFile>) {
+        if self.page != "app" || id != self.arg {
+            return;
+        }
+        dom::select("app-backup-every").set_value(match every {
+            BackupEvery::Off => "off",
+            BackupEvery::Daily => "daily",
+            BackupEvery::Weekly => "weekly",
+        });
+        let mut rows: String = files
+            .iter()
+            .map(|b| {
+                format!(
+                    r#"<div class="source"><div><div class="tile-name">{}</div><p>{}</p></div><button class="more" data-restore="{}" data-when="{}" type="button">Restore</button></div>"#,
+                    dom::esc(&fmt::day_time(b.time)),
+                    fmt::size(b.size),
+                    dom::esc(&b.file),
+                    dom::esc(&fmt::day_time(b.time)),
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            rows = r#"<p class="empty">No backups yet. Back up keeps its folder, compose file and data, while it is stopped.</p>"#.into();
+        }
+        self.html("app-backups", rows);
+    }
+
     pub(crate) fn on_log(&mut self, id: &str, lines: Vec<String>) {
         if self.page != "app" || id != self.arg || lines.is_empty() {
             return;
@@ -358,6 +391,41 @@ impl Ui {
 }
 
 pub(crate) fn wire() {
+    dom::listen_forever(&dom::id("app-backup-every"), "change", |_: web_sys::Event| {
+        let every = match dom::select("app-backup-every").value().as_str() {
+            "daily" => BackupEvery::Daily,
+            "weekly" => BackupEvery::Weekly,
+            _ => BackupEvery::Off,
+        };
+        with(|ui| {
+            let id = ui.arg.clone();
+            ui.request(ClientMsg::SetBackupSchedule { id, every });
+        });
+    });
+    dom::listen_forever(&dom::id("app-backups"), "click", |e: web_sys::Event| {
+        let Some(button) = dom::hit(&e, "[data-restore]") else {
+            return;
+        };
+        let file = button.get_attribute("data-restore").unwrap_or_default();
+        let when = button.get_attribute("data-when").unwrap_or_default();
+        let mut shown = None;
+        with(|ui| shown = ui.shown_app().map(|a| (a.id.clone(), a.name.clone())));
+        let Some((id, name)) = shown else {
+            return;
+        };
+        let body = format!(
+            "<p>{} is stopped, and its folder (compose file and data) is replaced by the backup from {}. Changes since then are lost. If it does not start, its folder is put back as it was.</p>",
+            dom::esc(&name),
+            dom::esc(&when),
+        );
+        sheet::ask(
+            &format!("Restore {name} from {when}?"),
+            &body,
+            "Restore",
+            true,
+            move || with(|ui| ui.request(ClientMsg::Restore { id, file })),
+        );
+    });
     dom::listen_forever(&dom::id("app-actions"), "click", |e: web_sys::Event| {
         if let Some(action) = dom::hit(&e, "[data-act]").and_then(|b| b.get_attribute("data-act")) {
             with(|ui| ui.app_action(&action));
