@@ -348,6 +348,7 @@ dependencies = [
 name = "fake-docker"
 version = "0.1.0"
 dependencies = [
+ "hearth-kit",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -589,6 +590,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "serde_yaml_ng",
  "sysinfo",
  "tokio",

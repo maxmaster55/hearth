@@ -78,6 +78,9 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE TABLE users (name TEXT PRIMARY KEY, hash TEXT NOT NULL) WITHOUT ROWID;
     ALTER TABLE sessions ADD COLUMN user TEXT;
 ",
+    "
+    CREATE TABLE cloud_drives (name TEXT PRIMARY KEY, provider TEXT NOT NULL) WITHOUT ROWID;
+",
 ];
 
 const KEEP_SAMPLES_SECS: u64 = 8 * 86_400;
@@ -162,6 +165,10 @@ pub trait Store {
     fn remotes(&self) -> Vec<Remote>;
     fn add_remote(&self, remote: &Remote) -> bool;
     fn remove_remote(&self, target: &str) -> bool;
+    /// Cloud drives, as (name, provider). Their logins are in rclone's config files.
+    fn clouds(&self) -> Vec<(String, String)>;
+    fn add_cloud(&self, name: &str, provider: &str) -> bool;
+    fn remove_cloud(&self, name: &str) -> bool;
     /// The people who can log in, by name.
     fn users(&self) -> Vec<String>;
     fn user_hash(&self, name: &str) -> Option<String>;
@@ -448,6 +455,33 @@ impl Store for Db {
     fn remove_remote(&self, target: &str) -> bool {
         self.run("remove remote share", |c| {
             c.execute("DELETE FROM remote_shares WHERE target = ?1", [target])
+        })
+        .is_some_and(|n| n > 0)
+    }
+
+    fn clouds(&self) -> Vec<(String, String)> {
+        self.run("read cloud drives", |c| {
+            let mut statement =
+                c.prepare("SELECT name, provider FROM cloud_drives ORDER BY name")?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn add_cloud(&self, name: &str, provider: &str) -> bool {
+        self.run("add cloud drive", |c| {
+            c.execute(
+                "INSERT INTO cloud_drives (name, provider) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                [name, provider],
+            )
+        })
+        .is_some_and(|n| n > 0)
+    }
+
+    fn remove_cloud(&self, name: &str) -> bool {
+        self.run("remove cloud drive", |c| {
+            c.execute("DELETE FROM cloud_drives WHERE name = ?1", [name])
         })
         .is_some_and(|n| n > 0)
     }

@@ -7,6 +7,7 @@ mod accounts;
 mod adopt;
 mod alerts;
 mod apps;
+mod cloud;
 mod db;
 mod disks;
 mod docker;
@@ -107,6 +108,8 @@ pub struct Shared {
     pub mounts: disks::Staging,
     /// Hearth's own next release.
     pub release: update::State,
+    /// Cloud sign-ins under way.
+    pub cloud: cloud::State,
 }
 
 impl Shared {
@@ -690,6 +693,7 @@ async fn main() {
         health: RwLock::default(),
         mounts: disks::staging(),
         release: update::State::default(),
+        cloud: cloud::State::default(),
     });
 
     tokio::spawn(host::sample_loop(shared.clone()));
@@ -730,6 +734,7 @@ async fn main() {
                 .layer(DefaultBodyLimit::max(SMALL_BODY)),
         )
         .route("/s/{token}", any(files::open_share))
+        .route("/api/cloud/{provider}/callback", get(cloud::callback))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .fallback_service(ServeDir::new(&args.web))
         .with_state(shared.clone())

@@ -1,0 +1,26 @@
+# One Hearth cloud drive, mounted by rclone as the hearth user at
+# /mnt/hearth/cloud/<name>. Hearth enables and starts rclone@<name> through
+# its helper; the login is in /var/lib/hearth/rclone/<name>.conf (mode 0600).
+# --allow-other needs user_allow_other in /etc/fuse.conf, which the helper
+# adds, so Samba and containers can read and write the drive, as they can
+# the data root.
+[Unit]
+Description=Hearth cloud drive %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+User=hearth
+Group=hearth
+# A mount left by an rclone that died would make the next steps fail.
+ExecStartPre=-/usr/bin/fusermount3 -uz /mnt/hearth/cloud/%i
+# The + runs this one step as root: /mnt/hearth belongs to root.
+ExecStartPre=+/usr/bin/install -d -o hearth -g hearth -m 0755 /mnt/hearth/cloud/%i
+ExecStart=/usr/bin/env rclone mount %i: /mnt/hearth/cloud/%i --config /var/lib/hearth/rclone/%i.conf --cache-dir /var/lib/hearth/rclone-cache --vfs-cache-mode writes --allow-other
+ExecStopPost=-/usr/bin/fusermount3 -uz /mnt/hearth/cloud/%i
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

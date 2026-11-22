@@ -126,6 +126,11 @@ pub fn data_partition(parttype: &str) -> bool {
 /// admin adds to it. Hearth never shares with anyone else.
 pub const SHARE_GROUP: &str = "hearth-share";
 
+/// Where cloud drives are mounted, one folder per drive, by
+/// `rclone@<name>.service` (`scripts/rclone@.service`). A drive's name is
+/// an [`account_name`], which systemd and rclone both take as it is.
+pub const CLOUD_BASE: &str = "/mnt/hearth/cloud";
+
 /// Where `scripts/install.sh` puts hearthd and its data. Self-update only
 /// replaces an install laid out like this.
 pub const INSTALL_BIN: &str = "/usr/local/bin/hearthd";

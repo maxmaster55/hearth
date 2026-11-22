@@ -10,7 +10,9 @@ use crate::db::{Installed, Store};
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
-use crate::{accounts, apps, disks, notify, now, preflight, runline, shares, store, update, Shared};
+use crate::{
+    accounts, apps, cloud, disks, notify, now, preflight, runline, shares, store, update, Shared,
+};
 
 pub const NOTIFY_KEY: &str = "notify_url";
 /// Backups kept per app; older ones are deleted.
@@ -64,6 +66,10 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::HearthRelease
         | ClientMsg::CheckHearth
         | ClientMsg::UpdateHearth
+        | ClientMsg::Cloud
+        | ClientMsg::ConnectCloud { .. }
+        | ClientMsg::MountCloud { .. }
+        | ClientMsg::RemoveCloud { .. }
         | ClientMsg::Format { .. } => None,
     }
 }
@@ -265,6 +271,25 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::HearthRelease => update::page(shared),
         ClientMsg::CheckHearth => update::check_now(shared).await,
         ClientMsg::UpdateHearth => update::apply(shared).await,
+        ClientMsg::Cloud => disks::allowed(shared).and_then(|()| cloud::page(shared)),
+        ClientMsg::ConnectCloud {
+            provider,
+            name,
+            client_id,
+            client_secret,
+            origin,
+        } => {
+            disks::allowed(shared)?;
+            cloud::connect(shared, provider, name, client_id, client_secret, origin)
+        }
+        ClientMsg::MountCloud { name, mount } => {
+            disks::allowed(shared)?;
+            cloud::set_mounted(shared, name, mount).await
+        }
+        ClientMsg::RemoveCloud { name } => {
+            disks::allowed(shared)?;
+            cloud::remove(shared, name).await
+        }
         ClientMsg::AddAccount { name, password } => accounts::add(shared, name, password).await,
         ClientMsg::RemoveAccount { name } => accounts::remove(shared, name).await,
         ClientMsg::Format {

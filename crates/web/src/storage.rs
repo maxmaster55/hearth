@@ -1,13 +1,14 @@
 //! The storage page's devices: each disk and what is on it, Mount and
-//! Unmount, USB auto-mount, Samba shares and shares on other machines, and
-//! the Keep banner for a change that is undone unless kept. Usage meters
+//! Unmount, USB auto-mount, Samba shares, shares on other machines, cloud
+//! drives, and the Keep banner for a change that is undone unless kept. Usage meters
 //! above it come with every snapshot (`lib.rs`).
 
-use hearth_proto::{BlockDev, ClientMsg, SambaPassword, SmbShare, Storage};
+use hearth_proto::{BlockDev, ClientMsg, CloudDrive, SambaPassword, SmbShare, Storage};
 use hearth_ui::{dom, fmt, sheet};
 
 use wasm_bindgen::JsCast;
 
+use crate::files::provider_title;
 use crate::{with, Ui};
 
 #[derive(Default)]
@@ -94,9 +95,41 @@ impl Ui {
         dom::id("pool-row").set_hidden(!on);
         dom::id("devices-off").set_hidden(on);
         dom::id("shares-panel").set_hidden(!on);
+        dom::id("cloud-panel").set_hidden(!on);
         if on {
             self.load(ClientMsg::Storage);
+            self.load(ClientMsg::Cloud);
         }
+    }
+
+    /// The cloud drives panel, and the file browser's places.
+    pub(crate) fn on_cloud(&mut self, rclone: bool, drives: Vec<CloudDrive>) {
+        let mut rows = String::new();
+        for drive in &drives {
+            let (state, toggle) = if drive.mounted {
+                (format!("Mounted at {}", drive.path), "Unmount")
+            } else {
+                ("Not mounted".to_owned(), "Mount")
+            };
+            rows.push_str(&format!(
+                r#"<div class="source"><div><div class="device-name">{name}</div><p>{} · {}</p></div><span class="device-actions"><button class="more" data-cloud-mount="{name}" data-on="{}" type="button">{toggle}</button><button class="more danger" data-cloud-remove="{name}" type="button">Remove</button></span></div>"#,
+                dom::esc(provider_title(&drive.provider)),
+                dom::esc(&state),
+                !drive.mounted,
+                name = dom::esc(&drive.name),
+            ));
+        }
+        if rows.is_empty() {
+            rows = if rclone {
+                r#"<p class="empty">No cloud drives. Connect Dropbox, Google Drive or OneDrive to see its files here and in Files.</p>"#
+            } else {
+                r#"<p class="empty">Cloud drives need the rclone and fuse3 packages.</p>"#
+            }
+            .into();
+        }
+        dom::id("cloud-add").set_hidden(!rclone);
+        self.html("clouds", rows);
+        self.files_places(&drives);
     }
 
     pub(crate) fn on_storage(&mut self, storage: Storage) {
@@ -496,6 +529,45 @@ fn remote_sheet() {
     });
 }
 
+/// Asks which provider, the drive's name, and the admin's own app's client
+/// id and secret; then the browser goes to the provider to sign in.
+fn cloud_sheet() {
+    let origin = dom::window().location().origin().unwrap_or_default();
+    let mut options = String::new();
+    for id in ["dropbox", "drive", "onedrive"] {
+        options.push_str(&format!(
+            r#"<option value="{id}">{}</option>"#,
+            provider_title(id)
+        ));
+    }
+    let body = format!(
+        r#"<label class="field">Provider<select id="cloud-provider">{options}</select></label>
+<label class="field">Name (lowercase letters, digits, - and _)<input id="cloud-name" type="text" maxlength="31" autocomplete="off" spellcheck="false" required></label>
+<p>Make an app in the provider's developer console, and give it this return address:</p>
+<p><code id="cloud-redirect">{0}/api/cloud/dropbox/callback</code></p>
+<label class="field">Client id<input id="cloud-id" type="text" autocomplete="off" spellcheck="false" required></label>
+<label class="field">Client secret<input id="cloud-secret" type="password" autocomplete="new-password" required></label>
+<p>The login is kept in rclone's config, a file only Hearth can read, not in its database.</p>"#,
+        dom::esc(&origin)
+    );
+    sheet::ask(
+        "Connect a cloud drive",
+        &body,
+        "Sign in",
+        false,
+        move || {
+            let msg = ClientMsg::ConnectCloud {
+                provider: dom::select("cloud-provider").value(),
+                name: dom::input("cloud-name").value().trim().to_lowercase(),
+                client_id: dom::input("cloud-id").value(),
+                client_secret: dom::input("cloud-secret").value(),
+                origin,
+            };
+            with(|ui| ui.request(msg));
+        },
+    );
+}
+
 /// The share named `name`, as the page has it.
 fn share_named(name: &str) -> Option<SmbShare> {
     let mut found = None;
@@ -648,6 +720,26 @@ pub(crate) fn wire() {
             );
         }
     });
+    dom::listen_forever(&dom::id("cloud-panel"), "click", |e: web_sys::Event| {
+        if let Some(button) = dom::hit(&e, "[data-cloud-mount]") {
+            let name = button.get_attribute("data-cloud-mount").unwrap_or_default();
+            let mount = button.get_attribute("data-on").as_deref() == Some("true");
+            with(|ui| ui.request(ClientMsg::MountCloud { name, mount }));
+        } else if let Some(button) = dom::hit(&e, "[data-cloud-remove]") {
+            let name = button
+                .get_attribute("data-cloud-remove")
+                .unwrap_or_default();
+            sheet::ask(
+                &format!("Remove {name}?"),
+                "<p>It is unmounted and its login is forgotten. Its files stay with the provider.</p>",
+                "Remove",
+                true,
+                move || with(|ui| ui.request(ClientMsg::RemoveCloud { name })),
+            );
+        } else if dom::hit(&e, "#cloud-add").is_some() {
+            cloud_sheet();
+        }
+    });
     dom::listen_forever(&dom::id("share-add"), "click", |_: web_sys::Event| {
         let base = mount_base();
         share_sheet(None, format!("{base}/"));
@@ -668,6 +760,17 @@ pub(crate) fn wire() {
     dom::listen_forever(&dom::id("sheet-body"), "click", |e: web_sys::Event| {
         if let Some(button) = dom::hit(&e, "[data-smb-share]") {
             share_folder(button.get_attribute("data-smb-share").unwrap_or_default());
+        }
+    });
+    // In the cloud sheet, the return address follows the provider.
+    dom::listen_forever(&dom::id("sheet-body"), "change", |e: web_sys::Event| {
+        if dom::hit(&e, "#cloud-provider").is_some() {
+            let origin = dom::window().location().origin().unwrap_or_default();
+            let provider = dom::select("cloud-provider").value();
+            dom::text(
+                &dom::id("cloud-redirect"),
+                &format!("{origin}/api/cloud/{provider}/callback"),
+            );
         }
     });
     // In the remote share sheet, the folder follows the share's name.

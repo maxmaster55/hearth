@@ -139,6 +139,10 @@ pub fn input(name: &str) -> web_sys::HtmlInputElement {
     id(name).unchecked_into()
 }
 
+pub fn select(name: &str) -> web_sys::HtmlSelectElement {
+    id(name).unchecked_into()
+}
+
 /// Marks which button of a group is chosen, by an attribute's value.
 pub fn press_only(group: &Element, attribute: &str, value: &str) {
     let children = group.children();

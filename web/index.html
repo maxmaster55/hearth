@@ -222,6 +222,10 @@
       <div class="panel-head"><h2>On other machines</h2><button class="more" id="remote-add" type="button">Connect to a share</button></div>
       <div class="devices" id="remotes"></div>
     </section>
+    <section class="panel" aria-label="Cloud drives" id="cloud-panel" data-enter hidden>
+      <div class="panel-head"><h2>Cloud drives</h2><button class="more" id="cloud-add" type="button">Connect a drive</button></div>
+      <div class="devices" id="clouds"></div>
+    </section>
   </div>
 
   <div class="page" data-page="activity" hidden>
@@ -244,6 +248,7 @@
       </div>
     </div>
     <div class="files-bar" data-enter>
+      <select id="files-place" aria-label="Which files" hidden></select>
       <nav class="crumbs" id="files-crumbs" aria-label="Folder"></nav>
       <form class="files-find" id="files-find" role="search"><span class="icon" data-icon="search" aria-hidden="true"></span><input id="files-search" type="search" placeholder="Find by name in this folder" aria-label="Find by name in this folder" autocomplete="off" spellcheck="false"></form>
     </div>

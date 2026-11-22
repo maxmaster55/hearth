@@ -455,6 +455,10 @@ impl Ui {
             ServerMsg::Accounts { names, samba } => self.on_accounts(names, samba),
             ServerMsg::HearthRelease(release) => self.on_hearth_release(release),
             ServerMsg::Storage(storage) => self.on_storage(storage),
+            ServerMsg::Cloud { rclone, drives } => self.on_cloud(rclone, drives),
+            ServerMsg::CloudAuthorize { url } => {
+                let _ = dom::window().location().assign(&url);
+            }
         }
     }
 

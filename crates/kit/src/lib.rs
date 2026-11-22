@@ -48,6 +48,28 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// A Unix time as RFC 3339 in UTC, with nanoseconds, the way Docker and
+/// Go's oauth2 tokens print it.
+pub fn rfc3339(unix: u64) -> String {
+    let (days, secs) = (unix / 86_400, unix % 86_400);
+    let z = days as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000000000Z",
+        secs / 3_600,
+        secs % 3_600 / 60,
+        secs % 60
+    )
+}
+
 /// `~/.local/share/<app>`, or the same under `XDG_DATA_HOME`.
 pub fn data_dir(app: &str) -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")

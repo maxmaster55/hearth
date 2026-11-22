@@ -20,6 +20,7 @@ pub const POOL_DROPIN: &str = "hearth-pool.conf";
 pub const SAMBA_FILE: &str = "/etc/samba/hearth.conf";
 pub const SAMBA_MAIN: &str = "/etc/samba/smb.conf";
 pub const SAMBA_INCLUDE: &str = "include = /etc/samba/hearth.conf";
+pub const FUSE_CONF: &str = "/etc/fuse.conf";
 
 /// Where the helper unpacks a release: on disk, not in /run's memory, in a
 /// folder only root can enter.
@@ -107,6 +108,15 @@ pub enum Request {
     UsbAutomount {
         enable: bool,
     },
+    /// Mounts a cloud drive through `rclone@<name>.service`, enabled so it
+    /// returns after a reboot, or unmounts it and disables the unit.
+    CloudMount {
+        name: String,
+        mount: bool,
+    },
+    /// Lets FUSE mounts be read by other users (`user_allow_other` in
+    /// /etc/fuse.conf), so Samba and containers see a cloud drive.
+    FuseAllowOther {},
     /// Installs the release hearthd left at `UPDATE_FILE` in
     /// `INSTALL_DATA` (kit's `places`) over
     /// [`INSTALLED`], keeping each old copy as `.prev`, and restarts
@@ -131,6 +141,8 @@ impl Request {
                 | Request::AddPerson { .. }
                 | Request::RemovePerson { .. }
                 | Request::UsbAutomount { .. }
+                | Request::CloudMount { .. }
+                | Request::FuseAllowOther {}
         )
     }
 }
@@ -1107,13 +1119,20 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             ));
             steps
         }
+        Request::CloudMount { name, mount } => {
+            username(&name)?;
+            let unit = format!("rclone@{name}.service");
+            // Enabled, so the drive comes back after a reboot.
+            let verb = if mount { "enable" } else { "disable" };
+            vec![run(Program::Systemctl, vec![verb, "--now", "--", &unit])]
+        }
+        Request::FuseAllowOther {} => vec![Step::AddLine {
+            path: FUSE_CONF.into(),
+            line: "user_allow_other".into(),
+        }],
         Request::RestartUnit { unit } => {
-            let rclone = unit
-                .strip_prefix("rclone@")
-                .and_then(|rest| rest.strip_suffix(".service"))
-                .is_some_and(|name| username(name).is_ok());
             let own = machine.own_units.contains(&unit);
-            if !(unit == "hearthd.service" || rclone || own) {
+            if !(unit == "hearthd.service" || own) {
                 return Err(format!("{unit:?} is not a unit Hearth restarts"));
             }
             vec![run(Program::Systemctl, vec!["restart", "--", &unit])]
@@ -1620,11 +1639,7 @@ mod tests {
         };
         assert!(power("reboot").is_ok() && power("poweroff").is_ok());
         assert!(power("halt").is_err());
-        for unit in [
-            "hearthd.service",
-            "rclone@alex.service",
-            "mnt-hearth-pool.mount",
-        ] {
+        for unit in ["hearthd.service", "mnt-hearth-pool.mount"] {
             assert!(
                 ask(json!({ "op": "restart_unit", "unit": unit })).is_ok(),
                 "{unit}"
@@ -1633,7 +1648,7 @@ mod tests {
         for unit in [
             "docker.service",
             "kiri.service",
-            "rclone@../x.service",
+            "rclone@alex.service",
             "sshd.service",
         ] {
             assert!(
@@ -1661,6 +1676,31 @@ mod tests {
     }
 
     #[test]
+    fn cloud_drives_mount_through_their_unit() {
+        let steps = ask(json!({ "op": "cloud_mount", "name": "photos", "mount": true })).unwrap();
+        assert_eq!(
+            steps[0].describe(),
+            "run systemctl enable --now -- rclone@photos.service"
+        );
+        let steps = ask(json!({ "op": "cloud_mount", "name": "photos", "mount": false })).unwrap();
+        assert_eq!(
+            steps[0].describe(),
+            "run systemctl disable --now -- rclone@photos.service"
+        );
+        for bad in ["../x", "-x", "Photos", "a b", "x.service"] {
+            assert!(
+                ask(json!({ "op": "cloud_mount", "name": bad, "mount": true })).is_err(),
+                "{bad}"
+            );
+        }
+        let steps = ask(json!({ "op": "fuse_allow_other" })).unwrap();
+        assert_eq!(
+            steps[0].describe(),
+            "add \"user_allow_other\" to /etc/fuse.conf"
+        );
+    }
+
+    #[test]
     fn storage_needs_allow_mount() {
         let mut m = machine();
         m.conf.allow_mount = false;
@@ -1669,6 +1709,8 @@ mod tests {
             json!({ "op": "add_person", "username": "dana" }),
             json!({ "op": "umount", "target": "/mnt/hearth/media" }),
             json!({ "op": "usb_automount", "enable": true }),
+            json!({ "op": "cloud_mount", "name": "photos", "mount": true }),
+            json!({ "op": "fuse_allow_other" }),
         ] {
             let refused = plan(serde_json::from_value(request.clone()).unwrap(), &m);
             assert!(
@@ -1676,17 +1718,24 @@ mod tests {
                 "{request}"
             );
         }
-        assert!(plan(serde_json::from_value(json!({ "op": "daemon_reload" })).unwrap(), &m).is_ok());
+        assert!(plan(
+            serde_json::from_value(json!({ "op": "daemon_reload" })).unwrap(),
+            &m
+        )
+        .is_ok());
     }
 
     #[test]
     fn an_update_unpacks_where_only_root_goes_and_keeps_the_old_copies() {
-        assert!(ask(json!({ "op": "update_hearth" }))
-            .is_err_and(|e| e.contains("allow_update")));
+        assert!(ask(json!({ "op": "update_hearth" })).is_err_and(|e| e.contains("allow_update")));
         assert!(ask(json!({ "op": "update_hearth", "archive": "/etc/shadow" })).is_err());
         let mut m = machine();
         m.conf.allow_update = true;
-        let steps = plan(serde_json::from_value(json!({ "op": "update_hearth" })).unwrap(), &m).unwrap();
+        let steps = plan(
+            serde_json::from_value(json!({ "op": "update_hearth" })).unwrap(),
+            &m,
+        )
+        .unwrap();
         let described: Vec<String> = steps.iter().map(Step::describe).collect();
         assert_eq!(
             described,

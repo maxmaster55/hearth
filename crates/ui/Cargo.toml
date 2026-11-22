@@ -22,7 +22,7 @@ version = "0.3"
 features = [
     "CanvasRenderingContext2d", "CloseEvent", "CssStyleDeclaration", "Document", "DomRect", "DomTokenList", "Element",
     "Event", "EventTarget", "File", "FileList", "Blob", "Headers", "HtmlCanvasElement", "HtmlCollection", "ImageData",
-    "HtmlDialogElement", "HtmlElement", "HtmlInputElement", "KeyboardEvent", "Location",
+    "HtmlDialogElement", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "KeyboardEvent", "Location",
     "MediaQueryList", "MessageEvent", "MouseEvent", "Node", "NodeList", "PointerEvent",
     "Request", "RequestInit", "Response", "Storage", "Text", "WebSocket", "Window",
 ]
