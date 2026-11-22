@@ -202,6 +202,13 @@ allow_power = true
 ```
 
 Power works only when both `--allow-power` and `allow_power = true` are set.
+`/etc/hearth` must be `root:root 0755`, or the helper ignores the file. The
+helper mounts, shares and pools only under `/mnt/hearth` and the data root,
+and only where every folder above is owned by root and writable by nobody
+else, so keep the data root itself `root:root 0755` and give `hearth` the
+folders inside it (such as `AppData`). Mounts always get `nosuid,nodev`.
+Samba shares and passwords are for people's accounts (uid 1000 and up),
+never root.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's

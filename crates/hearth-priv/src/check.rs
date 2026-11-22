@@ -18,7 +18,6 @@ pub const UNIT_MARK: &str = "# Written by hearth-priv. Changes are replaced.";
 pub const SAMBA_FILE: &str = "/etc/samba/hearth.conf";
 pub const SAMBA_MAIN: &str = "/etc/samba/smb.conf";
 pub const SAMBA_INCLUDE: &str = "include = /etc/samba/hearth.conf";
-pub const FUSE_CONF: &str = "/etc/fuse.conf";
 
 const FILESYSTEMS: [&str; 8] = [
     "ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs", "nfs", "cifs",
@@ -69,7 +68,6 @@ pub enum Request {
     RestartUnit {
         unit: String,
     },
-    FuseAllowOther {},
 }
 
 #[derive(Deserialize)]
@@ -200,12 +198,24 @@ pub struct Machine {
     pub conf: Conf,
     /// The units in [`UNIT_DIR`] that carry [`UNIT_MARK`].
     pub own_units: Vec<String>,
+    /// The `.mount` units in [`UNIT_DIR`] that someone else wrote.
+    pub foreign_units: Vec<String>,
+    /// People's accounts (uid 1000 and up, not `nobody`): the only names
+    /// Samba may grant or set a password for.
+    pub users: Vec<String>,
+    /// Whether a folder can be changed by root alone: not a link, owned by
+    /// root, writable by nobody else. Every folder above a path the
+    /// helper mounts at, mounts, shares or pools must be, so `hearth`
+    /// cannot swap one for a link between the check and the use.
+    pub root_only: fn(&Path) -> bool,
 }
 
 /// One block device from lsblk.
 struct Block {
     name: String,
     kind: String,
+    /// The file system or signature on it (`crypto_LUKS`, `swap`...).
+    fstype: Option<String>,
     mounted: bool,
     children: bool,
 }
@@ -223,6 +233,10 @@ impl Machine {
                 out.push(Block {
                     name: device["name"].as_str().unwrap_or_default().to_owned(),
                     kind: device["type"].as_str().unwrap_or_default().to_owned(),
+                    fstype: device["fstype"]
+                        .as_str()
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned),
                     mounted,
                     children: children.as_array().is_some_and(|c| !c.is_empty()),
                 });
@@ -269,6 +283,18 @@ fn username(value: &str) -> Result<(), String> {
     }
 }
 
+/// A person's account that Samba may use: a valid name, uid 1000 or up.
+/// Root and system accounts are refused, so a share or a Samba password
+/// never grants what they can reach.
+fn person(machine: &Machine, name: &str) -> Result<(), String> {
+    username(name)?;
+    if machine.users.iter().any(|u| u == name) {
+        Ok(())
+    } else {
+        Err(format!("{name} is not a person's account on this machine"))
+    }
+}
+
 /// An absolute path, made real: the path itself if it exists, else its
 /// existing parent plus the last name. Links are resolved, so a link
 /// cannot lead somewhere the prefix check would not allow.
@@ -299,6 +325,37 @@ fn mount_place(conf: &Conf, path: &Path) -> bool {
             .data_root
             .as_deref()
             .is_some_and(|root| path.starts_with(root))
+}
+
+/// Refuses `path` unless every folder above it can be changed by root
+/// alone, so what was checked is what gets used.
+fn safe_place(machine: &Machine, path: &Path) -> Result<(), String> {
+    for above in path.ancestors().skip(1) {
+        if !(machine.root_only)(above) {
+            return Err(format!(
+                "{} is inside {}, which someone other than root can change",
+                path.display(),
+                above.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A path that goes into a unit or Samba file as it is: no `%`
+/// (a systemd specifier), no `\` (a line continuation), no spaces or
+/// control characters.
+fn file_safe(what: &str, path: &Path) -> Result<(), String> {
+    let text = path.to_string_lossy();
+    if text
+        .chars()
+        .any(|c| c == '%' || c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "{what} {text:?} has characters Hearth does not write into a unit"
+        ));
+    }
+    Ok(())
 }
 
 /// systemd's name for a mount unit at `path` (`systemd-escape --path`).
@@ -335,7 +392,7 @@ fn render_samba(shares: &[(String, PathBuf, Vec<String>, bool)]) -> String {
     let mut text = String::from("# Written by hearth-priv. Changes are replaced.\n");
     for (name, path, users, read_only) in shares {
         text.push_str(&format!(
-            "\n[{name}]\n   path = {}\n   browseable = yes\n   read only = {}\n",
+            "\n[{name}]\n   path = {}\n   browseable = yes\n   read only = {}\n   guest ok = no\n   invalid users = root\n   follow symlinks = no\n   wide links = no\n",
             path.display(),
             if *read_only { "yes" } else { "no" }
         ));
@@ -383,12 +440,13 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     }
                 }
                 _ => {
-                    let known = machine
-                        .blocks()
+                    let blocks = machine.blocks();
+                    let block = blocks
                         .iter()
-                        .any(|block| block.name == source && source.starts_with("/dev/"));
-                    if !known {
-                        return Err(format!("{source} is not a disk this machine lists"));
+                        .find(|block| block.name == source && source.starts_with("/dev/"))
+                        .ok_or_else(|| format!("{source} is not a disk this machine lists"))?;
+                    if !matches!(block.kind.as_str(), "part" | "crypt" | "lvm") || block.mounted {
+                        return Err(format!("{source} is not an unmounted partition"));
                     }
                 }
             }
@@ -404,16 +462,23 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     target.display()
                 ));
             }
+            safe_place(machine, &target)?;
             if machine.mounted_at(&target) {
                 return Err(format!(
                     "something is already mounted at {}",
                     target.display()
                 ));
             }
+            // Whatever was asked, nothing on it runs as another user or
+            // reaches a device: a disk or a server could carry a setuid
+            // root program otherwise.
+            let mut options: Vec<String> = options
+                .into_iter()
+                .filter(|o| o != "defaults" && o != "nosuid" && o != "nodev")
+                .collect();
+            options.extend(["nosuid".to_owned(), "nodev".to_owned()]);
             let mut args = vec!["-t".to_owned(), fstype];
-            if !options.is_empty() {
-                args.extend(["-o".to_owned(), options.join(",")]);
-            }
+            args.extend(["-o".to_owned(), options.join(",")]);
             // `--` ends the options, whatever the names look like.
             args.extend(["--".to_owned(), source, target.display().to_string()]);
             vec![
@@ -441,6 +506,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     target.display()
                 ));
             }
+            safe_place(machine, &target)?;
             if !machine.mounted_at(&target) {
                 return Err(format!("nothing is mounted at {}", target.display()));
             }
@@ -457,6 +523,14 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                         point.display()
                     ));
                 }
+                safe_place(machine, &point)?;
+                file_safe("the pool's mount point", &point)?;
+                let name = unit_name(&point);
+                if machine.foreign_units.contains(&name) {
+                    return Err(format!(
+                        "{UNIT_DIR}/{name} was written by someone else, so it is not replaced"
+                    ));
+                }
                 if pool.members.len() < 2 {
                     return Err("A pool needs at least two members.".into());
                 }
@@ -471,9 +545,11 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     if !mount_place(conf, &path) || path.starts_with(&point) {
                         return Err(format!("{member} cannot be a member of this pool"));
                     }
+                    safe_place(machine, &path)?;
+                    file_safe("a pool member", &path)?;
                     members.push(path);
                 }
-                units.push((unit_name(&point), render_pool(&point, &members)));
+                units.push((name, render_pool(&point, &members)));
             }
             vec![Step::SyncPools { units }]
         }
@@ -490,7 +566,11 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                         .name
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'));
-                if !name_ok || share.name.eq_ignore_ascii_case("global") {
+                // Names with a meaning of their own in smb.conf.
+                let special = ["global", "homes", "printers", "print$", "ipc$"]
+                    .iter()
+                    .any(|s| share.name.eq_ignore_ascii_case(s));
+                if !name_ok || special {
                     return Err(format!(
                         "{:?} is not a share name Hearth allows",
                         share.name
@@ -500,8 +580,16 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 if !path.is_dir() {
                     return Err(format!("{} is not a folder", share.path));
                 }
+                if !mount_place(conf, &path) {
+                    return Err(format!(
+                        "{} is not under {MOUNT_BASE} or the data root",
+                        path.display()
+                    ));
+                }
+                safe_place(machine, &path)?;
+                file_safe("a share's folder", &path)?;
                 for user in &share.users {
-                    username(user)?;
+                    person(machine, user)?;
                 }
                 checked.push((share.name, path, share.users, share.read_only));
             }
@@ -520,7 +608,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             username: user,
             password,
         } => {
-            username(&user)?;
+            person(machine, &user)?;
             if password.is_empty() || password.contains(['\0', '\n', '\r']) {
                 return Err("That password cannot be used.".into());
             }
@@ -545,6 +633,13 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             if block.kind != "part" || block.mounted || block.children {
                 return Err(format!(
                     "{device} is not an unused partition, so it is not formatted"
+                ));
+            }
+            // Anything on it (a file system, encryption, RAID, LVM, swap)
+            // means someone's data: format only what holds nothing.
+            if let Some(kind) = &block.fstype {
+                return Err(format!(
+                    "{device} holds {kind}, so it is not formatted. Wipe it by hand if it is really unused."
                 ));
             }
             vec![run(Program::MkfsExt4, vec!["-F", "--", &device])]
@@ -573,10 +668,6 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             }
             vec![run(Program::Systemctl, vec!["restart", "--", &unit])]
         }
-        Request::FuseAllowOther {} => vec![Step::AddLine {
-            path: FUSE_CONF.into(),
-            line: "user_allow_other".into(),
-        }],
     })
 }
 
@@ -590,7 +681,8 @@ mod tests {
             lsblk: json!({ "blockdevices": [
                 { "name": "/dev/sda", "type": "disk", "fstype": null, "mountpoints": [null], "children": [
                     { "name": "/dev/sda1", "type": "part", "fstype": "ext4", "mountpoints": ["/"] },
-                    { "name": "/dev/sda2", "type": "part", "fstype": null, "mountpoints": [null] }
+                    { "name": "/dev/sda2", "type": "part", "fstype": null, "mountpoints": [null] },
+                    { "name": "/dev/sda3", "type": "part", "fstype": "crypto_LUKS", "mountpoints": [null] }
                 ]},
                 { "name": "/dev/sdb1", "type": "part", "fstype": "ext4", "mountpoint": null }
             ]}),
@@ -604,6 +696,9 @@ mod tests {
                 allow_power: false,
             },
             own_units: vec!["mnt-hearth-pool.mount".into()],
+            foreign_units: vec!["mnt-admin.mount".into()],
+            users: vec!["alex".into()],
+            root_only: |path| !path.starts_with("/tmp/open"),
         }
     }
 
@@ -629,6 +724,8 @@ mod tests {
             "/dev/../etc/passwd",
             "-oremount",
             "/dev/sdz9",
+            "/dev/sda",
+            "/dev/sda1",
         ] {
             assert!(mount(bad).is_err(), "{bad} must be refused");
         }
@@ -637,9 +734,17 @@ mod tests {
             steps[1],
             Step::Run {
                 program: Program::Mount,
-                args: ["-t", "ext4", "--", "/dev/sdb1", "/tmp/usb"]
-                    .map(String::from)
-                    .to_vec(),
+                args: [
+                    "-t",
+                    "ext4",
+                    "-o",
+                    "nosuid,nodev",
+                    "--",
+                    "/dev/sdb1",
+                    "/tmp/usb"
+                ]
+                .map(String::from)
+                .to_vec(),
                 stdin: None,
             }
         );
@@ -654,7 +759,13 @@ mod tests {
         };
         assert!(mount(json!(["suid"]), "/tmp/usb", "ext4").is_err());
         assert!(mount(json!(["ro,suid"]), "/tmp/usb", "ext4").is_err());
-        assert!(mount(json!(["nosuid", "ro"]), "/tmp/usb", "ext4").is_ok());
+        let steps = mount(json!(["ro"]), "/tmp/usb", "ext4").unwrap();
+        let Step::Run { args, .. } = &steps[1] else {
+            panic!()
+        };
+        assert_eq!(args[3], "ro,nosuid,nodev", "nosuid and nodev are always on");
+        // Under a folder hearth could swap for a link.
+        assert!(mount(json!([]), "/tmp/open/usb", "ext4").is_err());
         assert!(mount(json!([]), "/etc", "ext4").is_err());
         assert!(mount(json!([]), "/tmp/../etc", "ext4").is_err());
         assert!(mount(json!([]), "/tmp/usb", "proc").is_err());
@@ -718,11 +829,21 @@ mod tests {
 
     #[test]
     fn samba_and_passwords_are_checked_and_never_logged() {
-        assert!(ask(
-            json!({ "op": "samba_conf", "shares": [{ "name": "media", "path": "/tmp" }] })
-        )
-        .is_ok());
-        for name in ["global", "x]\n[evil", ""] {
+        let share = |name: &str, path: &str, users: Value| {
+            ask(
+                json!({ "op": "samba_conf", "shares": [{ "name": name, "path": path, "users": users }] }),
+            )
+        };
+        let steps = share("media", "/tmp", json!(["alex"])).unwrap();
+        let Step::Write { text, .. } = &steps[0] else {
+            panic!()
+        };
+        assert!(text.contains("invalid users = root") && text.contains("wide links = no"));
+        // Only folders Hearth manages, and only people's accounts.
+        assert!(share("r", "/", json!([])).is_err());
+        assert!(share("r", "/tmp", json!(["root"])).is_err());
+        assert!(ask(json!({ "op": "smbpasswd", "username": "root", "password": "x" })).is_err());
+        for name in ["global", "homes", "x]\n[evil", ""] {
             assert!(ask(
                 json!({ "op": "samba_conf", "shares": [{ "name": name, "path": "/tmp" }] })
             )
@@ -748,6 +869,7 @@ mod tests {
             mkfs("/dev/sda", "/dev/sda").is_err(),
             "a whole disk with partitions"
         );
+        assert!(mkfs("/dev/sda3", "/dev/sda3").is_err(), "encrypted data");
     }
 
     #[test]
