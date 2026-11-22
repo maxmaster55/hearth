@@ -9,6 +9,8 @@ use crate::{dom, sheet, tiles, with, Ui};
 pub(crate) enum Purpose {
     Install,
     Edit,
+    /// A pasted file or `docker run` line, or a clone, as a new app.
+    Custom,
 }
 
 #[derive(Default)]
@@ -172,6 +174,11 @@ impl Ui {
                     "Install",
                 )
             }
+            Purpose::Custom => (
+                format!("Install {id}"),
+                "<p>This is the compose file that will be written. Check the image, ports and folders, then install. A missing folder is created only inside the data root or the app's own folder.</p>".to_owned(),
+                "Install",
+            ),
             Purpose::Edit => (
                 "Edit compose file".to_owned(),
                 "<p>Saving applies the file straight away: containers whose settings changed are recreated.</p>".to_owned(),
@@ -188,6 +195,7 @@ impl Ui {
             with(|ui| {
                 ui.request(match purpose {
                     Purpose::Install => ClientMsg::Install { id, compose: text },
+                    Purpose::Custom => ClientMsg::InstallCustom { name: id, text },
                     Purpose::Edit => ClientMsg::SaveCompose { id, text },
                 })
             });
@@ -209,7 +217,29 @@ impl TextValue for web_sys::HtmlElement {
     }
 }
 
+/// Asks for a compose file or a `docker run` line, and shows what it
+/// would install.
+fn ask_custom() {
+    let body = r#"<p>Paste a compose file, or one <code>docker run</code> line. You will see the compose file before anything is installed.</p>
+<label class="field">Name (optional for a run line with --name, or a file with name:)<input id="sheet-input" type="text" autocomplete="off"></label>
+<textarea id="sheet-compose" spellcheck="false" aria-label="Compose file or docker run line" placeholder="docker run -d --name whoami -p 8000:80 traefik/whoami"></textarea>"#;
+    sheet::ask("Custom install", body, "Preview", false, || {
+        let name = dom::input("sheet-input").value().trim().to_owned();
+        let text = dom::id("sheet-compose").unchecked_text();
+        if text.trim().is_empty() {
+            return;
+        }
+        with(|ui| {
+            ui.compose_for = Some(Purpose::Custom);
+            ui.request(ClientMsg::PreviewCustom { name, text });
+        });
+    });
+}
+
 pub(crate) fn wire() {
+    dom::listen_forever(&dom::id("store-custom"), "click", |_: web_sys::Event| {
+        ask_custom()
+    });
     dom::listen_forever(&dom::id("store-add"), "click", |_: web_sys::Event| {
         sheet::ask_text(
             "Add a store",

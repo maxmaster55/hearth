@@ -12,6 +12,7 @@ mod files;
 mod host;
 mod ops;
 mod preflight;
+mod runline;
 mod smart;
 mod sources;
 mod store;

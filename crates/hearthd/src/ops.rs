@@ -10,7 +10,7 @@ use crate::db::Store;
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
-use crate::{apps, notify, now, preflight, store, Shared};
+use crate::{apps, notify, now, preflight, runline, store, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
 /// Backups kept per app; older ones are deleted.
@@ -26,7 +26,9 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         ClientMsg::Restart { .. } => Some("it was not restarted"),
         ClientMsg::Update { .. } | ClientMsg::UpdateAll => Some("nothing was updated"),
         ClientMsg::CheckUpdates => Some("the registries were not checked"),
-        ClientMsg::Install { .. } => Some("nothing was installed"),
+        ClientMsg::Install { .. } | ClientMsg::InstallCustom { .. } => {
+            Some("nothing was installed")
+        }
         ClientMsg::SaveCompose { .. } => Some("nothing was saved"),
         ClientMsg::Remove { .. } => Some("nothing was removed"),
         ClientMsg::Backup { .. } => Some("nothing was backed up"),
@@ -38,6 +40,8 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::RemoveSource { .. }
         | ClientMsg::RefreshSources
         | ClientMsg::GetCompose { .. }
+        | ClientMsg::PreviewCustom { .. }
+        | ClientMsg::CloneApp { .. }
         | ClientMsg::Power { .. }
         | ClientMsg::SetNotify { .. }
         | ClientMsg::TestNotify => None,
@@ -170,12 +174,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::GetCompose { id, store: true } => {
             let text = store::compose(&shared.catalogs(), &id)
                 .ok_or("That app is no longer in the catalog.")?;
-            let path = shared.config.stacks.join(&id).join(apps::COMPOSE_NAMES[0]);
-            Ok(vec![ServerMsg::Compose {
-                id,
-                text,
-                path: path.display().to_string(),
-            }])
+            Ok(vec![compose_reply(shared, id, text)])
         }
         ClientMsg::GetCompose { id, store: false } => {
             let path = managed_file(shared, &id)?;
@@ -188,6 +187,20 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
             }])
         }
         ClientMsg::Install { id, compose } => install(shared, id, compose),
+        ClientMsg::PreviewCustom { name, text } => {
+            let (id, text) = custom(shared, &name, &text)?;
+            Ok(vec![compose_reply(shared, id, text)])
+        }
+        ClientMsg::InstallCustom { name, text } => {
+            let (id, text) = custom(shared, &name, &text)?;
+            install_file(shared, id, text)
+        }
+        ClientMsg::CloneApp { id, name } => {
+            let text = std::fs::read_to_string(managed_file(shared, &id)?)
+                .map_err(|e| format!("Cannot read the compose file: {e}"))?;
+            let id = new_app_id(shared, &name)?;
+            Ok(vec![compose_reply(shared, id, text)])
+        }
         ClientMsg::SaveCompose { id, text } => save_compose(shared, id, text),
         ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
         ClientMsg::Backup { id } => backup(shared, id),
@@ -493,6 +506,71 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     if let Some(reason) = found.meta.unavailable_reason() {
         return Err(reason);
     }
+    install_file(shared, id, compose)
+}
+
+/// A compose file to show before installing it as app `id`.
+fn compose_reply(shared: &Shared, id: String, text: String) -> ServerMsg {
+    let path = shared.config.stacks.join(&id).join(apps::COMPOSE_NAMES[0]);
+    ServerMsg::Compose {
+        id,
+        text,
+        path: path.display().to_string(),
+    }
+}
+
+/// An id for a new app from what the admin typed: a free stack folder and
+/// no containers already under that project name.
+fn new_app_id(shared: &Shared, name: &str) -> Result<String, String> {
+    let id = store::entry_id(name.trim())
+        .filter(|id| apps::valid_id(id))
+        .ok_or("Give the app a name made of letters, digits and dashes.")?;
+    let running = shared
+        .containers
+        .read()
+        .unwrap()
+        .iter()
+        .any(|c| apps::app_id(c) == id);
+    // A folder whose app was removed with its data kept may be reused.
+    if running || apps::compose_file(&shared.config.stacks.join(&id)).is_some() {
+        return Err(format!(
+            "There is already an app called {id}. Choose another name."
+        ));
+    }
+    Ok(id)
+}
+
+/// Pasted text as `(id, compose file)`. A `docker run` line is converted;
+/// a compose file is kept as it is. The name falls back to the line's
+/// `--name` or image, or to the file's own `name:`.
+fn custom(shared: &Shared, name: &str, text: &str) -> Result<(String, String), String> {
+    if runline::looks_like_run(text) {
+        let run = runline::parse(text)?;
+        let name = if name.trim().is_empty() {
+            run.suggested_name()
+        } else {
+            name.to_owned()
+        };
+        let id = new_app_id(shared, &name)?;
+        let file = run.compose(&id);
+        return Ok((id, file));
+    }
+    store::check_compose(text)?;
+    let own = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
+        .ok()
+        .and_then(|doc| doc.get("name")?.as_str().map(str::to_owned));
+    let name = match own {
+        _ if !name.trim().is_empty() => name.to_owned(),
+        Some(own) => own,
+        None => return Err("Give the app a name.".into()),
+    };
+    Ok((new_app_id(shared, &name)?, text.to_owned()))
+}
+
+/// Installs compose text as app `id`: the phase 3 checks, then the file
+/// exactly as confirmed, then `compose up`.
+fn install_file(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
+    let dir = shared.config.stacks.join(&id);
     store::check_compose(&compose)?;
     // The file as confirmed decides the engine, not the catalog's copy.
     let state = shared.engines.state();

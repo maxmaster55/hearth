@@ -8,7 +8,7 @@ pub mod net;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -457,6 +457,25 @@ pub enum ClientMsg {
     SaveCompose {
         id: String,
         text: String,
+    },
+    /// Turn pasted text (a compose file or one `docker run` line) into the
+    /// compose file a custom install would write. Answered with `Compose`,
+    /// whose `id` is the app id it would get. `name` may be empty.
+    PreviewCustom {
+        name: String,
+        text: String,
+    },
+    /// Install pasted text as app `name`: a compose file, or one
+    /// `docker run` line, which is converted first.
+    InstallCustom {
+        name: String,
+        text: String,
+    },
+    /// The compose file of managed app `id`, offered as a new app `name`.
+    /// Answered with `Compose`; installing it is an `InstallCustom`.
+    CloneApp {
+        id: String,
+        name: String,
     },
     /// Take an app down and forget it. Its data folder stays unless asked.
     Remove {

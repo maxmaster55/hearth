@@ -249,6 +249,7 @@ impl Ui {
         }
         if app.managed {
             action("edit", "Edit compose file", "");
+            action("clone", "Clone", "");
             action("backup", "Back up", "");
             action("remove", "Remove", "danger");
         }
@@ -317,6 +318,18 @@ impl Ui {
                 self.compose_for = Some(store::Purpose::Edit);
                 self.request(ClientMsg::GetCompose { id, store: false });
             }
+            "clone" => sheet::ask_text(
+                &format!("Clone {}", app.name),
+                "Name for the copy. Its compose file is copied; change ports and folders before installing it.",
+                &format!("{id}-copy"),
+                "Continue",
+                move |name| {
+                    with(|ui| {
+                        ui.compose_for = Some(store::Purpose::Custom);
+                        ui.request(ClientMsg::CloneApp { id, name });
+                    })
+                },
+            ),
             "terminal" => {
                 if let Some(container) = app.containers.first() {
                     dom::go(&format!("terminal/{}", container.id));

@@ -251,7 +251,7 @@ PROBE = r"""
       await rep("the store marks it installed", /Installed/.test($("#store-grid").textContent));
       location.hash = "#app/uptimekuma";
       await until(() => $("#app-name").textContent === "Uptime Kuma" && /Running/.test($("#app-sub").textContent));
-      await rep("the installed app has its page, icon and managed actions", acts() === "restart,pin,terminal,edit,backup,remove" && !!$("#app-avatar img"), acts());
+      await rep("the installed app has its page, icon and managed actions", acts() === "restart,pin,terminal,edit,clone,backup,remove" && !!$("#app-avatar img"), acts());
       $('[data-act="edit"]').click();
       await until(() => $("#sheet").open);
       await rep("its compose file opens in the editor", /3001:3001/.test($("#sheet-compose").value) && /stacks\/uptimekuma\/compose.yaml/.test($("#sheet-body").textContent));
@@ -269,6 +269,17 @@ PROBE = r"""
     } else {
       $("#sheet").close("cancel");
     }
+
+    // ---- Custom install: a pasted run line is shown as compose first ---------------
+    location.hash = "#store";
+    await until(() => !$("#store-custom").closest(".page").hidden);
+    $("#store-custom").click();
+    await until(() => $("#sheet").open && $("#sheet-title").textContent === "Custom install");
+    $("#sheet-compose").value = "docker run -d --name whoami -p 8000:80 traefik/whoami";
+    $("#sheet-ok").click();
+    await until(() => $("#sheet").open && $("#sheet-title").textContent === "Install whoami");
+    await rep("a pasted run line is previewed as a compose file", /image: traefik\/whoami/.test($("#sheet-compose").value) && /8000:80/.test($("#sheet-compose").value), $("#sheet-title").textContent);
+    $("#sheet").close("cancel");
 
     // ---- Files -------------------------------------------------------------------
     location.hash = "#files";
