@@ -10,6 +10,7 @@ mod home;
 mod jobs;
 mod palette;
 mod settings;
+mod storage;
 mod store;
 mod term;
 mod tiles;
@@ -114,6 +115,7 @@ pub(crate) struct Ui {
     pub(crate) app_page: app::Page,
     pub(crate) store: store::State,
     pub(crate) files: files::State,
+    pub(crate) storage: storage::State,
     filter: String,
     pub(crate) tiles: Vec<Tile>,
     disks: Vec<DiskRow>,
@@ -332,6 +334,7 @@ impl Ui {
             app_page: app::Page::default(),
             store: store::State::default(),
             files: files::State::default(),
+            storage: storage::State::default(),
             filter: "All".into(),
             tiles: Vec::new(),
             disks: Vec::new(),
@@ -443,6 +446,7 @@ impl Ui {
             ServerMsg::Store { apps, sources } => self.on_store(apps, sources),
             ServerMsg::Compose { id, text, path } => self.on_compose(id, text, path),
             ServerMsg::Settings { notify_url } => self.on_settings(notify_url),
+            ServerMsg::Storage(storage) => self.on_storage(storage),
         }
     }
 
@@ -728,6 +732,7 @@ impl Ui {
             "files" => self.open_files(),
             "terminal" => self.open_terminal(),
             "settings" => self.open_settings(),
+            "storage" => self.open_storage(),
             _ => {}
         }
     }
@@ -1093,6 +1098,7 @@ fn wire_page() {
     files::wire();
     term::wire();
     settings::wire();
+    storage::wire();
     palette::wire();
 
     dom::listen_forever(&window, "pointermove", |e: PointerEvent| {

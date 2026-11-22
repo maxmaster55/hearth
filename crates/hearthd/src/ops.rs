@@ -10,7 +10,7 @@ use crate::db::{Installed, Store};
 use crate::docker::{self, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
-use crate::{apps, notify, now, preflight, runline, store, Shared};
+use crate::{apps, disks, notify, now, preflight, runline, store, Shared};
 
 pub const NOTIFY_KEY: &str = "notify_url";
 /// Backups kept per app; older ones are deleted.
@@ -44,7 +44,12 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::CloneApp { .. }
         | ClientMsg::Power { .. }
         | ClientMsg::SetNotify { .. }
-        | ClientMsg::TestNotify => None,
+        | ClientMsg::TestNotify
+        | ClientMsg::Storage
+        | ClientMsg::Mount { .. }
+        | ClientMsg::Unmount { .. }
+        | ClientMsg::KeepStorage { .. }
+        | ClientMsg::SetUsbAutomount { .. } => None,
     }
 }
 
@@ -219,6 +224,11 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
         ClientMsg::Backup { id } => backup(shared, id),
         ClientMsg::Power { action } => power(shared, action).await,
+        ClientMsg::Storage => disks::page(shared).await,
+        ClientMsg::Mount { device, target } => disks::mount(shared, device, target).await,
+        ClientMsg::Unmount { target } => disks::unmount(shared, target).await,
+        ClientMsg::KeepStorage { keep } => disks::keep(shared, keep).await,
+        ClientMsg::SetUsbAutomount { on } => disks::set_usb(shared, on).await,
         ClientMsg::SetNotify { url } => {
             let url = notify::check_url(&url)?;
             if !shared.db.set(NOTIFY_KEY, &url) {

@@ -145,6 +145,7 @@ async fn read_machine() -> Machine {
         foreign_units: units(false),
         users: people(),
         root_only,
+        usb_tools: find("udevil").is_some() && find("devmon").is_some(),
     }
 }
 

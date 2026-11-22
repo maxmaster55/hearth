@@ -73,7 +73,15 @@ pub enum Request {
     RestartUnit {
         unit: String,
     },
+    /// Turns USB auto-mount on or off: devmon, from the udevil package,
+    /// running as `hearth` (what CasaOS's installer sets up).
+    UsbAutomount {
+        enable: bool,
+    },
 }
+
+/// The devmon instance that mounts USB disks for Hearth.
+pub const DEVMON_UNIT: &str = "devmon@hearth.service";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,6 +222,8 @@ pub struct Machine {
     /// helper mounts at, mounts, shares or pools must be, so `hearth`
     /// cannot swap one for a link between the check and the use.
     pub root_only: fn(&Path) -> bool,
+    /// Whether `udevil` and `devmon` are installed.
+    pub usb_tools: bool,
 }
 
 /// One block device from lsblk.
@@ -350,6 +360,31 @@ fn mount_place(conf: &Conf, path: &Path) -> bool {
             .is_some_and(|root| path.starts_with(root))
 }
 
+/// Refuses a mount point that would hide something: it must be an empty
+/// folder, or not exist yet. Under the data root it must be one of the
+/// root's own folders that already exists, so a mount never invents a
+/// folder apps do not know.
+fn empty_spot(conf: &Conf, target: &Path) -> Result<(), String> {
+    let root = conf.data_root.as_deref();
+    if root.is_some_and(|root| target.starts_with(root))
+        && (target.parent() != root || !target.is_dir())
+    {
+        return Err(format!(
+            "{} is not an existing folder directly in the data root",
+            target.display()
+        ));
+    }
+    match std::fs::read_dir(target).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "{} is not empty, and mounting there would hide what is in it",
+            target.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(format!("{} is not a folder", target.display())),
+    }
+}
+
 /// Refuses `path` unless every folder above it can be changed by root
 /// alone, so what was checked is what gets used, and unless it is on a
 /// local file system, where owner and mode mean that.
@@ -475,7 +510,14 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                         .iter()
                         .find(|block| block.name == source && source.starts_with("/dev/"))
                         .ok_or_else(|| format!("{source} is not a disk this machine lists"))?;
-                    if !matches!(block.kind.as_str(), "part" | "crypt" | "lvm") || block.mounted {
+                    // A whole disk counts when it holds a file system and
+                    // no partitions, as some USB sticks do.
+                    let kind_ok = match block.kind.as_str() {
+                        "part" | "crypt" | "lvm" => true,
+                        "disk" => !block.children,
+                        _ => false,
+                    };
+                    if !kind_ok || block.mounted {
                         return Err(format!("{source} is not an unmounted partition"));
                     }
                 }
@@ -500,6 +542,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                     target.display()
                 ));
             }
+            empty_spot(conf, &target)?;
             // Whatever was asked, nothing on it runs as another user or
             // reaches a device: a disk or a server could carry a setuid
             // root program otherwise.
@@ -717,6 +760,19 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             }
             vec![run(Program::Systemctl, vec!["restart", "--", &unit])]
         }
+        Request::UsbAutomount { enable } => {
+            if !machine.usb_tools {
+                return Err(
+                    "USB auto-mount needs the udevil package (it brings udevil and devmon). Install it, then try again."
+                        .into(),
+                );
+            }
+            let verb = if enable { "enable" } else { "disable" };
+            vec![run(
+                Program::Systemctl,
+                vec![verb, "--now", "--", DEVMON_UNIT],
+            )]
+        }
     })
 }
 
@@ -733,7 +789,8 @@ mod tests {
                     { "name": "/dev/sda2", "type": "part", "fstype": null, "mountpoints": [null] },
                     { "name": "/dev/sda3", "type": "part", "fstype": "crypto_LUKS", "mountpoints": [null] }
                 ]},
-                { "name": "/dev/sdb1", "type": "part", "fstype": "ext4", "mountpoint": null }
+                { "name": "/dev/sdb1", "type": "part", "fstype": "ext4", "mountpoint": null },
+                { "name": "/dev/sdc", "type": "disk", "fstype": "vfat", "mountpoints": [null] }
             ]}),
             findmnt: json!({ "filesystems": [
                 { "target": "/", "source": "/dev/sda1", "fstype": "ext4" },
@@ -749,7 +806,16 @@ mod tests {
             foreign_units: vec!["mnt-admin.mount".into()],
             users: vec!["alex".into()],
             root_only: |path| !path.starts_with("/tmp/open"),
+            usb_tools: true,
         }
+    }
+
+    /// A new, empty folder directly in the fixture's data root (`/tmp`).
+    fn spot(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("hearth-priv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        dir.canonicalize().unwrap().display().to_string()
     }
 
     fn ask(json: Value) -> Result<Vec<Step>, String> {
@@ -766,8 +832,9 @@ mod tests {
 
     #[test]
     fn a_mount_source_must_be_a_listed_disk() {
+        let usb = spot("source");
         let mount = |source: &str| {
-            ask(json!({ "op": "mount", "source": source, "target": "/tmp/usb", "fstype": "ext4" }))
+            ask(json!({ "op": "mount", "source": source, "target": usb, "fstype": "ext4" }))
         };
         for bad in [
             "/etc/passwd",
@@ -784,32 +851,58 @@ mod tests {
             steps[1],
             Step::Run {
                 program: Program::Mount,
-                args: [
-                    "-t",
-                    "ext4",
-                    "-o",
-                    "nosuid,nodev",
-                    "--",
-                    "/dev/sdb1",
-                    "/tmp/usb"
-                ]
-                .map(String::from)
-                .to_vec(),
+                args: ["-t", "ext4", "-o", "nosuid,nodev", "--", "/dev/sdb1", &usb]
+                    .map(String::from)
+                    .to_vec(),
                 stdin: None,
             }
         );
+        // A whole disk with a file system and no partitions is mountable.
+        assert!(mount("/dev/sdc").is_ok());
+        std::fs::remove_dir(&usb).unwrap();
+    }
+
+    #[test]
+    fn a_mount_point_must_be_empty_and_known() {
+        let usb = spot("empty");
+        let mount = |target: &str| {
+            ask(json!({ "op": "mount", "source": "/dev/sdb1", "target": target, "fstype": "ext4" }))
+        };
+        assert!(mount(&usb).is_ok());
+        std::fs::write(Path::new(&usb).join("photo.jpg"), "x").unwrap();
+        assert!(mount(&usb).unwrap_err().contains("not empty"));
+        // Under the data root, only a folder that is already there.
+        assert!(mount("/tmp/hearth-priv-not-made").is_err());
+        assert!(mount(&format!("{usb}/deeper")).is_err());
+        std::fs::remove_dir_all(&usb).unwrap();
+    }
+
+    #[test]
+    fn usb_automount_needs_udevil() {
+        let steps = ask(json!({ "op": "usb_automount", "enable": true })).unwrap();
+        assert_eq!(
+            steps[0].describe(),
+            format!("run systemctl enable --now -- {DEVMON_UNIT}")
+        );
+        let mut bare = machine();
+        bare.usb_tools = false;
+        let request = serde_json::from_value(json!({ "op": "usb_automount", "enable": false }));
+        let err = plan(request.unwrap(), &bare).unwrap_err();
+        assert!(err.contains("udevil"));
     }
 
     #[test]
     fn mount_options_and_places_are_checked() {
+        let usb = spot("options");
+        let usb = usb.as_str();
         let mount = |options: Value, target: &str, fstype: &str| {
             ask(
                 json!({ "op": "mount", "source": "/dev/sdb1", "target": target, "fstype": fstype, "options": options }),
             )
         };
-        assert!(mount(json!(["suid"]), "/tmp/usb", "ext4").is_err());
-        assert!(mount(json!(["ro,suid"]), "/tmp/usb", "ext4").is_err());
-        let steps = mount(json!(["ro"]), "/tmp/usb", "ext4").unwrap();
+        assert!(mount(json!(["suid"]), usb, "ext4").is_err());
+        assert!(mount(json!(["ro,suid"]), usb, "ext4").is_err());
+        let steps = mount(json!(["ro"]), usb, "ext4").unwrap();
         let Step::Run { args, .. } = &steps[1] else {
             panic!()
         };
@@ -819,17 +912,18 @@ mod tests {
         assert!(mount(json!([]), "/tmp/nas/usb", "ext4").is_err());
         assert!(mount(json!([]), "/etc", "ext4").is_err());
         assert!(mount(json!([]), "/tmp/../etc", "ext4").is_err());
-        assert!(mount(json!([]), "/tmp/usb", "proc").is_err());
+        assert!(mount(json!([]), usb, "proc").is_err());
         // Something is already mounted at the data root itself here.
         assert!(mount(json!([]), "/tmp", "ext4").is_err());
         assert!(ask(
-            json!({ "op": "mount", "source": "nas:/export", "target": "/tmp/nfs", "fstype": "nfs" })
+            json!({ "op": "mount", "source": "nas:/export", "target": usb, "fstype": "nfs" })
         )
         .is_ok());
         assert!(ask(
-            json!({ "op": "mount", "source": "/dev/sdb1", "target": "/tmp/nfs", "fstype": "nfs" })
+            json!({ "op": "mount", "source": "/dev/sdb1", "target": usb, "fstype": "nfs" })
         )
         .is_err());
+        std::fs::remove_dir(usb).unwrap();
     }
 
     #[test]

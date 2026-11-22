@@ -193,6 +193,19 @@
     <section class="panel" aria-label="Disks" data-enter>
       <div class="disks" id="disks"></div>
     </section>
+    <section class="panel" aria-label="Devices" data-enter>
+      <div class="panel-head"><h2>Devices</h2></div>
+      <div class="keep" id="storage-keep" role="status" hidden>
+        <span id="storage-keep-text"></span>
+        <span class="keep-actions"><button class="primary small" id="storage-keep-yes" type="button">Keep</button><button class="more" id="storage-keep-no" type="button">Undo now</button></span>
+      </div>
+      <div class="source" id="usb-row" hidden>
+        <div><div class="device-name">USB auto-mount</div><p id="usb-text"></p></div>
+        <button class="switch" id="usb-switch" role="switch" aria-checked="false" aria-label="USB auto-mount" type="button"><span class="track"><span class="knob"></span></span></button>
+      </div>
+      <div class="devices" id="devices"></div>
+      <p class="empty" id="devices-off" hidden>Disk controls are off. Start hearthd with --allow-mount to list, mount and unmount disks here.</p>
+    </section>
   </div>
 
   <div class="page" data-page="activity" hidden>

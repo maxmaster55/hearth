@@ -366,6 +366,15 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 /* The stores the catalog comes from */
 .panel-head .more+.more{margin-left:12px}
 .sources{display:flex;flex-direction:column;gap:16px}
+.devices{display:flex;flex-direction:column;gap:24px;margin-top:16px}
+.device{display:flex;flex-direction:column;gap:12px}
+.device-size{margin:-8px 0 0;color:var(--mut);font-size:14px}
+.device-name{font-weight:600;overflow-wrap:anywhere}
+.device .source{padding-left:16px;border-left:2px solid var(--s2)}
+.device-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.keep{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:12px 0;padding:12px 16px;border-radius:16px;background:var(--a3);color:var(--ona3);font-weight:600}
+.keep-actions{display:flex;gap:8px}
+#usb-row{margin-top:12px}
 .source{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
 .source p{margin:2px 0 0;color:var(--mut);font-size:14px;overflow-wrap:anywhere}
 .source .path{font-size:13px}
