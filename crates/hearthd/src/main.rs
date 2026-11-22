@@ -23,6 +23,7 @@ mod smart;
 mod sources;
 mod store;
 mod term;
+mod update;
 mod ws;
 
 use std::collections::{HashMap, HashSet};
@@ -104,6 +105,8 @@ pub struct Shared {
     pub health: RwLock<HashMap<String, DiskHealth>>,
     /// A mount, unmount, pool or share change waiting for Keep.
     pub mounts: disks::Staging,
+    /// Hearth's own next release.
+    pub release: update::State,
 }
 
 impl Shared {
@@ -432,7 +435,10 @@ Off unless asked for, because each is as powerful as a root shell:
                     hearth-priv; /etc/hearth/helper.conf must say
                     allow_power = true as well
   --allow-mount     list disks, mount and unmount them, and turn USB
-                    auto-mount on or off, through hearth-priv";
+                    auto-mount on or off, through hearth-priv; helper.conf
+                    must say allow_mount = true as well
+
+  -V, --version     print the version and exit";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -480,6 +486,10 @@ fn parse_args() -> Result<Args, String> {
             "--allow-terminal" => args.terminal = true,
             "--allow-power" => args.power = true,
             "--allow-mount" => args.mount = true,
+            "-V" | "--version" => {
+                println!("hearthd {}", update::current());
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!("{HELP}");
                 std::process::exit(0);
@@ -679,6 +689,7 @@ async fn main() {
         buildx_reported: Default::default(),
         health: RwLock::default(),
         mounts: disks::staging(),
+        release: update::State::default(),
     });
 
     tokio::spawn(host::sample_loop(shared.clone()));
@@ -687,6 +698,7 @@ async fn main() {
     tokio::spawn(update_loop(shared.clone()));
     tokio::spawn(smart_loop(shared.clone()));
     tokio::spawn(source_loop(shared.clone()));
+    tokio::spawn(update::check_loop(shared.clone()));
 
     let router = Router::new()
         .route("/ws", get(ws::upgrade))

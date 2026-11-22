@@ -1,12 +1,14 @@
-//! The settings page: notifications, updates, people, password, power.
+//! The settings page: notifications, updates, Hearth's own release,
+//! people, password, power.
 
-use hearth_proto::{ClientMsg, PowerAction};
+use hearth_proto::{ClientMsg, HearthRelease, PowerAction};
 
 use crate::{dom, sheet, with, Ui};
 
 impl Ui {
     pub(crate) fn open_settings(&mut self) {
-        self.request(ClientMsg::Accounts);
+        self.load(ClientMsg::Accounts);
+        self.load(ClientMsg::HearthRelease);
         dom::input("notify-url").set_value(&self.notify_url);
         let power = self.caps.power;
         dom::id("power-actions").set_hidden(!power);
@@ -41,6 +43,16 @@ impl Ui {
         about.push(' ');
         about.push_str(&feature(self.caps.mount, "Disk controls", "--allow-mount"));
         dom::text(&dom::id("about-text"), &about);
+    }
+
+    pub(crate) fn on_hearth_release(&mut self, release: HearthRelease) {
+        let text = if release.text.is_empty() {
+            format!("This is Hearth {}. Hearth looks for a new release once a day when systemd runs it.", release.current)
+        } else {
+            release.text
+        };
+        dom::text(&dom::id("hearth-release-text"), &text);
+        dom::id("update-hearth").set_hidden(!(release.ready && release.can_apply));
     }
 
     pub(crate) fn on_accounts(&mut self, names: Vec<String>, samba: bool) {
@@ -95,6 +107,19 @@ pub(crate) fn wire() {
     });
     dom::listen_forever(&dom::id("check-updates"), "click", |_: web_sys::Event| {
         with(|ui| ui.request(ClientMsg::CheckUpdates));
+    });
+    dom::listen_forever(&dom::id("check-hearth"), "click", |_: web_sys::Event| {
+        dom::text(&dom::id("hearth-release-text"), "Looking for a new Hearth…");
+        with(|ui| ui.request(ClientMsg::CheckHearth));
+    });
+    dom::listen_forever(&dom::id("update-hearth"), "click", |_: web_sys::Event| {
+        sheet::ask(
+            "Update Hearth?",
+            "<p>Hearth installs the new version and restarts into it. The page reconnects in a few seconds; your apps keep running.</p>",
+            "Update",
+            false,
+            || with(|ui| ui.request(ClientMsg::UpdateHearth)),
+        );
     });
     dom::listen_forever(&dom::id("account-add"), "click", |_: web_sys::Event| {
         let body = r#"<label class="field">Name<input id="account-name" type="text" maxlength="31" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>

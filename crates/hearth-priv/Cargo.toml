@@ -9,4 +9,6 @@ license.workspace = true
 hearth-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# O_NOFOLLOW and O_NONBLOCK, to open a file the hearth user can swap.
+libc = "0.2"
 tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "process", "time"] }

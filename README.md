@@ -82,6 +82,31 @@ outlines morph with `weave-geometry`, charts are
 mascot is [material-mascot](https://github.com/maxmaster55/material-mascot)'s
 `mascot-core`, painted on a canvas in the theme's colour.
 
+## Install on a server
+
+On Debian, Ubuntu or Raspberry Pi OS (amd64 or arm64), as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/maxmaster55/hearth/main/scripts/install.sh | sudo sh
+```
+
+It installs Docker Engine unless Docker already runs, the tools the disk
+and share pages use (Samba, mergerfs, udevil and the like), and Hearth's
+latest release. `hearthd` runs as the `hearth` system user under
+`hearthd.service`, on port 80, or 8787 when 80 is taken; its root helper
+runs under `hearth-priv.socket`. Terminal, files, power and disks stay off,
+and the script prints how to turn power or disks on. `--engine kiri` drives
+[Kiri](https://runkiri.com) instead of Docker, and `--print-unit` shows the
+unit this machine would get without changing anything.
+
+Settings looks for a new release once a day and installs it when you say
+so: the download must match its published sha256, the old binary is kept
+as `hearthd.prev`, and Hearth restarts into the new one. Pre-releases are
+skipped. `hearth-uninstall` removes Hearth and keeps its data;
+`--purge` deletes `/var/lib/hearth` as well, never `/DATA`.
+
+`sh scripts/release.sh` builds the release tarball for this machine.
+
 ## Build and run
 
 ```sh
@@ -324,6 +349,9 @@ Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
 - **Hearth's root work is one narrow door.** `hearth-priv` takes a fixed
   list of operations, re-reads the disks and mounts itself, refuses `..`,
   option-like names and unknown fields, and never logs a password.
+  `/etc/hearth/helper.conf` turns power, disks and self-update on or off.
+  Self-update lets the `hearth` account replace `hearthd`, which runs as
+  `hearth` anyway; it never replaces the helper.
 - **Beacon runs as root**, and so do the dnsmasq and hostapd it starts.
   Its page is reachable from the home network and the VPN, never from the
   internet side.
@@ -331,9 +359,10 @@ Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
   settings export. A VPN device's key is shown once, when you add it, and
   is not stored.
 
-To reset a password, stop the server, run
-`sqlite3 <data>/hearth.db "DELETE FROM meta WHERE key = 'password_hash'"`
-(`beacon.db` for Beacon), and start it again.
+To start Hearth's logins over, stop the server, run
+`sqlite3 <data>/hearth.db "DELETE FROM users"`, and start it again: the
+next visit names the first person. For Beacon, run
+`sqlite3 <data>/beacon.db "DELETE FROM meta WHERE key = 'password_hash'"`.
 
 ## Check it
 
@@ -345,6 +374,8 @@ python3 scripts/check-web.py          # Hearth's page in headless Firefox
 python3 scripts/check-net-server.py   # beacond end to end, in demo mode
 python3 scripts/check-net-web.py      # Beacon's page in headless Firefox
 python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
+sh scripts/check-install.sh           # the installer's unit and checks, changing nothing
+sudo python3 scripts/check-samba.py --yes  # shares and accounts on real Samba
 ```
 
 `check-docker.py` installs, starts, stops, reads logs, checks for updates,

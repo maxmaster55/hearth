@@ -21,6 +21,18 @@ pub const SAMBA_FILE: &str = "/etc/samba/hearth.conf";
 pub const SAMBA_MAIN: &str = "/etc/samba/smb.conf";
 pub const SAMBA_INCLUDE: &str = "include = /etc/samba/hearth.conf";
 
+/// Where the helper unpacks a release: on disk, not in /run's memory, in a
+/// folder only root can enter.
+pub const UNPACK_DIR: &str = "/var/lib/hearth-priv/update";
+/// What an update replaces, and the top folder in the release tarball that
+/// holds the new copies.
+pub const INSTALLED: [(&str, &str); 3] = [
+    ("hearthd", places::INSTALL_BIN),
+    ("web", "/usr/local/share/hearth/web"),
+    ("catalog", "/usr/local/share/hearth/catalog"),
+];
+pub const RELEASE_TOP: &str = "hearth";
+
 const MOUNT_OPTIONS: [&str; 6] = ["defaults", "ro", "rw", "noexec", "nosuid", "nodev"];
 /// File systems whose folders a server elsewhere controls: their owner and
 /// mode say nothing about who can swap them.
@@ -95,6 +107,32 @@ pub enum Request {
     UsbAutomount {
         enable: bool,
     },
+    /// Installs the release hearthd left at `UPDATE_FILE` in
+    /// `INSTALL_DATA` (kit's `places`) over
+    /// [`INSTALLED`], keeping each old copy as `.prev`, and restarts
+    /// `hearthd.service`. The helper itself is not replaced: only the
+    /// installer does that.
+    UpdateHearth {},
+}
+
+impl Request {
+    /// Whether this changes disks, mounts, shares or the accounts Samba
+    /// uses, which `allow_mount` in the conf file must allow.
+    fn storage(&self) -> bool {
+        matches!(
+            self,
+            Request::Mount { .. }
+                | Request::Umount { .. }
+                | Request::WriteMount { .. }
+                | Request::SambaConf { .. }
+                | Request::Smbpasswd { .. }
+                | Request::Smbcontrol {}
+                | Request::MkfsExt4 { .. }
+                | Request::AddPerson { .. }
+                | Request::RemovePerson { .. }
+                | Request::UsbAutomount { .. }
+        )
+    }
 }
 
 /// The devmon instance that mounts USB disks for Hearth.
@@ -136,6 +174,7 @@ pub enum Program {
     Useradd,
     Userdel,
     Passwd,
+    Tar,
 }
 
 impl Program {
@@ -152,6 +191,7 @@ impl Program {
             Program::Useradd => "useradd",
             Program::Userdel => "userdel",
             Program::Passwd => "passwd",
+            Program::Tar => "tar",
         }
     }
 }
@@ -193,6 +233,25 @@ pub enum Step {
         path: PathBuf,
         line: String,
     },
+    /// Copies the regular file `archive` (never through a symlink) into
+    /// `into`, a new folder only root can enter, as `release.tar.gz`.
+    TakeArchive {
+        archive: PathBuf,
+        into: PathBuf,
+    },
+    /// Copies `from` over `to` (a file or a folder, refusing symlinks),
+    /// keeping what was there as `to.prev`.
+    Replace {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// Checks that each of [`INSTALLED`] is in the unpacked release, as a
+    /// file or folder like the one it replaces, holding nothing but plain
+    /// files and folders, so no replacement starts that cannot finish.
+    CheckRelease,
+    /// Removes [`UNPACK_DIR`]. The helper also does this when an update
+    /// fails partway.
+    ClearUnpacked,
 }
 
 impl Step {
@@ -217,6 +276,14 @@ impl Step {
                     .join(", ")
             ),
             Step::AddLine { path, line } => format!("add \"{line}\" to {}", path.display()),
+            Step::TakeArchive { archive, into } => {
+                format!("copy {} into {}", archive.display(), into.display())
+            }
+            Step::Replace { from, to } => {
+                format!("replace {} with {}", to.display(), from.display())
+            }
+            Step::CheckRelease => "check the unpacked release".into(),
+            Step::ClearUnpacked => format!("remove {UNPACK_DIR}"),
         }
     }
 }
@@ -227,6 +294,10 @@ pub struct Conf {
     pub data_root: Option<PathBuf>,
     pub stacks: Option<PathBuf>,
     pub allow_power: bool,
+    /// Disks, mounts, pools, shares and Samba accounts.
+    pub allow_mount: bool,
+    /// Installing a release hearthd downloaded and checked.
+    pub allow_update: bool,
 }
 
 impl Conf {
@@ -243,6 +314,8 @@ impl Conf {
                 "data_root" if value.starts_with('/') => conf.data_root = Some(value.into()),
                 "stacks" if value.starts_with('/') => conf.stacks = Some(value.into()),
                 "allow_power" => conf.allow_power = value == "true",
+                "allow_mount" => conf.allow_mount = value == "true",
+                "allow_update" => conf.allow_update = value == "true",
                 _ => {}
             }
         }
@@ -559,6 +632,12 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
         args: args.into_iter().map(str::to_owned).collect(),
         secret: None,
     };
+    if request.storage() && !conf.allow_mount {
+        return Err(
+            "Disks and shares are off in /etc/hearth/helper.conf (allow_mount = true turns them on)."
+                .into(),
+        );
+    }
     Ok(match request {
         Request::Mount {
             source,
@@ -979,6 +1058,55 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             }
         }
         Request::DaemonReload {} => vec![run(Program::Systemctl, vec!["daemon-reload"])],
+        Request::UpdateHearth {} => {
+            if !conf.allow_update {
+                return Err(
+                    "Updates are off in /etc/hearth/helper.conf (allow_update = true turns them on)."
+                        .into(),
+                );
+            }
+            let unpacked = Path::new(UNPACK_DIR);
+            let archive = unpacked.join("release.tar.gz");
+            let mut steps = vec![
+                Step::TakeArchive {
+                    archive: Path::new(places::INSTALL_DATA).join(places::UPDATE_FILE),
+                    into: unpacked.into(),
+                },
+                Step::Run {
+                    program: Program::Tar,
+                    args: [
+                        "--extract",
+                        "--gzip",
+                        "--no-same-owner",
+                        "--no-same-permissions",
+                        "--file",
+                    ]
+                    .iter()
+                    .map(|a| a.to_string())
+                    .chain([
+                        archive.display().to_string(),
+                        "--directory".into(),
+                        UNPACK_DIR.into(),
+                    ])
+                    .collect(),
+                    secret: None,
+                },
+                Step::CheckRelease,
+            ];
+            for (name, to) in INSTALLED {
+                steps.push(Step::Replace {
+                    from: unpacked.join(RELEASE_TOP).join(name),
+                    to: to.into(),
+                });
+            }
+            steps.push(Step::ClearUnpacked);
+            // Without waiting, so this reply reaches hearthd before it stops.
+            steps.push(run(
+                Program::Systemctl,
+                vec!["restart", "--no-block", "--", "hearthd.service"],
+            ));
+            steps
+        }
         Request::RestartUnit { unit } => {
             let rclone = unit
                 .strip_prefix("rclone@")
@@ -1081,6 +1209,8 @@ mod tests {
                 data_root: Some("/tmp".into()),
                 stacks: None,
                 allow_power: false,
+                allow_mount: true,
+                allow_update: false,
             },
             own_units: vec!["mnt-hearth-pool.mount".into()],
             foreign_units: vec!["mnt-admin.mount".into()],
@@ -1516,15 +1646,60 @@ mod tests {
     #[test]
     fn the_conf_file_is_read() {
         let conf = Conf::parse(
-            "data_root = /DATA\n# allow_power = true\nallow_power=true\nstacks = relative\n",
+            "data_root = /DATA\n# allow_power = true\nallow_power=true\nstacks = relative\nallow_mount = false\nallow_update = true\n",
         );
         assert_eq!(
             conf,
             Conf {
                 data_root: Some("/DATA".into()),
                 stacks: None,
-                allow_power: true
+                allow_power: true,
+                allow_mount: false,
+                allow_update: true,
             }
+        );
+    }
+
+    #[test]
+    fn storage_needs_allow_mount() {
+        let mut m = machine();
+        m.conf.allow_mount = false;
+        for request in [
+            json!({ "op": "smbcontrol" }),
+            json!({ "op": "add_person", "username": "dana" }),
+            json!({ "op": "umount", "target": "/mnt/hearth/media" }),
+            json!({ "op": "usb_automount", "enable": true }),
+        ] {
+            let refused = plan(serde_json::from_value(request.clone()).unwrap(), &m);
+            assert!(
+                refused.is_err_and(|e| e.contains("allow_mount")),
+                "{request}"
+            );
+        }
+        assert!(plan(serde_json::from_value(json!({ "op": "daemon_reload" })).unwrap(), &m).is_ok());
+    }
+
+    #[test]
+    fn an_update_unpacks_where_only_root_goes_and_keeps_the_old_copies() {
+        assert!(ask(json!({ "op": "update_hearth" }))
+            .is_err_and(|e| e.contains("allow_update")));
+        assert!(ask(json!({ "op": "update_hearth", "archive": "/etc/shadow" })).is_err());
+        let mut m = machine();
+        m.conf.allow_update = true;
+        let steps = plan(serde_json::from_value(json!({ "op": "update_hearth" })).unwrap(), &m).unwrap();
+        let described: Vec<String> = steps.iter().map(Step::describe).collect();
+        assert_eq!(
+            described,
+            [
+                "copy /var/lib/hearth/update/hearth.tar.gz into /var/lib/hearth-priv/update",
+                "run tar --extract --gzip --no-same-owner --no-same-permissions --file /var/lib/hearth-priv/update/release.tar.gz --directory /var/lib/hearth-priv/update",
+                "check the unpacked release",
+                "replace /usr/local/bin/hearthd with /var/lib/hearth-priv/update/hearth/hearthd",
+                "replace /usr/local/share/hearth/web with /var/lib/hearth-priv/update/hearth/web",
+                "replace /usr/local/share/hearth/catalog with /var/lib/hearth-priv/update/hearth/catalog",
+                "remove /var/lib/hearth-priv/update",
+                "run systemctl restart --no-block -- hearthd.service",
+            ]
         );
     }
 }
