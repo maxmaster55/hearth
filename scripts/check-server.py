@@ -797,6 +797,8 @@ LSBLK = {"blockdevices": [
     {"name": "/dev/sdb", "type": "disk", "size": 32010928128, "fstype": None, "label": None, "model": "Ultra Fit",
      "tran": "usb", "mountpoints": [None], "children": [
         {"name": "/dev/sdb1", "type": "part", "size": 32009879552, "fstype": "exfat", "label": "PHOTOS", "model": None,
+         "tran": None, "mountpoints": [None]},
+        {"name": "/dev/sdb2", "type": "part", "size": 1048576, "fstype": None, "parttype": "0x83", "label": None, "model": None,
          "tran": None, "mountpoints": [None]}]},
     {"name": "/dev/sdc", "type": "disk", "size": 4000787030016, "fstype": "ext4", "label": "old", "model": "WDC",
      "tran": "sata", "mountpoints": ["/mnt/hearth/old"]},
@@ -878,6 +880,24 @@ def disks(hearthd):
             ws.send({"type": "set_usb_automount", "on": True})
             ws.wait(lambda m: m["type"] == "event" and "USB auto-mount is on" in m["text"])
             check("USB auto-mount goes through the helper", seen[-1] == {"op": "usb_automount", "enable": True}, seen)
+
+            asked = len(seen)
+            ws.send({"type": "format", "device": "/dev/sdb2", "confirm": "/dev/sdb", "target": ""})
+            error = ws.of("error")
+            check("a format with the wrong device typed changes nothing", error and "Nothing was changed" in error["text"]
+                  and len(seen) == asked, error)
+            ws.send({"type": "format", "device": "/dev/sdb1", "confirm": "/dev/sdb1", "target": ""})
+            error = ws.of("error")
+            check("a partition holding a file system is not formatted", error and "not an empty data partition" in error["text"]
+                  and len(seen) == asked, error)
+            ws.send({"type": "format", "device": "/dev/sdb2", "confirm": "/dev/sdb2", "target": "/etc/new"})
+            error = ws.of("error")
+            check("a bad folder to mount at is refused before the format", error and "Nothing was changed" in error["text"]
+                  and len(seen) == asked, error)
+            ws.send({"type": "format", "device": "/dev/sdb2", "confirm": "/dev/sdb2", "target": ""})
+            state, _ = ws.job("Formatting /dev/sdb2")
+            check("an empty partition is formatted through the helper, as a job", state == "done"
+                  and seen[asked:] == [{"op": "mkfs_ext4", "device": "/dev/sdb2", "confirm": "/dev/sdb2"}], (state, seen[asked:]))
             ws.sock.close()
         finally:
             listener.close()

@@ -62,6 +62,13 @@ fn device_row(device: &BlockDev, pool: &[String]) -> String {
             ));
         }
     }
+    if device.formattable {
+        buttons.push_str(&format!(
+            r#"<button class="more" data-format="{}" data-folder="{}" type="button">Format</button>"#,
+            dom::esc(&device.path),
+            dom::esc(&folder_name(device))
+        ));
+    }
     if device.mountable {
         buttons.push_str(&format!(
             r#"<button class="more" data-mount="{}" data-folder="{}" type="button">Mount</button>"#,
@@ -221,25 +228,58 @@ fn on_disk(storage: &Storage, device: &BlockDev, disk: &str) -> bool {
     false
 }
 
+/// Where new mounts go, as the server said.
+fn mount_base() -> String {
+    let mut base = String::new();
+    with(|ui| {
+        if let Some(storage) = &ui.storage.storage {
+            base = storage.mount_base.clone();
+        }
+    });
+    base
+}
+
 pub(crate) fn wire() {
     dom::listen_forever(&dom::id("devices"), "click", |e: web_sys::Event| {
         if let Some(button) = dom::hit(&e, "[data-mount]") {
             let device = button.get_attribute("data-mount").unwrap_or_default();
             let folder = button.get_attribute("data-folder").unwrap_or_default();
-            let mut base = String::new();
-            with(|ui| {
-                base = ui
-                    .storage
-                    .storage
-                    .as_ref()
-                    .map_or(String::new(), |s| s.mount_base.clone())
-            });
+            let base = mount_base();
             sheet::ask_text(
                 &format!("Mount {device}"),
                 "Folder (an empty one, or a new one)",
                 &format!("{base}/{folder}"),
                 "Mount",
                 move |target| with(|ui| ui.request(ClientMsg::Mount { device, target })),
+            );
+        } else if let Some(button) = dom::hit(&e, "[data-format]") {
+            let device = button.get_attribute("data-format").unwrap_or_default();
+            let folder = button.get_attribute("data-folder").unwrap_or_default();
+            let base = mount_base();
+            let body = format!(
+                r#"<p>This makes {0} an empty ext4 disk. It looks unused, but anything on it is gone for good.</p>
+<label class="field">Type {0} to confirm<input id="format-confirm" type="text" autocomplete="off" spellcheck="false" required></label>
+<label class="field">Then mount it at (leave empty to only format)<input id="format-target" type="text" value="{1}/{2}" autocomplete="off"></label>"#,
+                dom::esc(&device),
+                dom::esc(&base),
+                dom::esc(&folder),
+            );
+            sheet::ask(
+                &format!("Format {device}?"),
+                &body,
+                "Format",
+                true,
+                move || {
+                    let confirm = dom::input("format-confirm").value();
+                    let target = dom::input("format-target").value();
+                    with(|ui| {
+                        ui.request(ClientMsg::Format {
+                            device,
+                            confirm,
+                            target,
+                        })
+                    });
+                },
             );
         } else if let Some(button) = dom::hit(&e, "[data-unmount]") {
             let target = button.get_attribute("data-unmount").unwrap_or_default();

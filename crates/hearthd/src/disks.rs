@@ -124,6 +124,11 @@ pub fn parse_lsblk(json: &Value, data_root: &Path) -> Vec<BlockDev> {
             let size = &device["size"];
             out.push(BlockDev {
                 mountable: kind_ok && mounts.is_empty() && LOCAL_FS.contains(&fstype.as_str()),
+                formattable: kind == "part"
+                    && whole
+                    && mounts.is_empty()
+                    && fstype.is_empty()
+                    && places::data_partition(device["parttype"].as_str().unwrap_or_default()),
                 path: path.clone(),
                 kind,
                 parent: parent.to_owned(),
@@ -202,7 +207,7 @@ async fn findmnt() -> Result<Value, String> {
 }
 
 async fn devices(data_root: &Path) -> Result<Vec<BlockDev>, String> {
-    const COLUMNS: &str = "NAME,TYPE,SIZE,FSTYPE,LABEL,MODEL,TRAN,MOUNTPOINTS";
+    const COLUMNS: &str = "NAME,TYPE,SIZE,FSTYPE,LABEL,MODEL,TRAN,PARTTYPE,MOUNTPOINTS";
     let list = |columns: String| async move {
         output(
             "lsblk",
@@ -486,6 +491,82 @@ fn apps_on(shared: &Shared, members: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The job key that lets one format run at a time.
+const FORMAT_JOB: &str = "format a disk";
+
+/// Formats an empty partition as ext4 (decision 13), as a job, since it
+/// can take many minutes, then mounts it at `target` unless that is empty.
+pub async fn format(
+    shared: &Arc<Shared>,
+    device: String,
+    confirm: String,
+    target: String,
+) -> Reply {
+    allowed(shared)?;
+    if confirm.trim() != device {
+        return Err(format!(
+            "Type {device} exactly to format it. Nothing was changed."
+        ));
+    }
+    if shared.mounts.lock().await.waiting().is_some() {
+        return Err(WAITING.into());
+    }
+    // The folder is checked before the disk is wiped, not after.
+    let target = target.trim().to_owned();
+    if !target.is_empty() {
+        let place = Path::new(&target);
+        if !places::disk_place(Some(&shared.config.data_root), place) {
+            return Err(format!(
+                "Mount it in {MOUNT_BASE} or directly in the data root. Nothing was changed."
+            ));
+        }
+        places::empty_or_missing(place).map_err(|e| format!("{e}. Nothing was changed."))?;
+    }
+    let devices = devices(&shared.config.data_root).await?;
+    if !devices.iter().any(|d| d.path == device && d.formattable) {
+        return Err(format!(
+            "{device} is not an empty data partition, so it is not formatted. Hearth formats only a partition with nothing on it."
+        ));
+    }
+    // Claimed now, so a second press is refused instead of queued.
+    drop(
+        shared
+            .jobs
+            .claim(FORMAT_JOB)
+            .map_err(|_| "A disk is being formatted already.".to_owned())?,
+    );
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let Ok(claim) = shared.jobs.claim(FORMAT_JOB) else {
+            shared.emit(
+                None,
+                format!("{device} was not formatted: another disk was being formatted."),
+            );
+            return;
+        };
+        let request = json!({ "op": "mkfs_ext4", "device": device, "confirm": confirm.trim() });
+        let ok = shared
+            .jobs
+            .run_future(format!("Formatting {device}"), async {
+                ask(request).await.map(drop)
+            })
+            .await;
+        drop(claim);
+        if !ok {
+            broadcast(&shared).await;
+            return;
+        }
+        shared.emit(None, format!("{device} was formatted as ext4."));
+        if target.is_empty() {
+            broadcast(&shared).await;
+        } else if let Err(e) = mount(&shared, device.clone(), target).await {
+            shared.emit(None, format!("{device} was formatted but not mounted: {e}"));
+            broadcast(&shared).await;
+        }
+    });
+    Ok(Vec::new())
+}
+
 /// Makes the pool at the data root hold `members`, or removes it when
 /// there are none. Waits for Keep like a mount.
 pub async fn set_pool(shared: &Arc<Shared>, members: Vec<String>) -> Reply {
@@ -608,12 +689,14 @@ mod tests {
              "children": [
                 {"name":"/dev/sda1", "type":"part", "size":536870912, "fstype":"vfat", "label":null, "model":null, "tran":null, "mountpoints":["/boot/efi"]},
                 {"name":"/dev/sda2", "type":"part", "size":511571132416, "fstype":"ext4", "label":null, "model":null, "tran":null, "mountpoints":["/"]},
+                {"name":"/dev/sda4", "type":"part", "size":1048576, "fstype":null, "parttype":"21686148-6449-6e6f-744e-656564454649", "label":null, "model":null, "tran":null, "mountpoints":[null]},
                 {"name":"/dev/sda3", "type":"part", "size":2147483648, "fstype":"swap", "label":null, "model":null, "tran":null, "mountpoints":["[SWAP]"]}
              ]
           },
           {"name":"/dev/sdb", "type":"disk", "size":32010928128, "fstype":null, "label":null, "model":"Ultra Fit", "tran":"usb", "mountpoints":[null],
              "children": [
-                {"name":"/dev/sdb1", "type":"part", "size":32009879552, "fstype":"exfat", "label":"PHOTOS", "model":null, "tran":null, "mountpoints":[null]}
+                {"name":"/dev/sdb1", "type":"part", "size":32009879552, "fstype":"exfat", "label":"PHOTOS", "model":null, "tran":null, "mountpoints":[null]},
+                {"name":"/dev/sdb2", "type":"part", "size":1048576, "fstype":null, "parttype":"0x83", "label":null, "model":null, "tran":null, "mountpoints":[null]}
              ]
           },
           {"name":"/dev/sdc", "type":"disk", "size":"4000787030016", "fstype":"ext4", "label":"media", "model":"WDC WD40", "tran":"sata", "mountpoint":"/mnt/hearth/media"},
@@ -640,9 +723,11 @@ mod tests {
                 "/dev/sda",
                 "/dev/sda1",
                 "/dev/sda2",
+                "/dev/sda4",
                 "/dev/sda3",
                 "/dev/sdb",
                 "/dev/sdb1",
+                "/dev/sdb2",
                 "/dev/sdc"
             ],
             "no loop devices or optical drives"
@@ -661,6 +746,21 @@ mod tests {
             "swap is not a file system to mount"
         );
         assert!(!by("/dev/sdb").mountable, "a disk with partitions is not");
+        // Only a partition with nothing on it may be formatted.
+        assert!(by("/dev/sdb2").formattable && !by("/dev/sdb2").mountable);
+        assert!(
+            !by("/dev/sda4").formattable,
+            "a BIOS boot partition looks empty but is not data"
+        );
+        for taken in [
+            "/dev/sdb",
+            "/dev/sdb1",
+            "/dev/sda2",
+            "/dev/sda3",
+            "/dev/sdc",
+        ] {
+            assert!(!by(taken).formattable, "{taken}");
+        }
         // An older lsblk: one `mountpoint`, sizes as text.
         let whole = by("/dev/sdc");
         assert_eq!(whole.size, 4_000_787_030_016);

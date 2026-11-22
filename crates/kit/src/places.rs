@@ -101,6 +101,40 @@ pub fn disk_place(data_root: Option<&Path>, path: &Path) -> bool {
         || data_root.is_some_and(|root| path.parent() == Some(root))
 }
 
+/// Partition types that hold data, as lsblk's PARTTYPE shows them: GPT's
+/// Linux file system and Microsoft basic data, and MBR's Linux, FAT32 and
+/// NTFS/exFAT. A boot or firmware partition (BIOS boot, EFI system,
+/// Microsoft reserved) is never one, even when it looks empty.
+const DATA_PARTTYPES: [&str; 9] = [
+    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+    "0x83",
+    "0x7",
+    "0x07",
+    "0xb",
+    "0x0b",
+    "0xc",
+    "0x0c",
+];
+
+/// Whether a partition of this type is one Hearth may format.
+pub fn data_partition(parttype: &str) -> bool {
+    DATA_PARTTYPES.contains(&parttype.to_ascii_lowercase().as_str())
+}
+
+/// Refuses a folder with anything in it, which a mount there would hide.
+pub fn empty_or_missing(target: &Path) -> Result<(), String> {
+    match std::fs::read_dir(target).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "{} is not empty, and mounting there would hide what is in it",
+            target.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(format!("{} is not a folder", target.display())),
+    }
+}
+
 /// Whether a block device of `kind` can hold a file system to mount: a
 /// partition or volume, or a whole disk without partitions, as some USB
 /// sticks are.
@@ -182,5 +216,10 @@ mod tests {
         assert_eq!(mount_type("fuseblk"), None);
         assert!(mountable_kind("disk", false) && !mountable_kind("disk", true));
         assert!(!mountable_kind("loop", false));
+        assert!(data_partition("0FC63DAF-8483-4772-8E79-3D69D8477DE4") && data_partition("0x83"));
+        // BIOS boot, EFI system: never formatted, however empty they look.
+        assert!(!data_partition("21686148-6449-6e6f-744e-656564454649"));
+        assert!(!data_partition("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
+        assert!(!data_partition(""));
     }
 }
