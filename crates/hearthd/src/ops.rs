@@ -144,7 +144,9 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 .add_source(kind, &location)
                 .ok_or("The store could not be saved.")?;
             if kind == sources::Kind::Zip {
-                refresh_sources(shared)?;
+                // A refresh already running may have read the list before
+                // this row; the timer's next pass picks it up then.
+                let _ = refresh_sources(shared);
             }
             Ok(vec![store_reply(shared)])
         }
@@ -156,7 +158,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
             }
             shared.db.remove_source(id);
             // Installed apps keep their own compose files; only the cache goes.
-            let _ = std::fs::remove_dir_all(sources::cache_dir(&shared.config.data, id));
+            sources::forget(&shared.config.data, id);
             Ok(vec![store_reply(shared)])
         }
         ClientMsg::RefreshSources => {
@@ -273,7 +275,12 @@ pub fn store_reply(shared: &Shared) -> ServerMsg {
             .filter(|a| a.sources.first().map(String::as_str) == Some(name))
             .count()
     };
-    let sources = sources::describe(&shared.db, &shared.config.catalog, count);
+    let sources = sources::describe(
+        &shared.db,
+        &shared.config.catalog,
+        &shared.config.data,
+        count,
+    );
     ServerMsg::Store { apps, sources }
 }
 
@@ -300,8 +307,15 @@ pub fn refresh_sources(shared: &Arc<Shared>) -> Result<(), String> {
             })
             .await;
         drop(claim);
-        // No receivers just means no browser is open.
-        let _ = shared.wire.send(store_reply(&shared));
+        // Reading every store is file work: off the async threads.
+        let reply = {
+            let shared = shared.clone();
+            tokio::task::spawn_blocking(move || store_reply(&shared)).await
+        };
+        if let Ok(reply) = reply {
+            // No receivers just means no browser is open.
+            let _ = shared.wire.send(reply);
+        }
     });
     Ok(())
 }

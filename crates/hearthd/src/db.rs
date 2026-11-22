@@ -36,7 +36,7 @@ pub const MIGRATIONS: &[&str] = &[
 ",
     "
     CREATE TABLE sources (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         kind TEXT NOT NULL,
         url_or_path TEXT NOT NULL,
         etag TEXT,

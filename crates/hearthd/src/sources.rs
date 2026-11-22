@@ -19,12 +19,16 @@ use crate::db::Db;
 use crate::store::Catalog;
 
 /// Largest zip download.
-pub const MAX_ZIP: u64 = 50 * 1024 * 1024;
+const MAX_ZIP: u64 = 50 * 1024 * 1024;
 /// Largest total size once unpacked, so a small zip cannot fill the disk.
 const MAX_UNPACKED: u64 = 500 * 1024 * 1024;
-/// How deep below a store's root `Apps/` may sit. A GitHub archive adds one
-/// folder; the official zip has none.
+/// Most entries in one zip, so empty files cannot use up the inodes.
+const MAX_ENTRIES: usize = 50_000;
+/// How many folders down from a store's root `Apps/` may sit. A GitHub
+/// archive adds one; the official zip has none.
 const ROOT_DEPTH: usize = 3;
+/// The bundled catalog's name and id. Added stores start at 1.
+const BUNDLED: &str = "Hearth";
 
 /// A store the admin added. The bundled catalog is not a row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,11 +57,11 @@ impl Kind {
         }
     }
 
-    fn parse(text: &str) -> Kind {
-        if text == "zip" {
-            Kind::Zip
-        } else {
-            Kind::Dir
+    fn parse(text: &str) -> Option<Kind> {
+        match text {
+            "zip" => Some(Kind::Zip),
+            "dir" => Some(Kind::Dir),
+            _ => None,
         }
     }
 }
@@ -78,9 +82,12 @@ impl Sources for Db {
                 "SELECT id, kind, url_or_path, etag, fetched_at, error FROM sources ORDER BY id",
             )?;
             let rows = statement.query_map([], |row| {
+                let kind: String = row.get(1)?;
                 Ok(Row {
                     id: row.get(0)?,
-                    kind: Kind::parse(&row.get::<_, String>(1)?),
+                    kind: Kind::parse(&kind).ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(1, kind, rusqlite::types::Type::Text)
+                    })?,
                     location: row.get(2)?,
                     etag: row.get(3)?,
                     fetched_at: row.get(4)?,
@@ -128,6 +135,11 @@ pub fn parse_location(text: &str) -> Result<(Kind, String), String> {
     let text = text.trim();
     let lower = text.to_ascii_lowercase();
     if lower.starts_with("https://") {
+        // The location is shown to every open page, so it cannot carry a password.
+        let authority = text[8..].split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err("Leave the user name and password out of a store URL.".into());
+        }
         return Ok((Kind::Zip, text.to_owned()));
     }
     if lower.starts_with("http://") {
@@ -149,21 +161,36 @@ pub fn parse_location(text: &str) -> Result<(Kind, String), String> {
     Ok((Kind::Dir, path.display().to_string()))
 }
 
-/// The folder a zip store is unpacked into.
+/// The folder a zip store's copies live in. Each download is unpacked
+/// into its own numbered folder inside it, and the highest number is the one
+/// in use, so a refresh never leaves a moment with no copy at all.
 pub fn cache_dir(data: &Path, id: i64) -> PathBuf {
     data.join("sources").join(id.to_string())
 }
 
+/// The newest complete copy in a zip store's cache folder.
+fn current_copy(cache: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(cache)
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_str()?.parse::<u128>().ok()?, e.path())))
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, path)| path)
+}
+
 /// The directory that holds `Apps/`: `dir` itself, or the first one found
-/// below it, shallowest first and in name order. This is CasaOS's
+/// up to [`ROOT_DEPTH`] folders below it, shallowest first and in name order. This is CasaOS's
 /// `StoreRoot` walk, which is how a GitHub archive's top folder is skipped.
 pub fn store_root(dir: &Path) -> Option<PathBuf> {
     let mut level = vec![dir.to_owned()];
-    for _ in 0..=ROOT_DEPTH {
+    for depth in 0..=ROOT_DEPTH {
         let mut next = Vec::new();
         for dir in level {
             if dir.join("Apps").is_dir() {
                 return Some(dir);
+            }
+            if depth == ROOT_DEPTH {
+                continue;
             }
             let Ok(children) = std::fs::read_dir(&dir) else {
                 continue;
@@ -202,53 +229,81 @@ pub fn display_name(kind: Kind, location: &str) -> String {
     }
 }
 
-/// Every catalog the store lists, the bundled one first and then the added
-/// stores in the order they were added. A zip that has not been downloaded
-/// yet, or a folder that is gone, contributes nothing.
-pub fn catalogs(db: &Db, bundled: &Path, data: &Path) -> Vec<Catalog> {
-    let mut out = vec![Catalog {
-        name: "Hearth".into(),
-        root: bundled.to_owned(),
-    }];
+/// Every store, the bundled catalog first and then the added ones in the
+/// order they were added, each with a name no other store has and the
+/// folder holding its `Apps/` (none for a zip not downloaded yet, or a
+/// folder that is gone).
+fn listed(db: &Db, bundled: &Path, data: &Path) -> Vec<(Source, Option<PathBuf>)> {
+    let mut out = vec![(
+        Source {
+            id: 0,
+            name: BUNDLED.into(),
+            location: bundled.display().to_string(),
+            builtin: true,
+            ..Source::default()
+        },
+        Some(bundled.to_owned()),
+    )];
     for row in db.sources() {
         let dir = match row.kind {
-            Kind::Dir => PathBuf::from(&row.location),
-            Kind::Zip => cache_dir(data, row.id),
+            Kind::Dir => Some(PathBuf::from(&row.location)),
+            Kind::Zip => current_copy(&cache_dir(data, row.id)),
         };
-        if let Some(root) = store_root(&dir) {
-            out.push(Catalog {
-                name: display_name(row.kind, &row.location),
-                root,
-            });
+        // Two stores can look alike: two folders named `store`, or one named
+        // after the bundled catalog. The id tells them apart.
+        let mut name = display_name(row.kind, &row.location);
+        if out.iter().any(|(s, _)| s.name == name) {
+            name = format!("{name} #{}", row.id);
         }
+        out.push((
+            Source {
+                id: row.id,
+                name,
+                location: row.location,
+                builtin: false,
+                fetched_at: row.fetched_at,
+                error: row.error.unwrap_or_default(),
+                apps: 0,
+            },
+            dir.and_then(|dir| store_root(&dir)),
+        ));
     }
     out
 }
 
-/// The sources as the page shows them, with how many apps each offers.
-pub fn describe(db: &Db, bundled: &Path, count: impl Fn(&str) -> usize) -> Vec<Source> {
-    let mut out = vec![Source {
-        id: 0,
-        name: "Hearth".into(),
-        location: bundled.display().to_string(),
-        builtin: true,
-        fetched_at: None,
-        error: String::new(),
-        apps: count("Hearth"),
-    }];
-    for row in db.sources() {
-        let name = display_name(row.kind, &row.location);
-        out.push(Source {
-            id: row.id,
-            apps: count(&name),
-            name,
-            location: row.location,
-            builtin: false,
-            fetched_at: row.fetched_at,
-            error: row.error.unwrap_or_default(),
-        });
-    }
-    out
+/// Every catalog the store lists, in order.
+pub fn catalogs(db: &Db, bundled: &Path, data: &Path) -> Vec<Catalog> {
+    listed(db, bundled, data)
+        .into_iter()
+        .filter_map(|(source, root)| {
+            Some(Catalog {
+                name: source.name,
+                root: root?,
+            })
+        })
+        .collect()
+}
+
+/// The sources as the page shows them. `count` is how many apps a store,
+/// by name, is the first to offer.
+pub fn describe(
+    db: &Db,
+    bundled: &Path,
+    data: &Path,
+    count: impl Fn(&str) -> usize,
+) -> Vec<Source> {
+    listed(db, bundled, data)
+        .into_iter()
+        .map(|(source, _)| Source {
+            apps: count(&source.name),
+            ..source
+        })
+        .collect()
+}
+
+/// Forgets a store's downloaded copies.
+pub fn forget(data: &Path, id: i64) {
+    let _ = std::fs::remove_dir_all(cache_dir(data, id));
 }
 
 /// Downloads every zip store and unpacks the ones that changed, saying what
@@ -259,7 +314,7 @@ pub fn refresh(db: &Db, data: &Path, say: &dyn Fn(String)) -> Result<(), String>
     for row in db.sources().into_iter().filter(|r| r.kind == Kind::Zip) {
         let name = display_name(row.kind, &row.location);
         say(format!("Downloading {}", row.location));
-        match refresh_one(&row, data) {
+        match refresh_one(db, &row, data) {
             Ok(Some(etag)) => {
                 db.source_fetched(row.id, Ok((etag.as_deref(), crate::now())));
                 say(format!("{name} is up to date"));
@@ -291,14 +346,21 @@ struct Download {
 /// After a new copy was unpacked, the etag it came with (which may be
 /// none). `None` when the server said nothing changed and the copy on disk
 /// is complete.
-fn refresh_one(row: &Row, data: &Path) -> Result<Option<Option<String>>, String> {
-    let dest = cache_dir(data, row.id);
+fn refresh_one(db: &Db, row: &Row, data: &Path) -> Result<Option<Option<String>>, String> {
+    let cache = cache_dir(data, row.id);
     // Without a copy on disk, an etag match would leave the store empty.
-    let etag = row.etag.as_deref().filter(|_| store_root(&dest).is_some());
+    let etag = row
+        .etag
+        .as_deref()
+        .filter(|_| current_copy(&cache).is_some());
     let Some(download) = download(&row.location, etag)? else {
         return Ok(None);
     };
-    install_zip(&download.bytes, &dest)?;
+    // Removed while it was downloading: write nothing for it.
+    if !db.sources().iter().any(|have| have.id == row.id) {
+        return Err("it was removed".into());
+    }
+    install_zip(&download.bytes, &cache)?;
     Ok(Some(download.etag))
 }
 
@@ -345,11 +407,14 @@ fn download(url: &str, etag: Option<&str>) -> Result<Option<Download>, String> {
     Ok(Some(Download { bytes, etag }))
 }
 
-/// Unpacks `bytes` beside `dest`, checks it holds a store, then swaps it in.
-/// A bad zip leaves the previous copy as it was.
-pub fn install_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let fresh = dest.with_extension("new");
-    let _ = std::fs::remove_dir_all(&fresh);
+/// Unpacks `bytes` as a new numbered copy in `cache`, checks it holds a
+/// store, and only then drops the older copies. A bad zip leaves the
+/// previous copy as it was, and listing always finds one complete copy.
+fn install_zip(bytes: &[u8], cache: &Path) -> Result<(), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let fresh = cache.join(format!(".unpacking-{stamp}"));
     let result = unpack(bytes, &fresh, MAX_UNPACKED).and_then(|()| {
         store_root(&fresh)
             .map(drop)
@@ -359,14 +424,16 @@ pub fn install_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&fresh);
         return Err(reason);
     }
-    let old = dest.with_extension("old");
-    let _ = std::fs::remove_dir_all(&old);
-    if dest.exists() {
-        std::fs::rename(dest, &old)
-            .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+    let done = cache.join(stamp.to_string());
+    std::fs::rename(&fresh, &done).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&fresh);
+        format!("cannot write {}: {e}", done.display())
+    })?;
+    for old in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        if old.path() != done {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
     }
-    std::fs::rename(&fresh, dest).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -376,6 +443,9 @@ pub fn install_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
 fn unpack(bytes: &[u8], dest: &Path, limit: u64) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("not a zip file: {e}"))?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(format!("the zip has more than {MAX_ENTRIES} files"));
+    }
     let mut written = 0u64;
     for index in 0..archive.len() {
         let mut entry = archive
@@ -459,10 +529,16 @@ mod tests {
         ]);
         let dest = dir.join("1");
         install_zip(&bytes, &dest).unwrap();
-        assert_eq!(store_root(&dest), Some(dest.join("store-main")));
-        assert!(dest
+        let copy = current_copy(&dest).unwrap();
+        assert_eq!(store_root(&copy), Some(copy.join("store-main")));
+        assert!(copy
             .join("store-main/Apps/Demo/docker-compose.yml")
             .is_file());
+        // A newer copy replaces it, and the older one is gone.
+        install_zip(&zip_of(&[("Apps/Demo/docker-compose.yml", APP)]), &dest).unwrap();
+        let newer = current_copy(&dest).unwrap();
+        assert_ne!(newer, copy);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -478,9 +554,12 @@ mod tests {
         ]);
         let reason = install_zip(&bad, &dest).unwrap_err();
         assert!(reason.contains("outside"), "{reason}");
-        assert!(!dir.join("escaped.txt").exists());
-        assert!(dest.join("Apps/Demo/docker-compose.yml").is_file());
-        assert!(!dest.with_extension("new").exists());
+        assert!(!dir.join("escaped.txt").exists() && !dest.join("escaped.txt").exists());
+        assert!(current_copy(&dest)
+            .unwrap()
+            .join("Apps/Demo/docker-compose.yml")
+            .is_file());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -526,10 +605,30 @@ mod tests {
             .unwrap_err()
             .contains("https"));
         assert!(parse_location("store").is_err());
+        assert!(parse_location("https://me:secret@example.com/main.zip")
+            .unwrap_err()
+            .contains("password"));
         let dir = scratch("folder");
         std::fs::create_dir_all(dir.join("Apps")).unwrap();
         assert_eq!(parse_location(dir.to_str().unwrap()).unwrap().0, Kind::Dir);
         assert!(parse_location("/nonexistent/hearth/store").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stores_that_look_alike_get_different_names() {
+        let db = Db::in_memory(crate::db::MIGRATIONS);
+        let dir = scratch("alike");
+        for sub in ["a/store", "b/store", "c/Hearth"] {
+            std::fs::create_dir_all(dir.join(sub).join("Apps")).unwrap();
+            db.add_source(Kind::Dir, dir.join(sub).to_str().unwrap())
+                .unwrap();
+        }
+        let names: Vec<String> = describe(&db, &dir, &dir, |_| 0)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["Hearth", "store", "store #2", "Hearth #3"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -565,5 +664,7 @@ mod tests {
         );
         db.remove_source(id);
         assert!(db.sources().is_empty());
+        // Ids are never reused, so an old cache folder cannot belong to a new store.
+        assert!(db.add_source(Kind::Dir, "/srv/store").unwrap() > id);
     }
 }
