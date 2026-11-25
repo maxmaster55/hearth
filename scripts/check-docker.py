@@ -10,7 +10,10 @@ Installs a small catalog app through the same WebSocket messages as
 check-server.py, on the engine selected by `--docker-host`. Checks container
 inspect, stats, `logs --follow`, and a second app with `network_mode: host`,
 then reads a log line, stops, starts, checks for updates, backs up and
-removes. The compose file publishes one TCP port and bind-mounts a folder
+removes. A file the container writes as root goes through backup and
+restore with its owner, and remove-with-data deletes a folder only root may
+enter: run as a user other than root (as hearth is), this exercises the
+`busybox:1.36` container hearthd does that work in. The compose file publishes one TCP port and bind-mounts a folder
 under the temp stacks directory. No GPU, no macvlan, no other mount type.
 
 The projects are named `hearthcheck-<pid>` so a cleanup cannot remove someone
@@ -571,6 +574,18 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
 
     check_updates(ws, docker, env, container["image"] if container else IMAGE, app_id)
 
+    # A file the container writes as root, which the user running this
+    # (hearth on a server) can neither read nor delete. Backup, restore and
+    # remove-with-data do that part in a busybox container instead.
+    root_file = os.path.join(data, "stacks", app_id, "data", "root-owned")
+    if container:
+        run_docker(docker, env, ["exec", container["id"], "sh", "-c", "echo hearth > /data/root-owned && chmod 600 /data/root-owned"])
+    owned = os.stat(root_file) if os.path.lexists(root_file) else None
+    base.check("the container wrote a file only root may read", owned is not None and owned.st_uid == 0 and owned.st_mode & 0o777 == 0o600,
+               owned and (owned.st_uid, oct(owned.st_mode & 0o777)))
+    if os.getuid() == 0:
+        print("skip  root-owned files  [this runs as root, so the plain path is taken and the container is not]")
+
     ws.send({"type": "backup", "id": app_id})
     state, lines = ws.job("Backing up Probe", 90)
     backups = os.path.join(data, "backups")
@@ -587,6 +602,14 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
             capture_output=True, text=True,
         ).stdout
     base.check("the archive holds the compose file", f"{app_id}/compose.yaml" in listing, listing.strip())
+    owners = ""
+    if names:
+        archive = os.path.join(backups, names[0])
+        owners = subprocess.run(["tar", "-tvzf", archive, "--numeric-owner"], capture_output=True, text=True).stdout
+        base.check("the archive belongs to hearthd's user", os.stat(archive).st_uid == os.getuid(), os.stat(archive).st_uid)
+    base.check("the archive holds the root-owned file, as root's",
+               any(line.split()[1:2] == ["0/0"] and line.endswith(f"{app_id}/data/root-owned") for line in owners.splitlines()),
+               owners.strip())
     again = ws.apps(lambda found: found.get(app_id, {}).get("state") == "running", 40)
     base.check("the app is started again after backup", again is not None)
 
@@ -607,6 +630,16 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
         and names_after == names_before and names_after,
         (state, lines[-3:], names_before, names_after),
     )
+    owned = os.stat(root_file) if os.path.lexists(root_file) else None
+    base.check(
+        "the root-owned file comes back with its owner and mode, and the old folder is gone",
+        owned is not None and owned.st_uid == 0 and owned.st_mode & 0o777 == 0o600
+        and not [n for n in os.listdir(os.path.join(data, "stacks")) if n.startswith(f"{app_id}.") or n.startswith(".restore-")],
+        (owned and (owned.st_uid, oct(owned.st_mode & 0o777)), os.listdir(os.path.join(data, "stacks"))),
+    )
+    # The folder is kept by the removal below; the temp folder must still go.
+    for item in (back or {}).get(app_id, {}).get("containers", [])[:1]:
+        run_docker(docker, env, ["exec", item["id"], "rm", "-f", "/data/root-owned"])
 
     remove(ws, app_id, False)
     kept = os.path.join(data, "stacks", app_id)
@@ -616,6 +649,12 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
         gone is not None and os.path.isdir(kept) and not os.path.exists(os.path.join(kept, "compose.yaml")),
         kept,
     )
+    # Remove-with-data meets a folder only root may read or delete.
+    for item in (host or {}).get("containers", [])[:1]:
+        run_docker(docker, env, ["exec", item["id"], "sh", "-c", "mkdir /config/private && echo x > /config/private/f && chmod 700 /config/private"])
+    private = os.path.join(os.path.dirname(data), "DATA", "AppData", host_id, "config", "private")
+    base.check("the host-network app made a folder only root may enter",
+               os.path.isdir(private) and os.stat(private).st_uid == 0)
     remove(ws, host_id, True)
     host_gone = ws.apps(lambda found: host_id not in found, 30)
     base.check(

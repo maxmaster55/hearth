@@ -244,6 +244,9 @@ PROBE = r"""
       $("#sheet-ok").click();
       await until(() => /Installing Uptime Kuma/.test($("#jobs").textContent));
       await rep("the install shows as a running job", /Installing Uptime Kuma/.test($("#jobs").textContent) && /Running/.test($("#jobs").textContent));
+      const toggle = $("[data-job-toggle]"), firstLine = $("#jobs .job-line").textContent;
+      await until(() => $("#jobs .job-line").textContent !== firstLine);
+      await rep("a new output line keeps the same buttons", $("#jobs .job-line").textContent !== firstLine && $("[data-job-toggle]") === toggle, `${firstLine} -> ${$("#jobs .job-line").textContent}`);
       $("[data-job-toggle]").click();
       await until(() => /Done/.test($("#jobs").textContent), 15000);
       await rep("the job's own output is one click away", /compose .*up --detach/.test($("#jobs pre").textContent) && /Started/.test($("#jobs pre").textContent), $("#jobs pre").textContent.slice(0, 60));
@@ -466,6 +469,7 @@ def run(mode, size, args, report_port, out):
              "--data", os.path.join(tmp, "data"), "--catalog", os.path.join(ROOT, "catalog"),
              "--files", files, "--allow-terminal", "--allow-power"],
             stderr=open(os.path.join(out, f"hearthd-{mode}-{size[0]}.log"), "w"),
+            env=dict(os.environ, HEARTH_PRIV_SOCKET=os.path.join(tmp, "no-helper.sock")),
         )
         try:
             time.sleep(0.5)

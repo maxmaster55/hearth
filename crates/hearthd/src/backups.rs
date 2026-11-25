@@ -14,8 +14,9 @@ use hearth_proto::{BackupEvery, BackupFile, ServerMsg};
 use tokio::process::Command;
 
 use crate::db::Store;
-use crate::ops::{container_ids, find, managed_file, spawn_job};
-use crate::{apps, now, Shared};
+use crate::docker::Docker;
+use crate::ops::{container_ids, find, managed_file, spawn_work};
+use crate::{apps, asroot, now, Shared};
 
 type Reply = Result<Vec<ServerMsg>, String>;
 
@@ -175,53 +176,59 @@ pub fn backup(shared: &Arc<Shared>, id: &str) -> Result<String, String> {
         .config
         .backups
         .join(format!("{id}-{}.tar.gz", stamp(now())));
-    let mut tar = Command::new("tar");
-    tar.arg("--create")
-        .arg("--gzip")
-        .arg("--file")
-        .arg(&archive);
-    tar.arg("--directory").arg(&shared.config.stacks).arg(id);
     let running = container_ids(&app)
         .into_iter()
         .filter(|_| app.running())
         .collect::<Vec<_>>();
-    let mut steps = Vec::new();
-    if !running.is_empty() {
-        // Files copied while an app writes them can be inconsistent.
-        let mut args = vec!["stop"];
-        args.extend(running.iter().map(String::as_str));
-        steps.push(shared.docker_for(id).command(&args, None));
-    }
-    steps.push(tar);
     let (name, app_id) = (app.name.clone(), id.to_owned());
     let docker = shared.docker_for(id).clone();
-    spawn_job(
-        shared,
-        id,
-        format!("Backing up {}", app.name),
-        steps,
-        move |shared, ok| {
-            // Start it again whether or not the archive was written.
-            if !running.is_empty() {
-                tokio::spawn(async move { docker.start(&running).await });
-            }
-            if ok {
-                prune(&shared.config.backups, &app_id);
-                shared.emit(
-                    Some(&name),
-                    format!("{name} backed up to {}", archive.display()),
-                );
-            } else {
-                let _ = std::fs::remove_file(&archive);
-                shared.emit(Some(&name), format!("Backing up {name} failed"));
-            }
-            broadcast(shared, &app_id);
-        },
-    )?;
+    spawn_work(shared, id, move |shared| async move {
+        let title = format!("Backing up {name}");
+        let ok = shared
+            .jobs
+            .run_future(title, take(&shared, &docker, &app_id, &archive, &running))
+            .await;
+        // Start it again whether or not the archive was written.
+        tokio::spawn(async move { docker.start(&running).await });
+        if ok {
+            prune(&shared.config.backups, &app_id);
+            shared.emit(
+                Some(&name),
+                format!("{name} backed up to {}", archive.display()),
+            );
+        } else {
+            let _ = std::fs::remove_file(&archive);
+            shared.emit(Some(&name), format!("Backing up {name} failed"));
+        }
+        broadcast(&shared, &app_id);
+    })?;
     Ok(format!(
         "Backing up {}. It is stopped while its files are copied.",
         app.name
     ))
+}
+
+/// The backup job: stop, then archive with the host's `tar`. Files it may
+/// not read (a container wrote them as another user) are archived as root
+/// instead, from the start, so the archive is never part one and part the
+/// other.
+async fn take(
+    shared: &Shared,
+    docker: &Docker,
+    id: &str,
+    archive: &Path,
+    running: &[String],
+) -> Result<(), String> {
+    // Files copied while an app writes them can be inconsistent.
+    docker.stop(running).await?;
+    let mut tar = Command::new("tar");
+    tar.arg("--create").arg("--gzip").arg("--file").arg(archive);
+    tar.arg("--directory").arg(&shared.config.stacks).arg(id);
+    if run(tar).await.is_err() {
+        let _ = std::fs::remove_file(archive);
+        asroot::archive(docker, &shared.config.stacks, id, archive).await?;
+    }
+    Ok(())
 }
 
 /// Takes the backups that are due. An app busy with another job is tried
@@ -262,24 +269,19 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
         ));
     }
     let app = find(shared, id)?;
-    // Claim now, so a second click is refused instead of queued.
-    drop(shared.jobs.claim(id)?);
     let running = if app.running() {
         container_ids(&app)
     } else {
         Vec::new()
     };
-    let (shared, id, name) = (shared.clone(), id.to_owned(), app.name.clone());
+    let (app_id, name) = (id.to_owned(), app.name);
     let notice =
         format!("Restoring {name} from {file}. It is stopped while its folder is replaced, then started from the backup.");
-    tokio::spawn(async move {
-        let Ok(claim) = shared.jobs.claim(&id) else {
-            return;
-        };
+    spawn_work(shared, id, move |shared| async move {
         let title = format!("Restoring {name}");
         let ok = shared
             .jobs
-            .run_future(title, put_back(&shared, &id, &archive, &running))
+            .run_future(title, put_back(&shared, &app_id, &archive, &running))
             .await;
         shared.emit(
             Some(&name),
@@ -289,10 +291,8 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
                 format!("Restoring {name} failed; its folder is as it was")
             },
         );
-        drop(claim);
-        let _ = shared.refresh_apps().await;
-        broadcast(&shared, &id);
-    });
+        broadcast(&shared, &app_id);
+    })?;
     Ok(vec![ServerMsg::Notice { text: notice }])
 }
 
@@ -300,11 +300,11 @@ fn aside_of(shared: &Shared, id: &str) -> PathBuf {
     shared.config.stacks.join(format!("{id}.before-restore"))
 }
 
-/// Deletes the folder a restore replaced. Files an app's containers own
-/// can stop that; the folder is then renamed out of the way, so the next
+/// Deletes the folder a restore replaced, as root where it must be. If
+/// even that fails, the folder is renamed out of the way, so the next
 /// restore is not refused, and the admin is told where it is.
-fn set_aside(shared: &Shared, id: &str, aside: &Path) {
-    if let Err(e) = std::fs::remove_dir_all(aside) {
+async fn set_aside(shared: &Shared, docker: &Docker, id: &str, aside: &Path) {
+    if let Err(e) = asroot::remove_all(docker, aside).await {
         let kept = shared
             .config
             .stacks
@@ -316,7 +316,7 @@ fn set_aside(shared: &Shared, id: &str, aside: &Path) {
         shared.emit(
             Some(&apps::display_name(id)),
             format!(
-                "The folder the restore replaced could not be deleted ({e}); it is kept at {}",
+                "The folder the restore replaced could not be deleted, so it is kept at {}. {e}",
                 place.display()
             ),
         );
@@ -347,10 +347,8 @@ async fn put_back(
     running: &[String],
 ) -> Result<(), String> {
     let docker = shared.docker_for(id).clone();
-    if !running.is_empty() {
-        docker.stop(running).await?;
-    }
-    let swapped = swap_in(shared, id, archive).await;
+    docker.stop(running).await?;
+    let swapped = swap_in(shared, &docker, id, archive).await;
     let dir = shared.config.stacks.join(id);
     let started = match &swapped {
         Ok(()) => match apps::compose_file(&dir) {
@@ -363,7 +361,7 @@ async fn put_back(
     };
     let aside = aside_of(shared, id);
     let Err(reason) = started else {
-        set_aside(shared, id, &aside);
+        set_aside(shared, &docker, id, &aside).await;
         return Ok(());
     };
     if swapped.is_ok() {
@@ -372,21 +370,24 @@ async fn put_back(
         if let Some(file) = apps::compose_file(&dir) {
             let _ = run(shared.compose(id, &file, &["stop"])).await;
         }
-        // The restored folder goes; the archive still has it.
-        std::fs::remove_dir_all(&dir)
-            .and_then(|()| std::fs::rename(&aside, &dir))
-            .map_err(|e| {
-                format!(
-                    "{reason} Its old folder could not be put back from {}: {e}",
-                    aside.display()
-                )
-            })?;
+        // The restored folder goes; the archive still has it. The old one
+        // comes back within the same parent, which `hearth` may always do.
+        let back = match asroot::remove_all(&docker, &dir).await {
+            Ok(()) => std::fs::rename(&aside, &dir).map_err(|e| format!("{e}.")),
+            Err(e) => Err(e),
+        };
+        back.map_err(|e| {
+            format!(
+                "{reason} Its old folder could not be put back from {}: {e}",
+                aside.display()
+            )
+        })?;
         if !running.is_empty() {
             if let Some(file) = apps::compose_file(&dir) {
                 let _ = run(shared.compose_up(id, &file)).await;
             }
         }
-    } else if !running.is_empty() {
+    } else {
         let _ = docker.start(running).await;
     }
     Err(reason)
@@ -394,48 +395,67 @@ async fn put_back(
 
 /// Unpacks the archive beside the stacks, checks it holds only `<id>/`, and
 /// swaps it in for the app's folder, which is kept as `<id>.before-restore`.
-async fn swap_in(shared: &Shared, id: &str, archive: &Path) -> Result<(), String> {
-    let archive = archive.to_str().ok_or("The backup's path is not text.")?;
-    let listing = host::output("tar", &["--list", "--gzip", "--file", archive]).await?;
+///
+/// An archive with files of other users is unpacked as root, so they keep
+/// their owners and modes; one with only hearthd's own is unpacked plainly,
+/// as before. Which one is decided from the archive, before anything moves.
+async fn swap_in(shared: &Shared, docker: &Docker, id: &str, archive: &Path) -> Result<(), String> {
+    let path = archive.to_str().ok_or("The backup's path is not text.")?;
+    let listing = host::output("tar", &["--list", "--gzip", "--file", path]).await?;
     let inside =
         |entry: &str| entry.trim_end_matches('/') == id || entry.starts_with(&format!("{id}/"));
     if listing.lines().any(|entry| !inside(entry)) {
         return Err("The backup holds more than this app's folder, so it was not restored.".into());
     }
+    let owners = host::output(
+        "tar",
+        &[
+            "--list",
+            "--verbose",
+            "--numeric-owner",
+            "--gzip",
+            "--file",
+            path,
+        ],
+    )
+    .await?;
+    let as_root = asroot::needs_root(&owners, asroot::own_ids());
     let unpacked = shared.config.stacks.join(format!(".restore-{id}"));
-    let _ = std::fs::remove_dir_all(&unpacked);
+    // Left by a restore that was cut short.
+    asroot::remove_all(docker, &unpacked).await?;
     std::fs::create_dir(&unpacked)
         .map_err(|e| format!("Cannot make {}: {e}", unpacked.display()))?;
     let into = unpacked
         .to_str()
         .ok_or("The stacks folder's path is not text.")?;
-    let unpack = host::output(
-        "tar",
-        &[
-            "--extract",
-            "--gzip",
-            "--file",
-            archive,
-            "--directory",
-            into,
-        ],
-    )
-    .await;
+    let unpack = if as_root {
+        asroot::extract(docker, archive, &unpacked).await
+    } else {
+        host::output(
+            "tar",
+            &["--extract", "--gzip", "--file", path, "--directory", into],
+        )
+        .await
+        .map(drop)
+    };
     let (dir, aside) = (shared.config.stacks.join(id), aside_of(shared, id));
-    let swapped = unpack.and_then(|_| {
+    let swapped = match unpack {
         // The one entry named `<id>` must be a real folder, not a link.
-        let real = std::fs::symlink_metadata(unpacked.join(id)).is_ok_and(|m| m.is_dir());
-        if !real {
-            return Err("The backup's folder is not a folder, so it was not restored.".to_owned());
+        Ok(()) if !std::fs::symlink_metadata(unpacked.join(id)).is_ok_and(|m| m.is_dir()) => {
+            Err("The backup's folder is not a folder, so it was not restored.".to_owned())
         }
-        std::fs::rename(&dir, &aside)
-            .map_err(|e| format!("Cannot move the app's folder aside: {e}"))?;
-        std::fs::rename(unpacked.join(id), &dir).map_err(|e| {
-            let _ = std::fs::rename(&aside, &dir);
-            format!("Cannot put the restored folder in place: {e}")
-        })
-    });
-    let _ = std::fs::remove_dir_all(&unpacked);
+        Ok(()) => match std::fs::rename(&dir, &aside) {
+            Err(e) => Err(format!("Cannot move the app's folder aside: {e}")),
+            Ok(()) => asroot::rename(docker, &unpacked.join(id), &dir)
+                .await
+                .map_err(|e| {
+                    let _ = std::fs::rename(&aside, &dir);
+                    format!("Cannot put the restored folder in place. {e}")
+                }),
+        },
+        Err(e) => Err(e),
+    };
+    let _ = asroot::remove_all(docker, &unpacked).await;
     swapped
 }
 

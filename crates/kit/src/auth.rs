@@ -325,24 +325,34 @@ fn cookie(name: &str, token: &str, max_age: u64, headers: &HeaderMap) -> String 
 /// True when a browser request comes from our own page. A page on another
 /// site can make the browser send requests here; its Origin gives it away.
 /// Requests with no Origin are not from a cross-site page.
+///
+/// Behind a reverse proxy that sends its own Host, the name the browser
+/// used arrives in X-Forwarded-Host. That header is safe to believe here:
+/// a page cannot add it to a cross-site request without a preflight this
+/// server never grants.
 pub fn same_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
-    let host = headers
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    origin
-        .split_once("://")
-        .is_some_and(|(_, origin_host)| origin_host == host)
+    let Some((_, origin_host)) = origin.split_once("://") else {
+        return false;
+    };
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    // A chain of proxies lists the browser's name first.
+    let forwarded = text(FORWARDED_HOST).and_then(|hosts| hosts.split(',').next());
+    [text(HOST.as_str()), forwarded]
+        .into_iter()
+        .flatten()
+        .any(|host| host.trim() == origin_host)
 }
+
+const FORWARDED_HOST: &str = "x-forwarded-host";
 
 /// Headers a reverse proxy adds. Which ones depends on its configuration,
 /// so any of them marks a request as relayed.
 const PROXY_HEADERS: [&str; 6] = [
     "x-forwarded-for",
-    "x-forwarded-host",
+    FORWARDED_HOST,
     "x-forwarded-proto",
     "x-real-ip",
     "forwarded",
@@ -688,6 +698,21 @@ mod tests {
         headers.insert(ORIGIN, HeaderValue::from_static("http://evil.example"));
         assert!(!same_origin(&headers));
         headers.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin(&headers));
+    }
+
+    #[test]
+    fn a_proxy_that_sends_its_own_host_is_still_our_page() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("127.0.0.1:8787"));
+        headers.insert(ORIGIN, HeaderValue::from_static("https://home.example"));
+        assert!(!same_origin(&headers));
+        headers.insert(
+            FORWARDED_HOST,
+            HeaderValue::from_static("home.example, inner.lan"),
+        );
+        assert!(same_origin(&headers));
+        headers.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
         assert!(!same_origin(&headers));
     }
 }

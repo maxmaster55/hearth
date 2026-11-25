@@ -274,7 +274,12 @@ needs `smartctl` and permission to read the drives. A backup is the app's
 whole folder, taken while it is stopped. The app page takes one by hand or
 every day or week (the newest 7 are kept), and restores one in a click: the
 app's folder is set aside, the backup's is put in its place and started, and
-if it does not start the old folder comes back.
+if it does not start the old folder comes back. Files an app's containers
+wrote as another user (root, a database's own user) are backed up, restored
+with their owners, deleted with the app's data, or have folders created among
+them, as root in a throwaway `busybox:1.36` container on the app's engine.
+That happens only when the plain way is refused; the image is pulled the
+first time it is needed.
 
 ## Beacon
 

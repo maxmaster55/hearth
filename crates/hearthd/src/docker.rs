@@ -173,18 +173,7 @@ impl Docker {
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            // The last line that says something: the CLI ends some errors
-            // with a "See 'docker --help'" hint after the reason.
-            let reason = stderr
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with("See '"));
-            Err(reason
-                .unwrap_or("docker failed without saying why")
-                .trim()
-                .to_owned())
+            Err(reason(&String::from_utf8_lossy(&out.stderr)).to_owned())
         }
     }
 
@@ -336,6 +325,18 @@ impl Docker {
             .map(|m| m.digest)
             .map_err(|e| format!("unexpected answer from the registry: {e}"))
     }
+}
+
+/// Why a docker command failed, from what it printed to stderr: the last
+/// line that says something, since the CLI ends some errors with a
+/// "See 'docker --help'" hint after the reason.
+pub fn reason(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("See '"))
+        .unwrap_or("docker failed without saying why")
 }
 
 /// Whether a CLI error means the buildx plugin is not installed, as the

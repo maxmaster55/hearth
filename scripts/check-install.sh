@@ -43,7 +43,7 @@ check "--with-kiri does not make Kiri the engine" sh -c "! printf '%s\n' \"\$1\"
 
 on_kiri=$(unit --engine kiri)
 check "--engine kiri starts after Kiri" has "$on_kiri" "After=network-online.target kiri.service"
-check "--engine kiri requires Kiri" has "$on_kiri" "Requires=kiri.service"
+check "--engine kiri wants Kiri" has "$on_kiri" "Wants=kiri.service"
 check "--engine kiri drives Kiri's socket" has "$on_kiri" "Environment=DOCKER_HOST=unix:///run/kiri/docker.sock"
 check "--engine kiri never waits on Docker" sh -c "! printf '%s\n' \"\$1\" | grep -q 'docker.service'" _ "$on_kiri"
 

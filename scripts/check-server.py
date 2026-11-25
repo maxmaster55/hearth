@@ -188,6 +188,19 @@ def free_port(host="127.0.0.1"):
         return s.getsockname()[1]
 
 
+def listening(port, timeout=15.0):
+    """Waits until the server takes connections. A fixed sleep is too short
+    on a machine busy with a build."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"nothing listens on port {port} after {timeout} seconds")
+
+
 @contextlib.contextmanager
 def demo_hearthd(hearthd, tmp, env, needle, catalog=False, catalog_dir=None):
     """Start `hearthd --demo`, wait until `needle` shows up in its log, and
@@ -624,12 +637,54 @@ def install_checks(hearthd):
             ws.send({"type": "install", "id": "sickapp", "compose": files["SickApp"]})
             state, _ = ws.job("Installing Sick App")
             check("a container that stays unhealthy fails the install", state == "failed", state)
+            root_only_folders(ws, data, data_root)
             ws.send({"type": "remove", "id": "dataapp", "delete_data": True})
             state, _ = ws.job("Removing Data App")
             check("removing with data deletes the app's folder under the data root, not shared ones or the root",
                   state == "done" and not os.path.exists(os.path.join(data_root, "AppData", "dataapp"))
                   and os.path.isdir(os.path.join(data_root, "Media")) and os.path.isdir(data_root), state)
             ws.sock.close()
+
+
+def root_only_folders(ws, data, data_root):
+    """Files a container wrote as another user stand in the way of hearthd,
+    which works as `hearth`. Here chmod makes them refuse it; fake-docker's
+    `run` is root over this user's files, as the real container is over
+    everyone's. The folder Hearth may not write gets the app's folder made
+    in a container, given to the data folder's owner; without the image
+    that says what is missing; and removing with data finishes there."""
+    app_data = os.path.join(data_root, "AppData")
+    no_image = os.path.join(data, "demo", "docker", "no-image")
+
+    def file(app):
+        return f"name: {app}\nservices:\n  web:\n    image: example/{app}:1\n    volumes:\n      - {app_data}/{app}/config:/config\n"
+
+    os.chmod(app_data, 0o555)
+    try:
+        open(no_image, "w").close()
+        ws.send({"type": "install_custom", "name": "", "text": file("noimage")})
+        state, lines = ws.job("Creating folders for Noimage")
+        check("a folder only root may create, without the image, fails saying the image is needed once",
+              state == "failed" and any("could not be downloaded" in l and "needed only once" in l for l in lines)
+              and not os.path.exists(os.path.join(app_data, "noimage")), lines[-1:])
+        os.unlink(no_image)
+
+        ws.send({"type": "install_custom", "name": "", "text": file("rootapp")})
+        made, _ = ws.job("Creating folders for Rootapp")
+        state, _ = ws.job("Installing Rootapp")
+        config = os.path.join(app_data, "rootapp", "config")
+        check("a folder only root may create is created as root and given to the data folder's owner",
+              made == "done" and state == "done" and os.path.isdir(config)
+              and os.stat(config).st_uid == os.stat(data).st_uid, (made, state))
+
+        ws.send({"type": "remove", "id": "rootapp", "delete_data": True})
+        removed = ws.wait(lambda m: m["type"] == "event" and "Rootapp" in m["text"]
+                          and ("were removed" in m["text"] or "could not be deleted" in m["text"]), 25)
+        check("removing with data deletes as root what the plain delete could not",
+              removed and "its data were removed" in removed["text"]
+              and not os.path.exists(os.path.join(app_data, "rootapp")), removed)
+    finally:
+        os.chmod(app_data, 0o755)
 
 
 def custom_install(hearthd):
@@ -1452,6 +1507,61 @@ def backups_and_restore(ws, tmp, on_disk):
     error = ws.of("error")
     check("a folder left from an earlier restore is not overwritten", error and "earlier restore" in error["text"], error)
     os.rmdir(os.path.join(stacks, "uptimekuma.before-restore"))
+    backups_as_root(ws, tmp, on_disk, archives)
+
+
+def backups_as_root(ws, tmp, on_disk, archives):
+    """A file only root may read (chmod 000 here; a container's on a real
+    server) is backed up and restored as root, in fake-docker's stand-in
+    for the container. Its archive is hearthd's own. The folder is read-only
+    to its owner, so moving the restored folder into place and deleting the
+    old one also need root."""
+    folder = os.path.join(tmp, "data", "backups")
+    app_dir = os.path.dirname(on_disk)
+    stacks = os.path.dirname(app_dir)
+    no_image = os.path.join(tmp, "data", "demo", "docker", "no-image")
+    secret = os.path.join(app_dir, "db.sqlite")
+    before = open(on_disk).read()
+    with open(secret, "w") as f:
+        f.write("rows")
+    os.chmod(secret, 0)
+    os.chmod(app_dir, 0o555)
+    try:
+        had = set(archives())
+        ws.send({"type": "backup", "id": "uptimekuma"})
+        state, lines = ws.job("Backing up Uptime Kuma")
+        new = sorted(set(archives()) - had)
+        path = os.path.join(folder, new[0]) if new else ""
+        listing = subprocess.run(["tar", "-tzf", path], capture_output=True, text=True).stdout if new else ""
+        check("a file only root may read is backed up as root, into an archive hearthd owns",
+              state == "done" and len(new) == 1 and "uptimekuma/db.sqlite" in listing
+              and os.stat(path).st_uid == os.getuid(), (state, lines[-1:], new))
+        if not new:
+            return
+
+        def left_over():
+            return [n for n in os.listdir(stacks) if "uptimekuma." in n or n == ".restore-uptimekuma"]
+
+        open(no_image, "w").close()
+        ws.send({"type": "restore", "id": "uptimekuma", "file": new[0]})
+        state, lines = ws.job("Restoring Uptime Kuma")
+        os.unlink(no_image)
+        running = ws.apps(lambda a: a["uptimekuma"]["state"] == "running")
+        check("a restore whose root work cannot run says the image is needed, and leaves the app as it was",
+              state == "failed" and any("could not be downloaded" in l for l in lines)
+              and open(on_disk).read() == before and running is not None and not left_over(), (state, lines[-1:], left_over()))
+
+        ws.send({"type": "restore", "id": "uptimekuma", "file": new[0]})
+        state, lines = ws.job("Restoring Uptime Kuma")
+        running = ws.apps(lambda a: a["uptimekuma"]["state"] == "running")
+        modes = [os.lstat(p).st_mode & 0o7777 if os.path.lexists(p) else None for p in (app_dir, secret)]
+        check("an archive of other users' files is restored as root with its modes, and the old folder deleted as root",
+              state == "done" and running is not None and modes == [0o555, 0] and not left_over(),
+              (state, lines[-1:], [oct(m) if m is not None else m for m in modes], left_over()))
+    finally:
+        os.chmod(app_dir, 0o755)
+        if os.path.exists(secret):
+            os.unlink(secret)
 
 
 def cloud(hearthd):
@@ -1669,13 +1779,13 @@ def main():
         env = dict(os.environ, HEARTH_BACKUP_CHECK_SECS="1")
         server = subprocess.Popen(command, stderr=log, env=env)
         try:
-            time.sleep(0.8)
+            listening(port)
             run(port, tmp, files)
             # Sessions and history must survive a restart.
             server.terminate()
             server.wait()
             server = subprocess.Popen(command, stderr=log, env=env)
-            time.sleep(0.8)
+            listening(port)
             after_restart(port)
         finally:
             server.terminate()

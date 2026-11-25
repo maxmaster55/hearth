@@ -7,12 +7,12 @@ use hearth_proto::{App, ClientMsg, Level, PowerAction, ServerMsg};
 use tokio::process::Command;
 
 use crate::db::{Installed, Store};
-use crate::docker::{self, Engine};
+use crate::docker::{self, Docker, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
 use crate::{
-    accounts, apps, backups, cloud, disks, notify, now, preflight, runline, shares, store, update,
-    Shared,
+    accounts, apps, asroot, backups, cloud, disks, notify, now, preflight, runline, shares, store,
+    update, Shared,
 };
 
 pub const NOTIFY_KEY: &str = "notify_url";
@@ -443,6 +443,50 @@ pub(crate) fn spawn_job(
     steps: Vec<Command>,
     then: impl FnOnce(&Arc<Shared>, bool) + Send + 'static,
 ) -> Result<(), String> {
+    spawn_work(shared, id, move |shared| async move {
+        let ok = shared.jobs.run(title, steps).await;
+        then(&shared, ok);
+    })
+}
+
+/// `spawn_job` for an install or update whose bind folders `make_folders`
+/// was refused: they are created as root first, as a job of their own, so
+/// a missing image is named there.
+fn spawn_job_with_folders(
+    shared: &Arc<Shared>,
+    id: &str,
+    (title, name): (String, &str),
+    (docker, folders): (Docker, Vec<PathBuf>),
+    steps: Vec<Command>,
+    then: impl FnOnce(&Arc<Shared>, bool) + Send + 'static,
+) -> Result<(), String> {
+    if folders.is_empty() {
+        return spawn_job(shared, id, title, steps, then);
+    }
+    let made = format!("Creating folders for {name}");
+    spawn_work(shared, id, move |shared| async move {
+        let owner = shared.config.owner;
+        let make = async {
+            for folder in &folders {
+                asroot::make_folder(&docker, folder, owner).await?;
+            }
+            Ok(())
+        };
+        let ok = shared.jobs.run_future(made, make).await && shared.jobs.run(title, steps).await;
+        then(&shared, ok);
+    })
+}
+
+/// Runs `work` on an app in the background, holding the app for its
+/// length; the app list is refreshed afterwards. `work` makes its own jobs.
+pub(crate) fn spawn_work<F>(
+    shared: &Arc<Shared>,
+    id: &str,
+    work: impl FnOnce(Arc<Shared>) -> F + Send + 'static,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     // Claim now, so a second click is refused instead of queued.
     drop(shared.jobs.claim(id)?);
     let (shared, id) = (shared.clone(), id.to_owned());
@@ -450,8 +494,7 @@ pub(crate) fn spawn_job(
         let Ok(claim) = shared.jobs.claim(&id) else {
             return;
         };
-        let ok = shared.jobs.run(title, steps).await;
-        then(&shared, ok);
+        work(shared.clone()).await;
         // The app is free again before the list refresh, which can be slow.
         drop(claim);
         let _ = shared.refresh_apps().await;
@@ -502,12 +545,13 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     let file = apps::compose_path(&app.id, &shared.containers.read().unwrap(), &shared.config.stacks).ok_or_else(|| {
         format!("{} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.", app.name)
     })?;
-    let taken = if shared.store_updates.read().unwrap().contains(&app.id) {
+    let (taken, folders) = if shared.store_updates.read().unwrap().contains(&app.id) {
         // Held while the file changes, so no other job runs on the app.
         let _busy = shared.jobs.claim(&app.id)?;
-        Some(take_store_file(shared, app, &file)?)
+        let (installed, folders) = take_store_file(shared, app, &file)?;
+        (Some(installed), folders)
     } else {
-        None
+        (None, Vec::new())
     };
     let steps = vec![
         shared.compose(&app.id, &file, &["pull"]),
@@ -515,10 +559,11 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     ];
     let (name, id) = (app.name.clone(), app.id.clone());
     let images: Vec<String> = app.containers.iter().map(|c| c.image.clone()).collect();
-    spawn_job(
+    spawn_job_with_folders(
         shared,
         &app.id,
-        format!("Updating {}", app.name),
+        (format!("Updating {}", app.name), &app.name),
+        (shared.docker_for(&app.id).clone(), folders),
         steps,
         move |shared, ok| {
             if !ok {
@@ -548,8 +593,12 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
 /// edit is saved. Only a file that is still the store's own, as installed,
 /// is replaced: an admin's edit, at install or later, is never overwritten,
 /// since Hearth does not merge YAML. Returns what to record once the app is
-/// up on the new file.
-fn take_store_file(shared: &Arc<Shared>, app: &App, file: &Path) -> Result<Installed, String> {
+/// up on the new file, and the folders `make_folders` left to root.
+fn take_store_file(
+    shared: &Arc<Shared>,
+    app: &App,
+    file: &Path,
+) -> Result<(Installed, Vec<PathBuf>), String> {
     let entry = store::entry(&shared.catalogs(), &app.id)
         .ok_or_else(|| format!("{} is no longer in any store.", app.name))?;
     let new = entry.text;
@@ -561,7 +610,7 @@ fn take_store_file(shared: &Arc<Shared>, app: &App, file: &Path) -> Result<Insta
     };
     // Already the new file: an admin copied it, or a failed update wrote it.
     if current == new {
-        return Ok(installed);
+        return Ok((installed, Vec::new()));
     }
     let record = shared.db.installed_file(&app.id);
     let unchanged = record
@@ -580,9 +629,9 @@ fn take_store_file(shared: &Arc<Shared>, app: &App, file: &Path) -> Result<Insta
     fits_engine(shared, &app.id, &new)?;
     let dir = file.parent().unwrap_or(file);
     let plan = preflight::check(&new, &host(shared, &app.id, dir, shared.side_for(&app.id)))?;
-    make_folders(&plan)?;
+    let folders = make_folders(&plan)?;
     write_compose(file, &new)?;
-    Ok(installed)
+    Ok((installed, folders))
 }
 
 /// Finds the managed apps whose store file changed since Hearth installed
@@ -813,8 +862,9 @@ fn install_file(shared: &Arc<Shared>, id: String, compose: String, store: Option
     let placement = state.place(&compose)?;
     let plan = preflight::check(&compose, &host(shared, &id, &dir, placement.side))?;
     // Folders first: if one cannot be made, no compose file is left behind
-    // to mark the app as installed.
-    make_folders(&plan)?;
+    // to mark the app as installed. One only root may make is made in the
+    // job, which can wait for the image.
+    let folders = make_folders(&plan)?;
     let file = dir.join(apps::COMPOSE_NAMES[0]);
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(&file, &compose))
@@ -843,10 +893,11 @@ fn install_file(shared: &Arc<Shared>, id: String, compose: String, store: Option
     if let Some(note) = &placement.note {
         shared.emit(Some(&name), note.clone());
     }
-    spawn_job(
+    spawn_job_with_folders(
         shared,
         &id,
-        format!("Installing {name}"),
+        (format!("Installing {name}"), &name),
+        (shared.engines.get(placement.side).clone(), folders),
         steps,
         move |shared, ok| {
             if ok {
@@ -918,13 +969,21 @@ fn write_compose(file: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("Cannot write {}: {e}", file.display()))
 }
 
-/// Creates the bind folders a preflight plan allows.
-fn make_folders(plan: &preflight::Plan) -> Result<(), String> {
+/// Creates the bind folders a preflight plan allows. Returns those Hearth
+/// was not allowed to create (a folder above is a container's), for
+/// `asroot::make_folder`; any other failure stops the install.
+fn make_folders(plan: &preflight::Plan) -> Result<Vec<PathBuf>, String> {
+    let mut refused = Vec::new();
     for folder in &plan.create {
-        std::fs::create_dir_all(folder)
-            .map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
+        match std::fs::create_dir_all(folder) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                refused.push(folder.clone());
+            }
+            Err(e) => return Err(format!("Cannot create {}: {e}", folder.display())),
+        }
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// What `preflight` checks app `id` against, for a stack in `dir` on `side`.
@@ -964,58 +1023,64 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
     };
     let steps = vec![shared.compose(&id, &file, &["down", "--remove-orphans"])];
     let (title, app_id) = (name.clone(), id.clone());
-    spawn_job(
-        shared,
-        &id,
-        format!("Removing {name}"),
-        steps,
-        move |shared, ok| {
-            if !ok {
-                shared.emit(
-                    Some(&title),
-                    format!("Removing {title} failed; nothing was deleted"),
-                );
-                return;
+    // Taken now: once its containers are gone, the engine is only known
+    // from the record this clears.
+    let docker = shared.docker_for(&id).clone();
+    spawn_work(shared, &id, move |shared| async move {
+        if !shared.jobs.run(format!("Removing {title}"), steps).await {
+            shared.emit(
+                Some(&title),
+                format!("Removing {title} failed; nothing was deleted"),
+            );
+            return;
+        }
+        // `managed_file` proved the id is a plain folder name under stacks.
+        let dir = shared.config.stacks.join(&app_id);
+        let deleted = if delete_data {
+            delete_all(&docker, app_data.iter().chain([&dir])).await
+        } else {
+            std::fs::remove_file(&file)
+                .map_err(|e| format!("Cannot delete {}: {e}.", file.display()))
+        };
+        // A delete that stopped part way (files a container wrote as
+        // another user) can leave the compose file: the app is then
+        // still installed, and still needs its engine and its file.
+        if deleted.is_ok() || !file.exists() {
+            shared.db.set_pin(&app_id, false);
+            shared.db.set_app_engine(&app_id, None);
+            shared.db.set_installed_file(&app_id, None);
+            backups::forget(&shared, &app_id);
+            shared.store_updates.write().unwrap().remove(&app_id);
+        }
+        match (deleted, delete_data) {
+            (Ok(()), true) => {
+                shared.emit(Some(&title), format!("{title} and its data were removed"))
             }
-            // `managed_file` proved the id is a plain folder name under stacks.
-            let dir = shared.config.stacks.join(&app_id);
-            let deleted = if delete_data {
-                app_data
-                    .iter()
-                    .filter(|folder| folder.exists())
-                    .try_for_each(std::fs::remove_dir_all)
-                    .and_then(|()| std::fs::remove_dir_all(&dir))
-            } else {
-                std::fs::remove_file(&file)
-            };
-            // A delete that stopped part way (files a container wrote as
-            // another user) can leave the compose file: the app is then
-            // still installed, and still needs its engine and its file.
-            if deleted.is_ok() || !file.exists() {
-                shared.db.set_pin(&app_id, false);
-                shared.db.set_app_engine(&app_id, None);
-                shared.db.set_installed_file(&app_id, None);
-                backups::forget(shared, &app_id);
-                shared.store_updates.write().unwrap().remove(&app_id);
-            }
-            match (deleted, delete_data) {
-                (Ok(()), true) => {
-                    shared.emit(Some(&title), format!("{title} and its data were removed"))
-                }
-                (Ok(()), false) => shared.emit(
-                    Some(&title),
-                    format!("{title} was removed; its data is kept in {}", dir.display()),
-                ),
-                (Err(e), _) => shared.emit(
-                    Some(&title),
-                    format!("{title} was stopped, but its files could not be deleted: {e}"),
-                ),
-            }
-        },
-    )?;
+            (Ok(()), false) => shared.emit(
+                Some(&title),
+                format!("{title} was removed; its data is kept in {}", dir.display()),
+            ),
+            (Err(e), _) => shared.emit(
+                Some(&title),
+                format!("{title} was stopped, but its files could not be deleted. {e}"),
+            ),
+        }
+    })?;
     Ok(vec![ServerMsg::Notice {
         text: format!("Removing {name}."),
     }])
+}
+
+/// Deletes each folder in turn, as root where the plain delete is refused,
+/// stopping at the first that cannot be deleted.
+async fn delete_all(
+    docker: &Docker,
+    folders: impl Iterator<Item = &PathBuf>,
+) -> Result<(), String> {
+    for folder in folders {
+        asroot::remove_all(docker, folder).await?;
+    }
+    Ok(())
 }
 
 async fn power(shared: &Arc<Shared>, action: PowerAction) -> Reply {

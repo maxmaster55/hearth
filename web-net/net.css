@@ -90,6 +90,8 @@ a.item .grow b{text-decoration:none}
 /* Room for the bar under the last panel. */
 main{padding-bottom:110px}
 .toast-anchor{bottom:96px}
+/* The jobs panel steps over the toast, which sits higher here. */
+body:has(.toast.on) .jobs{bottom:170px}
 
 @media (hover:hover) and (pointer:fine){
   .item:hover .blob{border-radius:50%}
