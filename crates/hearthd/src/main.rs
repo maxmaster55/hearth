@@ -7,6 +7,7 @@ mod accounts;
 mod adopt;
 mod alerts;
 mod apps;
+mod asroot;
 mod backups;
 mod cloud;
 mod db;
@@ -58,7 +59,8 @@ const STATS_POLL: Duration = Duration::from_secs(5);
 const UPDATE_CHECK: Duration = Duration::from_secs(6 * 3600);
 const SOURCE_REFRESH: Duration = Duration::from_secs(12 * 3600);
 const SMART_CHECK: Duration = Duration::from_secs(30 * 60);
-/// Largest file the browser may upload in one request.
+/// Largest file the browser may upload in one request. `files::save_new`
+/// counts it; the router's limit covers the bodies read whole.
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
 /// File actions, share requests and zip selections: a few paths in JSON.
 const SMALL_BODY: usize = 1024 * 1024;
@@ -97,6 +99,8 @@ pub struct Shared {
     pub config: Config,
     /// Docker's containers as of the last poll.
     pub containers: RwLock<Vec<Inspected>>,
+    /// Held for the length of [`Shared::refresh_apps`].
+    refreshing: tokio::sync::Mutex<()>,
     pub usage: RwLock<HashMap<String, Usage>>,
     /// Images for which the registry has something newer.
     pub updatable: RwLock<HashSet<String>>,
@@ -199,8 +203,12 @@ impl Shared {
         compose_vars(id, self.config.owner)
     }
 
-    /// Asks Docker for its containers and publishes the app list.
+    /// Asks Docker for its containers and publishes the app list. One at a
+    /// time: the poll and a finished job both ask, and whichever answer
+    /// came back last would otherwise replace a newer list with an older
+    /// one, and report apps as stopped and started that never were.
     pub async fn refresh_apps(self: &Arc<Self>) -> Result<(), String> {
+        let _one_at_a_time = self.refreshing.lock().await;
         let state = self.engines.refresh().await;
         let mut containers = self.docker().containers().await?;
         if state.fallback_live {
@@ -699,6 +707,7 @@ async fn main() {
             owner,
         },
         containers: RwLock::default(),
+        refreshing: tokio::sync::Mutex::default(),
         usage: RwLock::default(),
         updatable: RwLock::default(),
         store_updates: RwLock::default(),

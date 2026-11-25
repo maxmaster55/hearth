@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 hearth-proto.workspace = true
 hearth-kit.workspace = true
+# geteuid/getegid; already in the tree through tokio.
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 # Query strings; already in the tree through axum.

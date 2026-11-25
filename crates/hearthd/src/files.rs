@@ -307,13 +307,15 @@ pub async fn upload(
         Err(refusal) => return refusal,
     };
     match resolve(&root, &query.path, false) {
-        Ok(path) => save_new(&path, body).await,
+        Ok(path) => save_new(&path, body, crate::MAX_UPLOAD).await,
         Err(message) => fail(StatusCode::BAD_REQUEST, message),
     }
 }
 
-/// Writes a request body as a new file at `path`.
-async fn save_new(path: &Path, body: Body) -> Response {
+/// Writes a request body as a new file at `path`, refusing one longer than
+/// `limit` bytes. The router's body limit does not count a body read as a
+/// stream, so the count is kept here.
+async fn save_new(path: &Path, body: Body, limit: usize) -> Response {
     if std::fs::symlink_metadata(path).is_ok() {
         return fail(
             StatusCode::CONFLICT,
@@ -330,10 +332,14 @@ async fn save_new(path: &Path, body: Body) -> Response {
             )
         }
     };
+    let mut left = limit;
     let written = async {
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(std::io::Error::other)?;
+            left = left
+                .checked_sub(chunk.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
@@ -348,6 +354,15 @@ async fn save_new(path: &Path, body: Body) -> Response {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => {
             let _ = tokio::fs::remove_file(&temp).await;
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                return fail(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "That file is too large: one upload may be {} GB at most.",
+                        limit >> 30
+                    ),
+                );
+            }
             fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("The upload was not saved: {e}"),
@@ -929,7 +944,7 @@ pub async fn open_share(
             let name = query.name.unwrap_or_default();
             let mut parts = Path::new(&name).components();
             match (parts.next(), parts.next()) {
-                (Some(Component::Normal(_)), None) => save_new(&path.join(&name), body).await,
+                (Some(Component::Normal(_)), None) => save_new(&path.join(&name), body, crate::MAX_UPLOAD).await,
                 _ => fail(StatusCode::BAD_REQUEST, "Give the file a plain name."),
             }
         }
@@ -944,6 +959,23 @@ pub async fn open_share(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_upload_over_the_limit_is_refused_and_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("hearth-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fits = save_new(&dir.join("fits"), Body::from("12345"), 5).await;
+        assert_eq!(fits.status(), StatusCode::OK);
+        let over = save_new(&dir.join("over"), Body::from("123456"), 5).await;
+        assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["fits"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn paths_are_confined_to_the_root() {

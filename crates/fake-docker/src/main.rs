@@ -464,6 +464,7 @@ fn main() {
             );
         }
         Some("compose") => compose(rest, &mut state),
+        Some("run") => run_container(rest),
         Some("exec") => {
             let reference = positional(rest, &[]).first().copied().unwrap_or_default();
             let name = find(&mut state, reference).name.clone();
@@ -474,6 +475,89 @@ fn main() {
         }
         other => fail(&format!("fake-docker: unsupported command {other:?}")),
     }
+}
+
+/// `docker run --rm --network none --volume HOST:IN[:ro]... IMAGE CMD...`,
+/// the throwaway containers hearthd does root's file work in.
+///
+/// The command runs here, in a user namespace where this user is root
+/// (`unshare --map-root-user`). That gets past permission bits on this
+/// user's own files the way root gets past them on anyone's, and the
+/// checks make files refuse hearthd with chmod. Paths under a volume are
+/// put back to the host's, this user's `uid:gid` becomes the namespace's
+/// `0:0`, and BusyBox runs the command when it is installed, as in the
+/// real image. A volume's `:ro` is not enforced.
+///
+/// The file `$FAKE_DOCKER_STATE/no-image` acts out an image that is not
+/// there and cannot be pulled.
+fn run_container(args: &[String]) -> ! {
+    let mut volumes = Vec::new();
+    let mut at = 0;
+    while let Some(flag) = args.get(at).filter(|a| a.starts_with('-')) {
+        match flag.as_str() {
+            "--volume" | "-v" => {
+                let spec = args
+                    .get(at + 1)
+                    .unwrap_or_else(|| fail("flag needs an argument: --volume"));
+                let mut parts = spec.split(':');
+                match (parts.next(), parts.next()) {
+                    (Some(host), Some(inside)) => {
+                        volumes.push((host.to_owned(), inside.to_owned()))
+                    }
+                    _ => fail_code(125, &format!("docker: invalid spec: {spec}")),
+                }
+                at += 2;
+            }
+            "--network" => at += 2,
+            _ => at += 1,
+        }
+    }
+    let image = args
+        .get(at)
+        .unwrap_or_else(|| fail("\"docker run\" requires at least 1 argument."));
+    let no_image = state_path().with_file_name("no-image");
+    if no_image.exists() {
+        eprintln!("Unable to find image '{image}' locally");
+        fail_code(125, "docker: Error response from daemon: Get \"https://registry-1.docker.io/v2/\": dial tcp: lookup registry-1.docker.io: no such host.\nSee 'docker run --help'.");
+    }
+    let own = {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").unwrap_or_else(|e| fail(&e.to_string()));
+        format!("{}:{}", me.uid(), me.gid())
+    };
+    let host_path = |arg: &String| {
+        volumes
+            .iter()
+            .filter_map(|(host, inside)| {
+                let rest = arg.strip_prefix(inside.as_str())?;
+                (rest.is_empty() || rest.starts_with('/'))
+                    .then(|| (inside.len(), format!("{host}{rest}")))
+            })
+            .max()
+            .map(|(_, path)| path)
+    };
+    let command: Vec<String> = args[at + 1..]
+        .iter()
+        .map(|arg| match host_path(arg) {
+            Some(path) => path,
+            None if *arg == own => "0:0".to_owned(),
+            None => arg.clone(),
+        })
+        .collect();
+    let mut run = std::process::Command::new("unshare");
+    run.arg("--map-root-user");
+    if std::process::Command::new("busybox")
+        .arg("true")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        run.arg("busybox");
+    }
+    let status = run
+        .args(&command)
+        .status()
+        .unwrap_or_else(|e| fail_code(125, &format!("docker: cannot start unshare: {e}")));
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 #[derive(Deserialize)]

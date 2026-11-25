@@ -5,7 +5,12 @@
 Description=Hearth home server
 Wants=network-online.target
 After=network-online.target docker.service
-Requires=docker.service
+# Wants, not Requires: Hearth stays up, and says so on its page, while the
+# engine is stopped or restarting.
+Wants=docker.service
+# No start limit: a few quick restarts (an update, a crash, an admin) must
+# never leave the page down until someone runs reset-failed.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

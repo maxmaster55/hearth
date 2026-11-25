@@ -1,11 +1,12 @@
 //! The jobs panel: long operations as they run, with every line they print
 //! one click away. The page supplies an element with the id `jobs`.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
-use std::cell::RefCell;
-
 use hearth_proto::{Job, JobState};
+use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlElement};
 
 use crate::dom;
 
@@ -78,45 +79,96 @@ impl State {
         self.render();
     }
 
-    fn render(&mut self) {
-        let skip = self.jobs.len().saturating_sub(SHOWN);
+    /// Rebuilds the panel's markup only when which jobs show, or which are
+    /// open, has changed; every other change is patched in place, so a
+    /// steady stream of output leaves the buttons, any text selection and
+    /// the `.live` animation alone.
+    fn render(&self) {
+        let shown = &self.jobs[self.jobs.len().saturating_sub(SHOWN)..];
         let mut markup = String::new();
-        for job in self.jobs.iter().skip(skip) {
-            let (class, status) = match job.state {
-                JobState::Running => ("running", "Running"),
-                JobState::Done => ("done", "Done"),
-                JobState::Failed => ("failed", "Failed"),
-            };
+        for job in shown {
             let open = self.open.contains(&job.id);
-            let detail = if open {
-                format!("<pre>{}</pre>", dom::esc(&job.lines.join("\n")))
-            } else {
-                let last = job.lines.last().map(String::as_str).unwrap_or("Starting");
-                format!(r#"<div class="job-line">{}</div>"#, dom::esc(last))
-            };
-            // A failure stays until someone has seen it.
-            let dismiss = if job.state == JobState::Running {
-                String::new()
-            } else {
-                format!(r#"<button data-job-dismiss="{}">Dismiss</button>"#, job.id)
-            };
             markup.push_str(&format!(
-                r#"<div class="job {class}"><div class="job-head"><span class="live" aria-hidden="true"></span><span class="job-title">{}</span><span>{status}</span></div>{detail}<div class="actions"><button data-job-toggle="{}">{}</button>{dismiss}</div></div>"#,
+                r#"<div class="job"><div class="job-head"><span class="live" aria-hidden="true"></span><span class="job-title">{}</span><span class="job-status"></span></div>{}<div class="actions"><button data-job-toggle="{id}">{}</button><button data-job-dismiss="{id}" hidden>Dismiss</button></div></div>"#,
                 dom::esc(&job.title),
-                job.id,
+                if open { "<pre></pre>" } else { r#"<div class="job-line"></div>"# },
                 if open { "Hide output" } else { "Show output" },
+                id = job.id,
             ));
         }
         let panel = dom::id("jobs");
-        panel.set_inner_html(&markup);
-        // Keep an open output scrolled to its newest line.
-        if let Ok(outputs) = panel.query_selector_all("pre") {
-            for i in 0..outputs.length() {
-                if let Some(node) = outputs.item(i) {
-                    let pre: web_sys::Element = wasm_bindgen::JsCast::unchecked_into(node);
-                    pre.set_scroll_top(pre.scroll_height());
+        let focused = focused_button(&panel);
+        dom::set_html("jobs", markup);
+        if let Some((was, selector)) = focused {
+            if !was.is_connected() {
+                if let Ok(Some(button)) = panel.query_selector(&selector) {
+                    let _ = button.unchecked_into::<HtmlElement>().focus();
                 }
             }
+        }
+        let cards = panel.children();
+        for (i, job) in shown.iter().enumerate() {
+            if let Some(card) = cards.item(i as u32) {
+                patch(&card, job);
+            }
+        }
+    }
+}
+
+/// The panel button that has focus, with a selector that finds its
+/// replacement after a rebuild.
+fn focused_button(panel: &HtmlElement) -> Option<(Element, String)> {
+    let active = dom::doc().active_element()?;
+    if !panel.contains(Some(&active)) {
+        return None;
+    }
+    ["data-job-toggle", "data-job-dismiss"].into_iter().find_map(|attr| {
+        let value = active.get_attribute(attr)?;
+        Some((active.clone(), format!(r#"[{attr}="{}"]"#, dom::esc(&value))))
+    })
+}
+
+/// Brings one job's card up to date: its state, and its newest line or,
+/// with the output open, the lines it does not show yet.
+fn patch(card: &Element, job: &Job) {
+    let (class, status) = match job.state {
+        JobState::Running => ("running", "Running"),
+        JobState::Done => ("done", "Done"),
+        JobState::Failed => ("failed", "Failed"),
+    };
+    for state in ["running", "done", "failed"] {
+        dom::toggle_class(card, state, state == class);
+    }
+    if let Ok(Some(label)) = card.query_selector(".job-status") {
+        dom::text(&label, status);
+    }
+    // A failure stays until someone has seen it.
+    if let Ok(Some(dismiss)) = card.query_selector("[data-job-dismiss]") {
+        dismiss
+            .unchecked_into::<HtmlElement>()
+            .set_hidden(job.state == JobState::Running);
+    }
+    if let Ok(Some(line)) = card.query_selector(".job-line") {
+        dom::text(&line, job.lines.last().map(String::as_str).unwrap_or("Starting"));
+    } else if let Ok(Some(pre)) = card.query_selector("pre") {
+        // Appended as new text, so a selection in what is already there holds.
+        let drawn: usize = pre
+            .get_attribute("data-lines")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let Some(new) = job.lines.get(drawn..).filter(|new| !new.is_empty()) else {
+            return;
+        };
+        // Follow the output only for someone already reading its end.
+        let at_end = drawn == 0 || pre.scroll_top() + pre.client_height() >= pre.scroll_height() - 4;
+        let mut text = new.join("\n");
+        if drawn > 0 {
+            text.insert(0, '\n');
+        }
+        let _ = pre.append_with_str_1(&text);
+        dom::attr(&pre, "data-lines", &job.lines.len().to_string());
+        if at_end {
+            pre.set_scroll_top(pre.scroll_height());
         }
     }
 }

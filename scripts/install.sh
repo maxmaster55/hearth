@@ -165,13 +165,13 @@ unit() {
     fi
     written=$(sed -e "s|0\.0\.0\.0:80 |0.0.0.0:$port |" \
         -e "s|^After=network-online.target docker.service$|After=network-online.target $after|" \
-        -e "s|^Requires=docker.service$|Requires=$after|" \
+        -e "s|^Wants=docker.service$|Wants=$after|" \
         -e "s|^SupplementaryGroups=docker$|SupplementaryGroups=$groups|" \
         -e "s|^Environment=DOCKER_HOST=$DOCKER_SOCK$|Environment=DOCKER_HOST=$host|" \
         -e "s|--docker-host $DOCKER_SOCK$|--docker-host $host$fallback|" \
         "$template")
     # Every line meant to change did: a template that drifted is caught here.
-    for want in "--bind 0.0.0.0:$port " "After=network-online.target $after" "Requires=$after" \
+    for want in "--bind 0.0.0.0:$port " "After=network-online.target $after" "Wants=$after" \
         "SupplementaryGroups=$groups" "Environment=DOCKER_HOST=$host" "--docker-host $host$fallback"; do
         printf '%s\n' "$written" | grep -qF -- "$want" || die "the unit template does not have the line for $want"
     done
@@ -291,6 +291,11 @@ allow_mount = false
 allow_update = true
 # Where app data lives, for mounts and pools.
 # data_root = /DATA
+# A name for every app, <app id>.<app_domain>, in nginx on port 80. Also
+# needs hearthd's --app-domain with the same name, nginx installed, and DNS
+# for *.<app_domain> pointing at this machine.
+# allow_proxy = true
+# app_domain = max-server
 CONF
     chmod 0644 "$CONF"
 fi
@@ -299,6 +304,11 @@ fi
 # installer again updates Hearth and changes nothing else.
 if [ -f "$UNITS/hearthd.service" ]; then
     say "Keeping $UNITS/hearthd.service as it is; delete it first to have it written again."
+    # Except the line that made Hearth stop whenever its engine did.
+    sed -i -E 's/^Requires=(docker|kiri)\.service$/Wants=\1.service/' "$UNITS/hearthd.service"
+    # And the start limit, which left Hearth down after a few quick restarts.
+    grep -q '^StartLimitIntervalSec=' "$UNITS/hearthd.service" ||
+        sed -i 's/^\[Unit\]$/[Unit]\nStartLimitIntervalSec=0/' "$UNITS/hearthd.service"
 else
     unit "$release/hearthd.service" > "$UNITS/hearthd.service.new"
     mv "$UNITS/hearthd.service.new" "$UNITS/hearthd.service"
