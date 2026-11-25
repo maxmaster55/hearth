@@ -70,10 +70,14 @@ pub struct Usage {
     pub mem: u64,
 }
 
-/// How long one docker call that is run to completion may take. Stopping
-/// several containers waits ten seconds for each, so this is well above a
-/// healthy engine's slowest answer.
+/// How long a docker call that only asks a question (version, ps, inspect,
+/// stats, a digest) may take: well above a healthy engine's slowest answer.
 const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long starting, stopping or restarting containers may take. A stop
+/// waits out the longest `stop_grace_period` among them, which a database
+/// can set to minutes, and giving up early would leave a restore half done.
+const ACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 impl Docker {
     pub fn new(bin: PathBuf, env: Vec<(String, String)>) -> Docker {
@@ -151,16 +155,20 @@ impl Docker {
     /// shim, a daemon still starting) would otherwise hold the caller for
     /// ever: the app list would stay as it was, with no word that it is old.
     async fn run(&self, args: &[&str]) -> Result<String, String> {
+        self.run_within(args, RUN_TIMEOUT).await
+    }
+
+    /// `run`, with the deadline the call needs.
+    async fn run_within(
+        &self,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Result<String, String> {
         let mut command = self.command(args, None);
         command.kill_on_drop(true);
-        let out = tokio::time::timeout(RUN_TIMEOUT, command.output())
+        let out = tokio::time::timeout(limit, command.output())
             .await
-            .map_err(|_| {
-                format!(
-                    "docker did not answer in {} seconds",
-                    RUN_TIMEOUT.as_secs()
-                )
-            })?
+            .map_err(|_| format!("docker did not answer in {} seconds", limit.as_secs()))?
             .map_err(|e| format!("cannot run {}: {e}", self.bin.display()))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -250,7 +258,7 @@ impl Docker {
         }
         let mut args = vec![verb];
         args.extend(ids.iter().map(String::as_str));
-        self.run(&args).await.map(drop)
+        self.run_within(&args, ACT_TIMEOUT).await.map(drop)
     }
 
     /// Current use per running container, keyed by full id.

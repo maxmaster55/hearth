@@ -35,9 +35,10 @@ impl Toast {
 
     /// Shows `text`, with `button` as the label of its one button.
     pub fn say(&mut self, anim: &mut Anim, text: &str, button: &str) {
+        // Before the text changes: an inert region's change is not announced.
+        let _ = dom::id("toast").remove_attribute("inert");
         dom::text(&dom::id("toast-text"), text);
         dom::text(&dom::id("toast-btn"), button);
-        let _ = dom::id("toast").remove_attribute("inert");
         dom::toggle_class(&dom::id("toast"), "on", true);
         anim.to(self.spring, 1.0);
         dom::window().clear_timeout_with_handle(self.timer);
