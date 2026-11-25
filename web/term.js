@@ -23,9 +23,16 @@ function load() {
 
 let current;
 
+// Counts opens and closes, so an open that was still loading xterm can tell
+// it was overtaken and must not attach a second terminal or shell.
+let generation = 0;
+
 function close() {
+  generation++;
   if (!current) return;
   current.observer.disconnect();
+  // Its "session ended" line would be written to a disposed terminal.
+  current.socket.onclose = null;
   current.socket.close();
   current.term.dispose();
   current = undefined;
@@ -34,13 +41,15 @@ function close() {
 // Opens a shell in `element`: on the host when `container` is empty.
 async function open(element, container) {
   close();
+  const mine = generation;
   element.textContent = "";
   try {
     await load();
   } catch (error) {
-    element.textContent = "The terminal could not load: " + error.message;
+    if (mine === generation) element.textContent = "The terminal could not load: " + error.message;
     return;
   }
+  if (mine !== generation) return;
   const styles = getComputedStyle(document.documentElement);
   const color = (name) => styles.getPropertyValue(name).trim();
   const term = new Terminal({

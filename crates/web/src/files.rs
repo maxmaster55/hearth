@@ -207,7 +207,9 @@ impl Ui {
             so_far = join(&so_far, part);
             crumbs.push_str(&format!(
                 r##"<span aria-hidden="true">/</span><a href="#files/{}">{}</a>"##,
-                dom::esc(&so_far),
+                // The route is read back with decodeURIComponent, which a
+                // bare `%` in a folder's name would break.
+                dom::esc(&encode(&so_far)),
                 dom::esc(part)
             ));
         }
@@ -342,7 +344,7 @@ fn row(
     let link = if is_dir {
         format!(
             r##"<a href="#files/{}">{}</a>"##,
-            dom::esc(&full),
+            dom::esc(&encode(&full)),
             dom::esc(name)
         )
     } else if is_image(name) || is_text(name) {
@@ -728,6 +730,9 @@ pub(crate) fn wire() {
         let on = input
             .unchecked_into::<web_sys::HtmlInputElement>()
             .checked();
+        // The list no longer matches the markup last written, so the next
+        // render must write it even when it is the same text as before.
+        dom::forget_html("files-list");
         with(|ui| {
             if on {
                 ui.files.picked.insert(name);

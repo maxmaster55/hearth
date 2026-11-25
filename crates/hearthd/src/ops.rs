@@ -988,11 +988,16 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
             } else {
                 std::fs::remove_file(&file)
             };
-            shared.db.set_pin(&app_id, false);
-            shared.db.set_app_engine(&app_id, None);
-            shared.db.set_installed_file(&app_id, None);
-            backups::forget(shared, &app_id);
-            shared.store_updates.write().unwrap().remove(&app_id);
+            // A delete that stopped part way (files a container wrote as
+            // another user) can leave the compose file: the app is then
+            // still installed, and still needs its engine and its file.
+            if deleted.is_ok() || !file.exists() {
+                shared.db.set_pin(&app_id, false);
+                shared.db.set_app_engine(&app_id, None);
+                shared.db.set_installed_file(&app_id, None);
+                backups::forget(shared, &app_id);
+                shared.store_updates.write().unwrap().remove(&app_id);
+            }
             match (deleted, delete_data) {
                 (Ok(()), true) => {
                     shared.emit(Some(&title), format!("{title} and its data were removed"))

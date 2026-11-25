@@ -435,6 +435,7 @@ pub(crate) fn wire() {
     dom::listen_forever(&dom::id("app-logs-clear"), "click", |_: web_sys::Event| {
         with(|ui| {
             dom::id("app-logs").set_inner_html("");
+            dom::id("app-logs-empty").set_hidden(false);
             ui.app_page.batches.clear();
             ui.app_page.lines = 0;
         });

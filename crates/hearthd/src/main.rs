@@ -384,6 +384,12 @@ pub fn timezone() -> String {
     std::env::var("TZ")
         .ok()
         .or_else(|| std::fs::read_to_string("/etc/timezone").ok())
+        // Newer Debian and Ubuntu ship only the link.
+        .or_else(|| {
+            let link = std::fs::read_link("/etc/localtime").ok()?;
+            let (_, zone) = link.to_str()?.split_once("zoneinfo/")?;
+            Some(zone.to_owned())
+        })
         .map(|zone| zone.trim().to_owned())
         .filter(|zone| !zone.is_empty())
         .unwrap_or_else(|| "UTC".into())

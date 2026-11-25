@@ -70,6 +70,11 @@ pub struct Usage {
     pub mem: u64,
 }
 
+/// How long one docker call that is run to completion may take. Stopping
+/// several containers waits ten seconds for each, so this is well above a
+/// healthy engine's slowest answer.
+const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl Docker {
     pub fn new(bin: PathBuf, env: Vec<(String, String)>) -> Docker {
         Docker {
@@ -141,11 +146,21 @@ impl Docker {
     }
 
     /// Runs to completion and returns stdout, or the last line of stderr.
+    ///
+    /// An engine that accepts the connection and then says nothing (a stuck
+    /// shim, a daemon still starting) would otherwise hold the caller for
+    /// ever: the app list would stay as it was, with no word that it is old.
     async fn run(&self, args: &[&str]) -> Result<String, String> {
-        let out = self
-            .command(args, None)
-            .output()
+        let mut command = self.command(args, None);
+        command.kill_on_drop(true);
+        let out = tokio::time::timeout(RUN_TIMEOUT, command.output())
             .await
+            .map_err(|_| {
+                format!(
+                    "docker did not answer in {} seconds",
+                    RUN_TIMEOUT.as_secs()
+                )
+            })?
             .map_err(|e| format!("cannot run {}: {e}", self.bin.display()))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())

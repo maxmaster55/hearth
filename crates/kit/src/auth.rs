@@ -338,9 +338,22 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
         .is_some_and(|(_, origin_host)| origin_host == host)
 }
 
-/// The machine itself, and not through a proxy running on it.
+/// Headers a reverse proxy adds. Which ones depends on its configuration,
+/// so any of them marks a request as relayed.
+const PROXY_HEADERS: [&str; 6] = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "forwarded",
+    "via",
+];
+
+/// The machine itself, and not through a proxy running on it. A proxy on
+/// this machine also connects from loopback, and would otherwise let anyone
+/// who reaches it set the first password without the setup code.
 fn is_local(peer: SocketAddr, headers: &HeaderMap) -> bool {
-    peer.ip().is_loopback() && !headers.contains_key("x-forwarded-for")
+    peer.ip().is_loopback() && !PROXY_HEADERS.iter().any(|name| headers.contains_key(*name))
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
@@ -582,6 +595,20 @@ async fn logout(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_a_proxy_relayed_is_not_local() {
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        assert!(is_local(loopback, &HeaderMap::new()));
+        assert!(!is_local(lan, &HeaderMap::new()));
+        // A proxy on this machine, whichever header it happens to add.
+        for name in PROXY_HEADERS {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, "x".parse().unwrap());
+            assert!(!is_local(loopback, &headers), "{name}");
+        }
+    }
     use axum::http::HeaderValue;
 
     const COOKIE_NAME: &str = "test_session";
