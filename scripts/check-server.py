@@ -845,6 +845,88 @@ def privileged_helper(hearthd):
             log.close()
 
 
+def app_names(hearthd):
+    """With --app-domain, hearthd asks the helper for one name per app with
+    a port: once at start, again when an app is installed or removed, and
+    never for a list the helper already took or refused."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "priv.sock")
+        refuse = threading.Event()
+        seen, listener = helper_stand_in(path, lambda seen: {"error": "nginx refused the app names (stand-in)"}
+                                         if refuse.is_set() else {"ok": True, "done": ["write hearth-apps.conf"]})
+        env = os.environ.copy()
+        env["HEARTH_PRIV_SOCKET"] = path
+        port = free_port()
+        data = os.path.join(tmp, "data")
+        log = open(os.path.join(tmp, "hearthd.log"), "w")
+        server = subprocess.Popen([hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--catalog", os.path.join(ROOT, "catalog"), "--data", data,
+                                   "--app-domain", "box.test"], stderr=log, env=env)
+
+        def asked(count, timeout=10.0):
+            """Waits for the helper's `count`th request."""
+            deadline = time.time() + timeout
+            while time.time() < deadline and len(seen) < count:
+                time.sleep(0.1)
+            return seen[count - 1] if len(seen) >= count else None
+
+        def names(request):
+            return {s["name"]: s["port"] for s in request["sites"]} if request else {}
+
+        try:
+            _, ws = login(port)
+            first = asked(1)
+            hello = Socket(port, ws.cookie).of("hello")
+            check("the page is told the app domain", hello and hello["app_domain"] == "box.test", hello and hello.get("app_domain"))
+            check("at start the helper is asked for a name per app with a port",
+                  first and first["op"] == "app_sites" and names(first).get("jellyfin") == 8096
+                  and set(first) == {"op", "sites"} and [s["name"] for s in first["sites"]] == sorted(names(first))
+                  and all(set(s) == {"name", "port", "https"} for s in first["sites"]), names(first))
+            time.sleep(7)
+            check("an unchanged app list asks nothing more", len(seen) == 1, seen[1:])
+            ws.send({"type": "set_app", "id": "jellyfin", "running": False})
+            ws.apps(lambda a: a.get("jellyfin", {}).get("state") == "stopped", 15)
+            time.sleep(4)
+            check("stopping an app keeps its name", len(seen) == 1, seen[1:])
+            ws.send({"type": "set_app", "id": "jellyfin", "running": True})
+            ws.apps(lambda a: a.get("jellyfin", {}).get("state") == "running", 15)
+
+            web_port = free_port("0.0.0.0")
+            compose = f"name: hermes\nservices:\n  web:\n    image: example/hermes:1\n    ports:\n      - \"{web_port}:80\"\n"
+            ws.send({"type": "install_custom", "name": "", "text": compose})
+            state, _ = ws.job("Installing")
+            added = asked(2, 15)
+            check("installing an app asks for its name", state == "done" and names(added).get("hermes") == web_port
+                  and names(added).items() >= names(first).items(), (state, names(added)))
+            ws.send({"type": "remove", "id": "hermes", "delete_data": True})
+            state, _ = ws.job("Removing")
+            removed = asked(3, 15)
+            check("removing it asks without it", state == "done" and names(removed) == names(first), (state, names(removed)))
+
+            refuse.set()
+            ws.send({"type": "install_custom", "name": "", "text": compose})
+            ws.job("Installing")
+            event = ws.wait(lambda m: m["type"] == "event" and "app names could not be set up" in m["text"], 15)
+            check("a refusal is one event that names the reason", event and "stand-in" in event["text"], event)
+            time.sleep(7)
+            later = Socket(port, ws.cookie).of("hello")
+            refusals = [e for e in later["events"] if "could not be set up" in e["text"]] if later else []
+            check("a refused list is not asked again", len(seen) == 4 and len(refusals) == 1, (len(seen), len(refusals)))
+            refuse.clear()
+            other_port = free_port("0.0.0.0")
+            ws.send({"type": "install_custom", "name": "", "text": compose.replace("hermes", "iris").replace(str(web_port), str(other_port))})
+            ws.job("Installing")
+            again = asked(5, 15)
+            check("a changed list is asked again after a refusal",
+                  names(again).get("hermes") == web_port and names(again).get("iris") == other_port, names(again))
+            ws.sock.close()
+        finally:
+            listener.close()
+            server.terminate()
+            server.wait()
+            log.close()
+
+
 LSBLK = {"blockdevices": [
     {"name": "/dev/sda", "type": "disk", "size": 512110190592, "fstype": None, "label": None, "model": "System SSD",
      "tran": "sata", "mountpoints": [None], "children": [
@@ -1758,6 +1840,7 @@ def main():
     custom_install(args.hearthd)
     store_updates(args.hearthd)
     privileged_helper(args.hearthd)
+    app_names(args.hearthd)
     disks(args.hearthd)
     pool(args.hearthd)
     shares(args.hearthd)

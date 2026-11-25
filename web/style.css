@@ -73,19 +73,11 @@ main{flex:999 1 560px;min-width:0;padding:24px 32px 40px 12px;display:flex;flex-
 h1{font-weight:800;font-stretch:108%;font-size:clamp(38px,4.6vw,60px);line-height:.98;letter-spacing:-.035em;text-wrap:balance}
 #status{font-size:17px;line-height:1.45;font-weight:500;max-width:34em;text-wrap:pretty}
 
-/* Mascot */
+/* Mascot: Material Mascot (hearth_ui::mascot), painted on a canvas in the
+   theme's colours. */
 .mascot-wrap{flex:none;display:flex;flex-direction:column;align-items:center;gap:2px}
-.bob{animation:bob 3.4s ease-in-out infinite}
-#mascot{position:relative;display:block;width:190px;height:190px;border-radius:50%}
-.mascot-body{position:absolute;inset:0;width:100%;height:100%;animation:spin 28s linear infinite}
-.mascot-body polygon{fill:var(--p)}
-.eyes{position:absolute;left:0;right:0;top:66px;height:30px;display:flex;justify-content:center;align-items:center;gap:22px}
-.blink{display:block;animation:blink 4.6s ease-in-out infinite}
-.eye{width:28px;height:30px;border-radius:28px;background:#fff;overflow:hidden;display:flex;align-items:center;justify-content:center}
-.pupil{flex:none;width:13px;height:13px;border-radius:13px;background:#171c1e}
-.cheek{position:absolute;top:100px;width:18px;height:11px;border-radius:50%;background:#ff9fb8;opacity:.85}
-.cheek.left{left:40px}.cheek.right{right:40px}
-.mouth{position:absolute;left:75px;top:108px;width:40px;height:20px;border-radius:6px 6px 40px 40px;background:#171c1e;transform-origin:50% 0}
+.mascot{display:block;width:190px;height:190px;border-radius:50%}
+.mascot canvas{display:block;width:100%;height:100%}
 .ground{width:112px;height:14px;border-radius:50%;background:var(--onpc);animation:ground 3.4s ease-in-out infinite}
 
 /* CPU */
@@ -195,14 +187,11 @@ h2{font-weight:800;font-stretch:108%;font-size:22px;letter-spacing:-.02em}
   .hero,.cpu{border-radius:36px;padding:26px 24px}
 }
 
-@keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
 @keyframes ground{0%,100%{transform:scaleX(1);opacity:.22}50%{transform:scaleX(.76);opacity:.12}}
-@keyframes spin{to{transform:rotate(360deg)}}
-@keyframes blink{0%,94%,100%{transform:scaleY(1)}97%{transform:scaleY(.1)}}
 @keyframes shapes{0%{border-radius:50%;transform:rotate(0)}25%{border-radius:28%;transform:rotate(90deg)}50%{border-radius:50% 50% 12% 50%;transform:rotate(180deg)}75%{border-radius:14%;transform:rotate(270deg) scale(.85)}100%{border-radius:50%;transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
-  .bob,.ground,.mascot-body,.blink,.live{animation:none}
+  .ground,.live{animation:none}
   .ground{opacity:.2}
   *{transition:none !important}
 }

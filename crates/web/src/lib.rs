@@ -15,23 +15,22 @@ mod store;
 mod term;
 mod tiles;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
 
 use hearth_proto::{Caps, ClientMsg, Event as LogEvent, ServerMsg, Snapshot};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use weaver_charts::{AnimatedChart, Chart};
-use web_sys::{Element, HtmlElement, PointerEvent};
+use web_sys::{Element, HtmlElement};
 
 use hearth_ui::socket::Socket;
 use hearth_ui::toast::Toast;
+use hearth_ui::mascot::{Mascot, State};
 use hearth_ui::{anim, dom, fmt, shapes, sheet};
 
 pub(crate) use anim::rise;
 use anim::{bar_spring, number_spring, Anim};
-use shapes::Morph;
 use tiles::Tile;
 
 const EQ_BARS: usize = 14;
@@ -79,11 +78,43 @@ pub fn start() {
     gate::boot();
 }
 
+/// How the server is doing, as the home page's story tells it.
 #[derive(Clone, Copy, PartialEq)]
 enum Mood {
+    /// The server has not answered yet.
+    Waking,
+    /// It answered once and has stopped answering.
+    Lost,
+    /// Every app is stopped.
     Asleep,
     Happy,
+    /// CPU use is above `BUSY_CPU`.
     Busy,
+    /// Something is off but not urgent, such as an app that stopped with an
+    /// error.
+    Uneasy,
+    /// An app keeps restarting.
+    Looping,
+    /// Something else needs attention now.
+    Trouble,
+}
+
+impl Mood {
+    /// The mascot's pose for this mood. A running job shows over the calm
+    /// moods, never over a problem.
+    fn pose(self, job: bool) -> State {
+        match self {
+            Mood::Waking => State::Sleepy,
+            Mood::Lost => State::Sad,
+            Mood::Looping => State::Dizzy,
+            Mood::Trouble => State::Alert,
+            _ if job => State::Gear,
+            Mood::Uneasy => State::Confused,
+            Mood::Asleep => State::Moon,
+            Mood::Busy => State::Working,
+            Mood::Happy => State::Smile,
+        }
+    }
 }
 
 struct DiskRow {
@@ -107,6 +138,8 @@ pub(crate) struct Ui {
     pub(crate) arg: String,
     pub(crate) snap: Snapshot,
     pub(crate) caps: Caps,
+    /// `--app-domain`, or empty: apps open at their own name under it.
+    pub(crate) app_domain: String,
     pub(crate) demo: bool,
     pub(crate) notify_url: String,
     /// Why a compose file was last asked for.
@@ -131,14 +164,7 @@ pub(crate) struct Ui {
     sto_bar: u32,
     net: u32,
     temp: u32,
-    eye: u32,
-    mouth_x: u32,
-    mouth_y: u32,
-    pupil_x: u32,
-    pupil_y: u32,
-    boop: u32,
-    boop_side: Rc<Cell<f64>>,
-    shape: u32,
+    mascot: Mascot,
     toast: Toast,
     gate_nudge: u32,
     // Network sparkline.
@@ -201,108 +227,6 @@ impl Ui {
             }
         });
 
-        // The mascot. Eyes and mouth are springs so a mood change is a
-        // movement, and the pupils lag the pointer a little.
-        let mascot = dom::id("mascot");
-        let eyes = dom::doc()
-            .query_selector_all(".eye")
-            .expect("valid selector");
-        let eye = anim.spring(0.17, "expressive", move |v| {
-            for i in 0..eyes.length() {
-                if let Some(node) = eyes.item(i) {
-                    dom::style(
-                        node.unchecked_ref(),
-                        "transform",
-                        &format!("scaleY({:.3})", v.max(0.05)),
-                    );
-                }
-            }
-        });
-        let mouth = dom::id("mouth");
-        let mouth_scale = Rc::new((Cell::new(0.35f64), Cell::new(0.7f64)));
-        let paint_mouth = {
-            let scale = mouth_scale.clone();
-            move || {
-                let (x, y) = (scale.0.get(), scale.1.get());
-                dom::style(
-                    &mouth,
-                    "transform",
-                    &format!("scale({:.3},{:.3})", x.max(0.05), y.max(0.05)),
-                );
-            }
-        };
-        let mouth_x = {
-            let (scale, paint) = (mouth_scale.clone(), paint_mouth.clone());
-            anim.spring(0.35, "expressive", move |v| {
-                scale.0.set(v);
-                paint();
-            })
-        };
-        let mouth_y = {
-            let (scale, paint) = (mouth_scale, paint_mouth);
-            anim.spring(0.7, "expressive", move |v| {
-                scale.1.set(v);
-                paint();
-            })
-        };
-        let pupils = dom::doc()
-            .query_selector_all(".pupil")
-            .expect("valid selector");
-        let gaze = Rc::new((Cell::new(0.0f64), Cell::new(0.0f64)));
-        let paint_gaze = {
-            let gaze = gaze.clone();
-            move || {
-                let value = format!("translate({:.2}px,{:.2}px)", gaze.0.get(), gaze.1.get());
-                for i in 0..pupils.length() {
-                    if let Some(node) = pupils.item(i) {
-                        dom::style(node.unchecked_ref(), "transform", &value);
-                    }
-                }
-            }
-        };
-        let pupil_x = {
-            let (gaze, paint) = (gaze.clone(), paint_gaze.clone());
-            anim.spring(0.0, "fast", move |v| {
-                gaze.0.set(v);
-                paint();
-            })
-        };
-        let pupil_y = {
-            let (gaze, paint) = (gaze, paint_gaze);
-            anim.spring(0.0, "fast", move |v| {
-                gaze.1.set(v);
-                paint();
-            })
-        };
-        let boop_side = Rc::new(Cell::new(1.0f64));
-        let boop = {
-            let side = boop_side.clone();
-            anim.spring(0.0, "expressive", move |v| {
-                let value = format!(
-                    "translateY({:.2}px) rotate({:.2}deg) scale({:.3})",
-                    -34.0 * v,
-                    14.0 * v * side.get(),
-                    1.0 + 0.1 * v
-                );
-                dom::style(&mascot, "transform", &value);
-            })
-        };
-        // One spring walks asleep (0) to happy (1) to busy (2); the outline
-        // morphs through the shapes in between.
-        let outline = dom::id("mascot-shape");
-        let morphs = [
-            Morph::new(&shapes::squircle(), &shapes::scallop(8.0, 0.13)),
-            Morph::new(&shapes::scallop(8.0, 0.13), &shapes::scallop(12.0, 0.2)),
-        ];
-        let shape = anim.spring(0.0, "expressive", move |v| {
-            let points = if v <= 1.0 {
-                morphs[0].points(v)
-            } else {
-                morphs[1].points(v - 1.0)
-            };
-            dom::attr(&outline, "points", &points);
-        });
-
         let gate_form = dom::id("gate-form");
         let gate_nudge = anim.spring(0.0, "expressive", move |v| {
             dom::style(&gate_form, "translate", &format!("{:.2}px 0", v * 12.0));
@@ -327,6 +251,7 @@ impl Ui {
             arg: String::new(),
             snap: Snapshot::default(),
             caps: Caps::default(),
+            app_domain: String::new(),
             demo: false,
             notify_url: String::new(),
             compose_for: None,
@@ -340,7 +265,7 @@ impl Ui {
             disks: Vec::new(),
             cpu_history: VecDeque::new(),
             net_history: VecDeque::new(),
-            mood: Mood::Asleep,
+            mood: Mood::Waking,
             cpu,
             eq,
             mem,
@@ -349,14 +274,7 @@ impl Ui {
             sto_bar,
             net,
             temp,
-            eye,
-            mouth_x,
-            mouth_y,
-            pupil_x,
-            pupil_y,
-            boop,
-            boop_side,
-            shape,
+            mascot: Mascot::mount(&dom::id("mascot"), Mood::Waking.pose(false), reduced),
             toast,
             gate_nudge,
             spark,
@@ -374,7 +292,12 @@ impl Ui {
             dom::id("spark").set_inner_html(&self.spark.chart().to_svg_with(&self.spark_theme));
         }
         let charting = self.hist.live && self.draw_history(dt);
-        moving || self.spark_live || charting
+        // The mascot breathes and blinks for as long as it is on screen.
+        let mascot_showing = self.page == "home" && !dom::id("shell").hidden();
+        if mascot_showing {
+            self.mascot.tick(dt);
+        }
+        moving || self.spark_live || charting || mascot_showing
     }
 
     /// Sets an element's markup, unless it already holds exactly that.
@@ -407,11 +330,13 @@ impl Ui {
                 demo,
                 events,
                 caps,
+                app_domain,
                 notify_url,
                 jobs,
                 ..
             } => {
                 self.caps = caps;
+                self.app_domain = app_domain;
                 self.demo = demo;
                 self.notify_url = notify_url;
                 dom::id("nav-files").set_hidden(!caps.files);
@@ -572,7 +497,11 @@ impl Ui {
     fn tell_story(&mut self) {
         let (mut headline, mut status, mut mood);
         if !self.online {
-            mood = Mood::Asleep;
+            mood = if self.ever_online {
+                Mood::Lost
+            } else {
+                Mood::Waking
+            };
             if self.ever_online {
                 headline = "Lost the server.".to_owned();
                 status = "Trying to reconnect. What you see is the last known state.".to_owned();
@@ -620,7 +549,11 @@ impl Ui {
                 .filter(|a| a.level == hearth_proto::Level::Critical)
                 .collect();
             if let Some(worst) = critical.first() {
-                mood = Mood::Busy;
+                mood = if worst.key.starts_with("loop:") {
+                    Mood::Looping
+                } else {
+                    Mood::Trouble
+                };
                 headline = "Something needs you.".to_owned();
                 status = match critical.len() {
                     1 => worst.text.clone(),
@@ -630,29 +563,19 @@ impl Ui {
                         fmt::plural(more - 1, "problem")
                     ),
                 };
+            } else if self
+                .snap
+                .alerts
+                .iter()
+                .any(|a| a.level == hearth_proto::Level::Warn)
+            {
+                mood = Mood::Uneasy;
             }
         }
         dom::text(&dom::id("headline"), &headline);
         dom::text(&dom::id("status"), &status);
-        self.set_mood(mood);
-    }
-
-    fn set_mood(&mut self, mood: Mood) {
-        if mood == self.mood {
-            return;
-        }
         self.mood = mood;
-        // (eye openness, mouth width, mouth height, outline, mouth corners)
-        let (eye, mx, my, shape, radius) = match mood {
-            Mood::Asleep => (0.17, 0.35, 0.7, 0.0, "50%"),
-            Mood::Happy => (1.0, 1.0, 1.0, 1.0, "6px 6px 40px 40px"),
-            Mood::Busy => (0.6, 0.55, 0.35, 2.0, "7px"),
-        };
-        self.anim.to(self.eye, eye);
-        self.anim.to(self.mouth_x, mx);
-        self.anim.to(self.mouth_y, my);
-        self.anim.to(self.shape, shape);
-        dom::style(&dom::id("mouth"), "border-radius", radius);
+        self.settle_mascot();
     }
 
     // ---- Entrance --------------------------------------------------------
@@ -917,7 +840,7 @@ impl Ui {
             let Some(app) = apps.iter().find(|a| a.id == tile.id) else {
                 continue;
             };
-            tile.update(&mut self.anim, app, now);
+            tile.update(&mut self.anim, app, &self.app_domain, now);
             let visible = self.filter == "All" || app.category == self.filter;
             tile.root.set_hidden(!visible);
             shown += visible as usize;
@@ -1044,22 +967,22 @@ impl Ui {
 
     // ---- Mascot ----------------------------------------------------------
 
-    fn look_at(&mut self, x: f64, y: f64) {
-        let rect = dom::id("mascot").get_bounding_client_rect();
-        let dx = x - (rect.left() + rect.width() / 2.0);
-        let dy = y - (rect.top() + rect.height() / 2.0);
-        let distance = dx.hypot(dy).max(1.0);
-        let reach = (distance / 140.0).min(1.0) * 7.0;
-        self.anim.to(self.pupil_x, dx / distance * reach);
-        self.anim.to(self.pupil_y, dy / distance * reach);
+    /// What the mascot shows when nothing is passing.
+    fn resting_pose(&self) -> State {
+        self.mood.pose(hearth_ui::jobs::running())
     }
 
+    /// Settles the mascot into its resting pose, once anything it is
+    /// showing for a moment has passed.
+    pub(crate) fn settle_mascot(&mut self) {
+        let pose = self.resting_pose();
+        self.mascot.rest(pose);
+    }
+
+    /// A poke: a moment of delight, then back to how things are.
     fn poke(&mut self) {
-        // Up, then back down before it has settled: the spring keeps its
-        // momentum through the turn, which is what makes it a hop.
-        self.boop_side.set(-self.boop_side.get());
-        self.anim.to(self.boop, 1.0);
-        self.anim.to_after(self.boop, 0.0, 0.13);
+        let rest = self.resting_pose();
+        self.mascot.flash(State::Happy, 1.6, rest);
     }
 
     // ---- Connection ------------------------------------------------------
@@ -1114,9 +1037,6 @@ fn wire_page() {
     storage::wire();
     palette::wire();
 
-    dom::listen_forever(&window, "pointermove", |e: PointerEvent| {
-        with(|ui| ui.look_at(e.client_x() as f64, e.client_y() as f64))
-    });
     dom::listen_forever(&dom::id("gate-form"), "submit", |e: web_sys::Event| {
         e.prevent_default();
         gate::submit();
@@ -1179,7 +1099,10 @@ fn wire_page() {
         let watched = query.clone();
         dom::listen_forever(&query, "change", move |_: web_sys::Event| {
             let reduced = watched.matches();
-            with(|ui| ui.anim.set_reduced(reduced));
+            with(|ui| {
+                ui.anim.set_reduced(reduced);
+                ui.mascot.set_still(reduced);
+            });
         });
     }
 }

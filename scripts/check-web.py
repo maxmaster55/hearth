@@ -52,6 +52,16 @@ PROBE = r"""
   const maxStep = (xs) => xs.slice(1).reduce((m, x, i) => Math.max(m, Math.abs(x - xs[i])), 0);
   const round = (xs) => xs.map((x) => Math.round(x * 10) / 10).join(" ");
   const tileOf = (name) => $$("#grid .tile").find((t) => $(".tile-name", t).textContent === name);
+  // The mascot's canvas: a cheap fingerprint of a frame, how much of it the
+  // body covers, and its most common opaque colour.
+  const mascotPixels = () => { const c = $("#mascot canvas"); return c.getContext("2d").getImageData(0, 0, c.width, c.height).data; };
+  const mascotPrint = () => { const d = mascotPixels(); let h = 0; for (let i = 0; i < d.length; i += 97) h = (h * 31 + d[i]) | 0; return h; };
+  const mascotCover = () => { const d = mascotPixels(); let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 200; return n / (d.length / 4); };
+  const mascotColour = () => {
+    const d = mascotPixels(), count = new Map();
+    for (let i = 0; i < d.length; i += 4) if (d[i + 3] === 255) { const k = `${d[i]},${d[i + 1]},${d[i + 2]}`; count.set(k, (count.get(k) || 0) + 1); }
+    return [...count].sort((a, b) => b[1] - a[1])[0]?.[0] || "";
+  };
 
   const gateVisible = () => !$("#gate").hidden;
   const submit = async (password) => {
@@ -73,6 +83,20 @@ PROBE = r"""
     await submit("correct horse battery");
     if (MODE === "probe") await rep("setting the password opens the app", !gateVisible() && !$("#shell").hidden);
     await wait(2600);
+    // Started with --app-domain box.test: apps open at their own names.
+    if (MODE === "names") {
+      location.hash = "#apps";
+      await wait(1200);
+      const open = $(".tile-open", tileOf("Jellyfin"));
+      await rep("with an app domain a tile opens the app at its own name", open && !open.hidden && open.href === "http://jellyfin.box.test/", open && open.href);
+      location.hash = "#app/immich";
+      await wait(1500);
+      await rep("the app page opens the app at its name and shows the name", $("#app-open").href === "http://immich.box.test/" && /At immich\.box\.test\./.test($("#app-sub").textContent), `${$("#app-open").href} ${$("#app-sub").textContent}`);
+      await send("done", {});
+      return;
+    }
+    // The night theme, for the dark screenshots.
+    if (MODE === "night") { $('.theme[data-theme="th-night"]').click(); await wait(1200); }
     const STILL = { apps: "#apps", app: "#app/immich", store: "#store", files: "#files", terminal: "#terminal", settings: "#settings" };
     if (STILL[MODE]) { location.hash = STILL[MODE]; await wait(MODE === "terminal" || MODE === "app" ? 3500 : 1200); }
     // Long enough for two history buckets, so the chart has something to draw.
@@ -86,12 +110,22 @@ PROBE = r"""
     await rep("entrance has finished and everything is visible", hidden.length === 0, `${hidden.length} still faded`);
     await rep("live numbers are filled in", parseFloat($("#mem-num").textContent) > 0 && $("#host").textContent.length > 0 && $$("#eq span").length === 14, `mem ${$("#mem-num").textContent} host ${$("#host").textContent}`);
     await rep("icons are drawn", $$("[data-icon] svg").length >= 11, $$("[data-icon] svg").length);
-    await rep("mascot outline is drawn", ($("#mascot-shape").getAttribute("points") || "").split(" ").length > 50);
+    const canvas = $("#mascot canvas");
+    const cover = canvas ? mascotCover() : 0;
+    await rep("the mascot is painted: a body that fills much of its canvas", canvas && cover > 0.25 && cover < 0.9, cover.toFixed(2));
+    await rep("in the theme's colour", canvas && mascotColour() === "0,104,121", canvas && mascotColour());
+    const sharp = canvas && canvas.width === Math.min(320, Math.round(canvas.getBoundingClientRect().width * devicePixelRatio));
+    await rep("its canvas matches its drawn size", sharp && canvas.clientWidth === 190, canvas && `${canvas.width}px for ${canvas.clientWidth} CSS px`);
+    await rep("it is a labelled button", $("#mascot").tagName === "BUTTON" && $("#mascot").getAttribute("aria-label") === "Poke the mascot");
+    const lively = new Set(await sample(1500, mascotPrint));
+    await rep("it moves on the home page", lively.size > 3, lively.size);
 
     // The rail opens pages; it does not scroll one long page.
     await rep("home shows the overview only", visible($(".hero")) && !visible($("#grid")) && !visible($("#disks")));
     $('.nav[href="#apps"]').click();
     await wait(900);
+    const away = new Set(await sample(800, mascotPrint));
+    await rep("and rests while another page shows", away.size === 1, away.size);
     const faded = $$("#grid .tile").filter((t) => Number(getComputedStyle(t).opacity) < 0.99);
     await rep("Apps in the rail opens the apps page", visible($("#grid")) && !visible($(".hero")) && $('.nav[href="#apps"]').classList.contains("on") && !$('.nav[href="#home"]').classList.contains("on") && scrollY === 0);
     await rep("eight app tiles, all brought in", $$("#grid .tile").length === 8 && faded.length === 0, `${$$("#grid .tile").length} tiles, ${faded.length} faded`);
@@ -161,17 +195,13 @@ PROBE = r"""
     await wait(700);
     await rep("Home returns to the overview", visible($(".hero")) && !visible($("#grid")));
 
-    // Poke: the mascot hops and lands.
+    // Poke: a happy moment, then it settles again.
+    const calm = mascotPrint();
     $("#mascot").click();
-    const ys = await sample(1300, () => num($("#mascot").style.transform, /translateY\(([-\d.]+)px/));
-    const top = Math.min(...ys);
-    await rep("poked mascot hops and lands", top < -8 && top > -40 && Math.abs(ys[ys.length - 1]) < 0.5 && maxStep(ys) < 9, `apex ${top.toFixed(1)}px, lands at ${ys[ys.length - 1].toFixed(2)}px, largest step ${maxStep(ys).toFixed(2)}px`);
-
-    // Pupils follow the pointer with a lag.
-    const box = $("#mascot").getBoundingClientRect();
-    dispatchEvent(new PointerEvent("pointermove", { clientX: box.left - 300, clientY: box.top + box.height / 2 }));
-    const px = await sample(500, () => num($(".pupil").style.transform, /translate\(([-\d.]+)px/));
-    await rep("pupils ease toward the pointer", px[0] > -6.5 && Math.abs(px[px.length - 1] + 7) < 0.3, round(px.filter((_, i) => i % 5 === 0)));
+    await wait(700);
+    await rep("poking the mascot changes its face", mascotPrint() !== calm);
+    await wait(2200);
+    await rep("and after it the mascot is still drawn in the theme's colour", mascotColour() === "0,104,121" && mascotCover() > 0.25, mascotColour());
 
     // Theme.
     $('.theme[data-theme="th-grape"]').click();
@@ -464,10 +494,12 @@ def run(mode, size, args, report_port, out):
         os.makedirs(os.path.join(files, "photos"))
         with open(os.path.join(files, "readme.txt"), "w") as f:
             f.write("hello from the shared folder\n")
+        # App names ask a helper that is not there, which only adds an event.
+        names = ["--app-domain", "box.test"] if mode == "names" else []
         server = subprocess.Popen(
             [args.hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", web,
              "--data", os.path.join(tmp, "data"), "--catalog", os.path.join(ROOT, "catalog"),
-             "--files", files, "--allow-terminal", "--allow-power"],
+             "--files", files, "--allow-terminal", "--allow-power"] + names,
             stderr=open(os.path.join(out, f"hearthd-{mode}-{size[0]}.log"), "w"),
             env=dict(os.environ, HEARTH_PRIV_SOCKET=os.path.join(tmp, "no-helper.sock")),
         )
@@ -493,7 +525,7 @@ def main():
     parser.add_argument("--hearthd", default=os.path.join(target, "debug", "hearthd"))
     parser.add_argument("--firefox", default=shutil.which("firefox") or "firefox")
     parser.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "hearth-check"))
-    parser.add_argument("--only", help="run just this mode: probe, still, history, apps, app, store, files, terminal, settings or gate")
+    parser.add_argument("--only", help="run just this mode: probe, still, night, history, apps, app, store, files, terminal, settings, gate or names")
     args = parser.parse_args()
     if not os.path.exists(args.hearthd):
         sys.exit(f"check-web: {args.hearthd} is missing; run cargo build -p hearthd, or pass --hearthd")
@@ -510,6 +542,8 @@ def main():
         ("still", (1360, 1100)),
         ("history", (1360, 1100)),
         ("still", (400, 900)),
+        ("night", (1360, 1100)),
+        ("night", (400, 900)),
         ("apps", (1360, 1100)),
         ("app", (1360, 1300)),
         ("store", (1360, 1100)),
@@ -517,6 +551,7 @@ def main():
         ("terminal", (1360, 800)),
         ("settings", (1360, 1300)),
         ("gate", (1360, 900)),
+        ("names", (1360, 1100)),
     ]
     shots = [run(mode, size, args, report_port, args.out) for mode, size in plan if args.only in (None, mode)]
     failed = 0

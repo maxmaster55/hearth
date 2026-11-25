@@ -162,9 +162,17 @@ impl Ui {
             "docker" if kiri_here => " Runs on Docker Engine.",
             _ => "",
         };
+        // With app names on, the name it answers at.
+        let named = match app
+            .port
+            .and(hearth_proto::app_host(&app.id, &self.app_domain))
+        {
+            Some(host) => format!(" At {host}."),
+            None => String::new(),
+        };
         dom::text(
             &dom::id("app-sub"),
-            &format!("{}. {kind}.{engine}", state_text(&app)),
+            &format!("{}. {kind}.{engine}{named}", state_text(&app)),
         );
 
         // The tile holds what the person last asked for, which may be ahead
@@ -195,10 +203,9 @@ impl Ui {
         self.anim.to(knob, if on { 1.0 } else { 0.0 });
 
         let open = dom::id("app-open");
-        match app
-            .port
+        match Some(&app)
             .filter(|_| on)
-            .and_then(|port| tiles::open_href(&app.scheme, port, &app.index))
+            .and_then(|app| tiles::open_href(app, &self.app_domain))
         {
             Some(href) => {
                 dom::attr(&open, "href", &href);

@@ -78,8 +78,8 @@ time; the plan and what each phase covers are in
 Motion is [weave-motion](https://github.com/maxmaster55/weave-motion) springs,
 outlines morph with `weave-geometry`, charts are
 [weaver-charts](https://github.com/maxmaster55/weaver-charts), icons are
-[weaver-icons](https://github.com/maxmaster55/weaver-icons), and Beacon's
-mascot is [material-mascot](https://github.com/maxmaster55/material-mascot)'s
+[weaver-icons](https://github.com/maxmaster55/weaver-icons), and both
+pages' mascot is [material-mascot](https://github.com/maxmaster55/material-mascot)'s
 `mascot-core`, painted on a canvas in the theme's colour.
 
 ## Install on a server
@@ -190,6 +190,7 @@ light or dark setting.
 | `--files DIR` | off | File browser confined to `DIR` |
 | `--allow-power` | off | Restart and shut down from the UI, through `hearth-priv` (below) |
 | `--allow-mount` | off | List disks, mount and unmount them, join them into a mergerfs pool at the data root (each change undone unless kept within a minute), turn USB auto-mount on or off, share folders over SMB, connect to shares on other machines, and mount cloud drives, through `hearth-priv` |
+| `--app-domain NAME` | off | Give each app a name, `<app id>.NAME`, in the machine's nginx, through `hearth-priv`, and open apps there (below) |
 
 A new install uses the compose file's `name` as the stack folder, the Compose
 project name, and `AppID`. An app installed by an older Hearth used the
@@ -280,6 +281,39 @@ with their owners, deleted with the app's data, or have folders created among
 them, as root in a throwaway `busybox:1.36` container on the app's engine.
 That happens only when the plain way is refused; the image is pulled the
 first time it is needed.
+
+### A name for every app
+
+With it on, the app `hermes` on a server named under `max-server` is at
+`http://hermes.max-server/`, and its Open link goes there instead of to
+`http://max-server:<port>/`. Hearth writes one nginx file,
+`/etc/nginx/conf.d/hearth-apps.conf`, with one `server` per app that has a
+port and an id made of lowercase letters, digits and hyphens. It passes
+everything on to the app's port, WebSockets and large uploads included. The
+file is written again when an app is installed or removed or its port
+changes, not when an app starts or stops; a stopped app's name answers with
+nginx's 502 until it is started. nginx checks every change (`nginx -t`)
+before it is loaded, and a change it refuses is put back and shown once in
+the activity log.
+
+It takes two switches, like power and disks: `--app-domain max-server` on
+`ExecStart` in `hearthd.service`, and in `/etc/hearth/helper.conf`
+
+```
+allow_proxy = true
+app_domain = max-server
+```
+
+The helper uses only the domain in its own file. Also:
+
+- nginx must be installed and own port 80, so `hearthd` listens on another
+  port (`--bind 0.0.0.0:8787`). Hearth only adds its file to nginx's
+  `conf.d`; a file of that name that Hearth did not write is never replaced.
+- DNS must send `*.max-server` (every name under the domain) to the server:
+  a wildcard record on your router or DNS server. Hearth does not set it up.
+- Turning it off again (dropping the flag) leaves the last file in place;
+  delete `/etc/nginx/conf.d/hearth-apps.conf` and reload nginx to remove the
+  names.
 
 ## Beacon
 

@@ -174,6 +174,24 @@ async fn read_machine() -> Machine {
         accounts,
         made,
         samba_users,
+        nginx: find("nginx").is_some() && proxy_dir().is_dir(),
+        proxy_file: read_proxy_file(),
+    }
+}
+
+fn proxy_dir() -> &'static Path {
+    Path::new(check::PROXY_FILE)
+        .parent()
+        .unwrap_or(Path::new("/"))
+}
+
+/// What the helper's nginx file holds; none when there is no file, and
+/// empty when it cannot be read, so it is not taken for the helper's.
+fn read_proxy_file() -> Option<String> {
+    match std::fs::read_to_string(check::PROXY_FILE) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(String::new()),
     }
 }
 
@@ -316,6 +334,10 @@ async fn run(step: Step) -> Result<(), String> {
         Step::CheckRelease => check_release(),
         Step::ClearUnpacked => remove_any(Path::new(check::UNPACK_DIR))
             .map_err(|e| format!("cannot remove {}: {e}", check::UNPACK_DIR)),
+        Step::ProxyFile { text } => {
+            let nginx = find("nginx").ok_or("nginx is not installed")?;
+            proxy_file(Path::new(check::PROXY_FILE), &nginx, &text).await
+        }
         Step::AddLine { path, line } => {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             if text.lines().any(|l| l.trim() == line) {
@@ -330,6 +352,34 @@ async fn run(step: Step) -> Result<(), String> {
             write(&path, &text, false)
         }
     }
+}
+
+/// Writes the helper's nginx file at `path` and has `nginx -t` check the
+/// whole configuration with it. If nginx refuses, what was there before is
+/// put back (or the new file removed), so a later reload never meets it.
+async fn proxy_file(path: &Path, nginx: &Path, text: &str) -> Result<(), String> {
+    let before = match std::fs::read_to_string(path) {
+        Ok(old) => Some(old),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    write(path, text, false)?;
+    let checked = run_program(Program::Nginx, nginx, &["-t".to_owned()], None).await;
+    if let Err(reason) = checked {
+        let restored = match &before {
+            Some(old) => write(path, old, false),
+            None => std::fs::remove_file(path)
+                .map_err(|e| format!("cannot remove {}: {e}", path.display())),
+        };
+        let restored = match restored {
+            Ok(()) => "the file was put back as it was".to_owned(),
+            Err(e) => format!("putting the file back failed too ({e})"),
+        };
+        return Err(format!(
+            "nginx refused the app names, so {restored}. {reason}"
+        ));
+    }
+    Ok(())
 }
 
 /// Copies `archive` into a fresh `into` that only root can enter. The file
@@ -566,6 +616,37 @@ mod tests {
         assert!(run_program(Program::Smbpasswd, &failing, &[], secret)
             .await
             .is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_proxy_file_nginx_refuses_is_put_back() {
+        let dir = std::env::temp_dir().join(format!("hearth-priv-nginx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hearth-apps.conf");
+        let (good, bad) = (
+            recorder(&dir, "nginx", false),
+            recorder(&dir, "nginx-fails", true),
+        );
+        // Accepted: the new file stays, and nginx was asked to test.
+        proxy_file(&file, &good, "one\n").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nginx.argv")).unwrap(),
+            "-t"
+        );
+        // Refused: the old file comes back, and the reason says so.
+        let err = proxy_file(&file, &bad, "two\n").await.unwrap_err();
+        assert!(
+            err.contains("put back") && err.contains("nginx failed"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        // Refused with no file before: none is left.
+        std::fs::remove_file(&file).unwrap();
+        assert!(proxy_file(&file, &bad, "two\n").await.is_err());
+        assert!(!file.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -15,7 +15,9 @@ use crate::dom;
 
 /// Frames painted per second. The mascot moves slowly; this is plenty.
 const FPS: f64 = 30.0;
-/// The largest canvas side, in device pixels.
+/// The smallest and largest side of the live mascot's canvas, in device
+/// pixels. The cap keeps each frame's cost bounded on HiDPI screens.
+const MIN_SIDE: u32 = 96;
 const MAX_SIDE: u32 = 320;
 /// Side of a still mascot in a list, in device pixels.
 const STILL_SIDE: u32 = 76;
@@ -83,6 +85,27 @@ fn paint(
     }
 }
 
+/// The canvas side, in device pixels, that matches how large `canvas` is
+/// drawn: its CSS size times the device pixel ratio, within `min..=max`.
+/// None while it is not laid out (inside something hidden).
+fn backing_side(canvas: &HtmlCanvasElement, min: u32, max: u32) -> Option<u32> {
+    let rect = canvas.get_bounding_client_rect();
+    let css = rect.width().max(rect.height());
+    (css > 0.0).then(|| {
+        let ratio = dom::window().device_pixel_ratio().clamp(1.0, 3.0);
+        ((css * ratio).round() as u32).clamp(min, max)
+    })
+}
+
+/// Gives `canvas` a square backing store of `side` pixels. Changing it
+/// clears the canvas, so it is left alone when it already fits.
+fn resize(canvas: &HtmlCanvasElement, side: u32) {
+    if canvas.width() != side || canvas.height() != side {
+        canvas.set_width(side);
+        canvas.set_height(side);
+    }
+}
+
 /// Markup for a mascot that does not move, for lists where each row shows
 /// the state that fits it. Call [`paint_stills`] once it is in the page.
 pub fn still(state: State) -> String {
@@ -110,22 +133,9 @@ pub fn paint_stills(root: &Element) {
             .get_attribute("data-mascot")
             .and_then(|name| State::from_name(&name))
             .unwrap_or(State::Idle);
-        // Size the backing store to the canvas's real displayed size times
-        // the device pixel ratio. Without this the still is painted at a
-        // fixed STILL_SIDE and the CSS stretches it up (the 220px overview
-        // mascot from a 76px image), which looks pixelated on HiDPI screens.
-        let ratio = dom::window().device_pixel_ratio().clamp(1.0, 3.0);
-        let rect = canvas.get_bounding_client_rect();
-        let css = rect.width().max(rect.height());
-        let side = if css > 0.0 {
-            ((css * ratio).round() as u32).clamp(STILL_SIDE, 512)
-        } else {
-            STILL_SIDE
-        };
-        if canvas.width() != side {
-            canvas.set_width(side);
-            canvas.set_height(side);
-        }
+        // Sized to how large the still is drawn, so the CSS never stretches
+        // a small image up (the 220px overview mascot from a 76px one).
+        resize(&canvas, backing_side(&canvas, STILL_SIDE, 512).unwrap_or(STILL_SIDE));
         // A moment into the state, where its pose has settled.
         paint(
             &canvas,
@@ -147,7 +157,8 @@ pub struct Mascot {
     still: bool,
     clock_ms: f64,
     painted_ms: f64,
-    /// When the page's colour was last read; themes can change under us.
+    /// When the page's colour and the canvas's size were last read; themes
+    /// and layouts can change under us.
     styled_ms: f64,
     /// Where to go once a passing state (a pop, a smile) has been shown.
     after: Option<(f64, State)>,
@@ -161,13 +172,11 @@ impl Mascot {
             .create_element("canvas")
             .expect("valid tag")
             .unchecked_into();
-        let ratio = dom::window().device_pixel_ratio().clamp(1.0, 2.0);
-        let side = ((host.client_width().max(96) as f64 * ratio) as u32).min(MAX_SIDE);
-        canvas.set_width(side);
-        canvas.set_height(side);
         dom::attr(&canvas, "aria-hidden", "true");
         host.set_inner_html("");
         let _ = host.append_child(&canvas);
+        // Measured again as it paints: the page may still be hidden here.
+        resize(&canvas, backing_side(&canvas, MIN_SIDE, MAX_SIDE).unwrap_or(MIN_SIDE));
         let mut mascot = Mascot {
             core: mascot_core::Mascot::new(state),
             canvas,
@@ -197,6 +206,14 @@ impl Mascot {
     pub fn flash(&mut self, state: State, seconds: f64, then: State) {
         self.after = Some((self.clock_ms + seconds * 1000.0, then));
         self.enter(state);
+    }
+
+    /// Holds poses without blinking or looking around, or lets them live
+    /// again: follows a change to the reduced-motion preference.
+    pub fn set_still(&mut self, still: bool) {
+        self.still = still;
+        self.style = style(still);
+        crate::frame::kick();
     }
 
     /// Changes what a passing state settles into, or the state itself.
@@ -231,6 +248,11 @@ impl Mascot {
         if self.clock_ms - self.styled_ms >= 500.0 || self.painted_ms == f64::MIN {
             self.styled_ms = self.clock_ms;
             self.style = style(self.still);
+            // The canvas follows its drawn size (a phone layout, a zoom, a
+            // page that was hidden when it mounted) so it stays sharp.
+            if let Some(side) = backing_side(&self.canvas, MIN_SIDE, MAX_SIDE) {
+                resize(&self.canvas, side);
+            }
         }
         self.painted_ms = self.clock_ms;
         paint(

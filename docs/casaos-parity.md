@@ -104,6 +104,7 @@ These are settled for the phases below. Open points are in [Open questions](#ope
     - `power` (`reboot` or `poweroff` only)
     - `daemon_reload` and `restart_unit` for units the helper wrote, plus `hearthd.service`
     - `fuse_allow_other`, which appends the exact line `user_allow_other` to `/etc/fuse.conf` when it is missing (dropped in phase 7c; see its "As built")
+    - `app_sites`, every app name Hearth wants (`{"name", "port", "https"}` each): the helper renders `/etc/nginx/conf.d/hearth-apps.conf` itself, one `server` per `<name>.<app_domain>` passing to `127.0.0.1:<port>`, checks it with `nginx -t` (putting the old file back if nginx refuses) and runs `systemctl reload nginx.service`. Only with `allow_proxy = true` and a plain DNS name in `app_domain` in `/etc/hearth/helper.conf`; the request never carries a domain, path or config text. Each name is one lowercase DNS label, none twice, at most 500. A file at that path without the helper's first line is never replaced. `hearthd --app-domain` sends it after an app refresh when the list changed, and not again for a list the helper refused
 
     **How arguments are checked.** The helper re-reads the machine. It does not trust a path the request merely names.
 

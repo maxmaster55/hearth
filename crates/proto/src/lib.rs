@@ -327,6 +327,38 @@ pub fn open_url(scheme: &str, host: &str, port: u16, index: &str) -> String {
     format!("{scheme}://{host}:{port}{index}")
 }
 
+/// One DNS label as Hearth names apps: 1 to 63 lowercase letters, digits
+/// and hyphens, not starting or ending with a hyphen.
+pub fn dns_label(text: &str) -> bool {
+    (1..=63).contains(&text.len())
+        && !text.starts_with('-')
+        && !text.ends_with('-')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A domain apps are named under: [`dns_label`]s joined by dots, at most
+/// 253 characters, with no trailing dot.
+pub fn dns_name(text: &str) -> bool {
+    text.len() <= 253 && text.split('.').all(dns_label)
+}
+
+/// The name app `id` is reached at under `domain` (`--app-domain`):
+/// `<id>.<domain>`, when the id is a [`dns_label`] and the whole fits in a
+/// DNS name. Server and page both use this, so they agree on which apps
+/// have a name.
+pub fn app_host(id: &str, domain: &str) -> Option<String> {
+    let host = format!("{id}.{domain}");
+    (dns_label(id) && dns_name(domain) && host.len() <= 253).then_some(host)
+}
+
+/// The URL that opens an app by its name: the machine's web server answers
+/// on port 80 and passes the request to the app's port.
+pub fn named_url(host: &str, index: &str) -> String {
+    format!("http://{host}{}", open_index(index).unwrap_or("/"))
+}
+
 /// Risky features, each off unless `hearthd` was started with its flag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caps {
@@ -464,6 +496,10 @@ pub enum ServerMsg {
         /// Recent events, oldest first.
         events: Vec<Event>,
         caps: Caps,
+        /// `--app-domain`: when set, an app with a port opens at
+        /// [`app_host`] instead of the server's own name and the app's port.
+        #[serde(default)]
+        app_domain: String,
         /// Where alerts are pushed; empty when nowhere.
         notify_url: String,
         /// Operations still running, or finished in the last few minutes.
@@ -818,7 +854,59 @@ pub enum ClientMsg {
 
 #[cfg(test)]
 mod tests {
-    use super::open_url;
+    use super::{app_host, dns_label, dns_name, named_url, open_url};
+
+    #[test]
+    fn apps_are_named_by_their_id_when_it_is_a_dns_label() {
+        for good in ["hermes", "a", "app-2", "0x", &"a".repeat(63)] {
+            assert!(dns_label(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "x-",
+            "Hermes",
+            "my_app",
+            "a.b",
+            "é",
+            &"a".repeat(64),
+        ] {
+            assert!(!dns_label(bad), "{bad}");
+        }
+        assert!(dns_name("max-server") && dns_name("home.example.org"));
+        for bad in ["", "max-server.", ".lan", "a..b", "a b", "Max"] {
+            assert!(!dns_name(bad), "{bad}");
+        }
+        assert_eq!(
+            app_host("hermes", "max-server").as_deref(),
+            Some("hermes.max-server")
+        );
+        assert_eq!(app_host("my_app", "max-server"), None);
+        assert_eq!(app_host("hermes", "bad domain"), None);
+        let long = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        assert!(
+            dns_name(&long) && app_host("x", &long).is_none(),
+            "too long as a whole"
+        );
+        assert_eq!(
+            named_url("hermes.max-server", "/admin"),
+            "http://hermes.max-server/admin"
+        );
+        assert_eq!(
+            named_url("hermes.max-server", ""),
+            "http://hermes.max-server/"
+        );
+        assert_eq!(
+            named_url("hermes.max-server", "//evil.example"),
+            "http://hermes.max-server/"
+        );
+    }
 
     #[test]
     fn the_open_url_is_scheme_port_and_index() {
