@@ -217,7 +217,9 @@ impl Tile {
             if app.running() == want || now_ms > deadline {
                 self.pending = None;
             } else {
-                self.open.set_hidden(!want);
+                // An app with no page to open has no link to show early.
+                self.open
+                    .set_hidden(!want || !self.open.has_attribute("href"));
                 return;
             }
         }

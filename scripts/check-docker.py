@@ -380,6 +380,15 @@ def adopt_running(args, docker, env):
                        applied.stdout[-400:] + applied.stderr[-400:])
             after = ids()
             base.check("the running container was adopted, not recreated", before and before == after, (before, after))
+            # An app stopped in CasaOS: adopting it again must not start it.
+            run_docker(docker, env, ["stop", "--time", "1", *before])
+            again = subprocess.run(command + ["--apply"], capture_output=True, text=True, timeout=180)
+            everything = run_docker(docker, env, ["ps", "--all", "--quiet", "--no-trunc", "--filter",
+                                                  f"label=com.docker.compose.project={project}"]).stdout.split()
+            base.check("a stopped app is adopted and stays stopped",
+                       again.returncode == 0 and f"ok     {project}" in again.stdout
+                       and ids() == [] and everything == before,
+                       (again.stdout[-400:] + again.stderr[-400:], ids(), everything))
         finally:
             compose_down(docker, env, project, file)
 

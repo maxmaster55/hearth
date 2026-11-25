@@ -134,7 +134,8 @@ h2{font-weight:800;font-stretch:108%;font-size:22px;letter-spacing:-.02em}
 .avatar{position:relative;flex:none;width:64px;height:64px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:21px}
 .avatar svg{position:absolute;inset:-6px;width:calc(100% + 12px);height:calc(100% + 12px)}
 .avatar polygon{transition:fill .15s ease}
-.avatar b{position:relative;transition:color .15s ease}
+/* Fills the avatar, so an icon's percentage size is of the avatar and not of the icon's own file. */
+.avatar b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;transition:color .15s ease}
 .t0 polygon{fill:var(--pc)}.t0 b{color:var(--onpc)}
 .t1 polygon{fill:var(--a1)}.t1 b{color:var(--ona1)}
 .t2 polygon{fill:var(--a2)}.t2 b{color:var(--ona2)}
@@ -310,7 +311,7 @@ code,.mono{font-family:ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;
 .share+.share{border-top:1px solid var(--s2)}
 .share span{display:flex;flex-direction:column;min-width:0;overflow-wrap:anywhere}
 .share small{color:var(--mut);font-size:13px}
-.file span.meta{color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums}
+.file span.meta{color:var(--mut);font-size:14px;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere}
 .icon-btn{width:44px;height:44px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;transition:background-color .15s ease}
 .icon-btn:active{background:var(--s2)}
 

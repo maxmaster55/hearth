@@ -331,7 +331,7 @@ The goal is that the containers keep their volumes and their names, and Hearth s
 6. Print the `docker compose` project name CasaOS used and the id Hearth will use. They must be the same string, or `compose up` creates a second project beside the running one. When they differ, the report says so and the import skips that app until the admin renames one of them.
 7. Register each `appstore =` URL from `/etc/casaos/app-management.conf`.
 
-After the admin reviews the report, a second invocation with `--apply` runs `compose up -d` for each adopted id. Containers that are already running with that project name are adopted, not recreated, because Compose sees the same project and the same file.
+After the admin reviews the report, a second invocation with `--apply` runs `compose up --no-start --no-recreate` for each adopted id. Containers that already exist under that project name are adopted as they are, because Compose sees the same project and the same file: running ones keep running, stopped ones stay stopped, and none is recreated. One app's `compose up` is given five minutes, so a stuck app fails alone instead of stopping the import.
 
 **Settings that move by hand**
 

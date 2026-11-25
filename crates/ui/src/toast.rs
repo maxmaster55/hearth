@@ -35,6 +35,8 @@ impl Toast {
 
     /// Shows `text`, with `button` as the label of its one button.
     pub fn say(&mut self, anim: &mut Anim, text: &str, button: &str) {
+        // Before the text changes: an inert region's change is not announced.
+        let _ = dom::id("toast").remove_attribute("inert");
         dom::text(&dom::id("toast-text"), text);
         dom::text(&dom::id("toast-btn"), button);
         dom::toggle_class(&dom::id("toast"), "on", true);
@@ -46,6 +48,8 @@ impl Toast {
     pub fn hide(&mut self, anim: &mut Anim) {
         dom::window().clear_timeout_with_handle(self.timer);
         dom::toggle_class(&dom::id("toast"), "on", false);
+        // Only its opacity goes; without this Tab still reaches its button.
+        dom::attr(&dom::id("toast"), "inert", "");
         anim.to(self.spring, 0.0);
     }
 }

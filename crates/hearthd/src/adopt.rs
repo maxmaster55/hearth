@@ -107,6 +107,18 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
         };
         let text = match std::fs::read_to_string(&source) {
             Ok(text) => text,
+            // CasaOS writes its compose files for root alone, and Hearth is
+            // not root: say what to do rather than only what failed.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                plan.skip(
+                    &folder_name,
+                    format!(
+                        "cannot read {}: CasaOS keeps it readable by root only. As root, copy CasaOS's apps folder to one this user owns and import that copy (README, \"Moving from CasaOS\")",
+                        source.display()
+                    ),
+                );
+                continue;
+            }
             Err(e) => {
                 plan.skip(
                     &folder_name,
@@ -195,6 +207,14 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
             plan.lines
                 .push(format!("         creates {}", folder.display()));
         }
+        // Adopting changes nothing that runs, but the next update or edit
+        // recreates the container with Hearth's values.
+        if (uid, gid) != CASAOS_OWNER && uses_owner_vars(&text) {
+            plan.lines.push(format!(
+                "         uses $PUID or $PGID: it ran as {}:{} under CasaOS and gets {uid}:{gid} when it is next recreated. Write the ids into the file to keep them",
+                CASAOS_OWNER.0, CASAOS_OWNER.1
+            ));
+        }
         let app_data = options.data_root.join("AppData").join(&id);
         if let (Some(theirs), Some(ours)) = (owner_of(&app_data), data_owner) {
             if theirs != ours {
@@ -229,10 +249,26 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
     plan
 }
 
+/// The uid and gid CasaOS gives apps as `PUID` and `PGID`
+/// (`common/constants.go`, `DefaultPUID`).
+const CASAOS_OWNER: (u32, u32) = (1000, 1000);
+
+/// How long one app's `compose up` may take. It only creates what is
+/// missing, so this is generous; without it one stuck app stops the import.
+const UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether a compose file takes its user from the manager.
+fn uses_owner_vars(text: &str) -> bool {
+    ["$PUID", "${PUID", "$PGID", "${PGID"]
+        .iter()
+        .any(|var| text.contains(var))
+}
+
 /// Carries a plan out: copies files, creates folders, records the engine,
-/// registers stores, and runs `compose up -d` under the same project name,
-/// which adopts running containers instead of recreating them. Returns
-/// the report lines and how many apps failed.
+/// registers stores, and runs `compose up --no-start` under the same
+/// project name, which adopts the containers CasaOS made as they are:
+/// running ones keep running, stopped ones stay stopped, none is recreated.
+/// Returns the report lines and how many apps failed.
 pub async fn apply(
     plan: &Plan,
     options: &Options,
@@ -276,14 +312,26 @@ pub async fn apply(
                 "--file",
                 &file,
                 "up",
-                "--detach",
+                // An app stopped in CasaOS was stopped on purpose, and
+                // starting one can wait on a dependency for ever.
+                "--no-start",
                 // Adopt what runs; never recreate it because a value differs.
                 "--no-recreate",
             ],
             app.target.parent(),
         );
         up.envs(crate::compose_vars(&app.id, options.owner));
-        match up.output().await {
+        up.kill_on_drop(true);
+        let Ok(finished) = tokio::time::timeout(UP_TIMEOUT, up.output()).await else {
+            failed += 1;
+            lines.push(format!(
+                "fail   {}: compose did not finish in {} minutes; run the import again to retry it",
+                app.id,
+                UP_TIMEOUT.as_secs() / 60
+            ));
+            continue;
+        };
+        match finished {
             Ok(out) if out.status.success() => {
                 crate::db::Store::set_app_engine(db, &app.id, Some(label));
                 lines.push(format!("ok     {}", app.id));
@@ -506,6 +554,54 @@ mod tests {
             plan.lines
                 .iter()
                 .any(|l| l.starts_with("skip   JellyfinFolder") && l.contains("--adopt-in-place")),
+            "{:?}",
+            plan.lines
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_only_root_can_read_says_what_to_do() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = casaos("unreadable");
+        rebase(&dir.0);
+        let file = dir.0.join("var/lib/casaos/apps/syncthing/docker-compose.yml");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            return; // Root reads it anyway.
+        }
+        let plan = plan(&options(&dir.0, false), |_| false);
+        assert!(
+            plan.lines.iter().any(|l| l.starts_with("skip   syncthing")
+                && l.contains("readable by root only")
+                && l.contains("copy")),
+            "{:?}",
+            plan.lines
+        );
+        assert!(plan.apps.iter().all(|a| a.id != "syncthing"));
+    }
+
+    #[test]
+    fn an_app_that_takes_its_user_from_the_manager_is_told_when_that_changes() {
+        let dir = casaos("puid");
+        rebase(&dir.0);
+        let file = dir.0.join("var/lib/casaos/apps/syncthing/docker-compose.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{text}\n# PUID: $PUID\n")).unwrap();
+        // CasaOS's own ids: nothing changes, so nothing is said.
+        let same = plan(&options(&dir.0, false), |_| false);
+        assert!(
+            !same.lines.iter().any(|l| l.contains("uses $PUID")),
+            "{:?}",
+            same.lines
+        );
+        let mut other = options(&dir.0, false);
+        other.owner = (997, 982);
+        let plan = plan(&other, |_| false);
+        assert!(
+            plan.lines
+                .iter()
+                .any(|l| l.contains("uses $PUID") && l.contains("1000:1000") && l.contains("997:982")),
             "{:?}",
             plan.lines
         );

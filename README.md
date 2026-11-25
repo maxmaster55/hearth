@@ -212,8 +212,25 @@ name, so its running containers are taken over rather than recreated; an app
 whose project name Hearth cannot use, or which keeps data next to its compose
 file, is skipped with the reason (use `--adopt-in-place` for the latter).
 Store URLs from `/etc/casaos/app-management.conf` are added. Run it again
-with `--apply` to do it. The exit code is 1 when anything was skipped. Leave
+with `--apply` to do it: running apps keep running and stopped apps stay
+stopped. The exit code is 1 when anything was skipped. Leave
 CasaOS installed but stopped until `/DATA` mounts at boot without it.
+
+CasaOS keeps its compose files readable by root only, and an installed
+Hearth runs as `hearth`, so import a copy that `hearth` owns, with the flags
+of `ExecStart` in `hearthd.service`:
+
+```sh
+sudo install -d -m 0700 -o hearth -g hearth /var/lib/hearth/casaos-import
+sudo cp -r /var/lib/casaos/apps /var/lib/hearth/casaos-import/
+sudo chown -R hearth:hearth /var/lib/hearth/casaos-import
+sudo -u hearth hearthd --data /var/lib/hearth --docker-host unix:///var/run/docker.sock \
+    --import-casaos /var/lib/hearth/casaos-import --casaos-conf /etc/casaos/app-management.conf
+```
+
+An app whose file uses `$PUID` or `$PGID` ran as 1000:1000 under CasaOS and
+gets the `hearth` user's ids the next time it is recreated; the report names
+each one, and writing the ids into its file keeps them.
 
 **Root work goes through `hearth-priv`.** `hearthd` itself never runs as
 root. Restarting the machine, mounting disks, pooling them (and, as it arrives,
