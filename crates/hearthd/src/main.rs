@@ -6,6 +6,7 @@
 mod accounts;
 mod adopt;
 mod alerts;
+mod appnames;
 mod apps;
 mod asroot;
 mod backups;
@@ -82,6 +83,9 @@ pub struct Config {
     /// The folder the file browser is confined to, when it is enabled.
     pub files: Option<PathBuf>,
     pub caps: Caps,
+    /// `--app-domain`: each app is named `<id>.<domain>` in nginx, through
+    /// hearth-priv.
+    pub app_domain: Option<String>,
     /// User and group that own the data folder; apps are told to run as them.
     pub owner: (u32, u32),
 }
@@ -115,6 +119,8 @@ pub struct Shared {
     pub release: update::State,
     /// Cloud sign-ins under way.
     pub cloud: cloud::State,
+    /// The app names last asked of the helper.
+    pub app_names: appnames::State,
 }
 
 impl Shared {
@@ -236,6 +242,9 @@ impl Shared {
             app.update |= store_updates.contains(&app.id);
         }
         self.publish_apps(apps);
+        // Also when the list did not change: the first pass after a start
+        // still has to tell the helper.
+        appnames::sync(self);
         self.refresh_alerts();
         Ok(())
     }
@@ -418,6 +427,7 @@ struct Args {
     terminal: bool,
     power: bool,
     mount: bool,
+    app_domain: Option<String>,
     import_casaos: Option<PathBuf>,
     casaos_conf: PathBuf,
     apply: bool,
@@ -461,6 +471,10 @@ Off unless asked for, because each is as powerful as a root shell:
   --allow-mount     list disks, mount and unmount them, and turn USB
                     auto-mount on or off, through hearth-priv; helper.conf
                     must say allow_mount = true as well
+  --app-domain NAME give each app a name, <app id>.NAME, in the machine's
+                    nginx, through hearth-priv, and open apps there;
+                    helper.conf must say allow_proxy = true and
+                    app_domain = NAME as well
 
   -V, --version     print the version and exit";
 
@@ -480,6 +494,7 @@ fn parse_args() -> Result<Args, String> {
         terminal: false,
         power: false,
         mount: false,
+        app_domain: None,
         import_casaos: None,
         casaos_conf: PathBuf::from("/etc/casaos/app-management.conf"),
         apply: false,
@@ -510,6 +525,15 @@ fn parse_args() -> Result<Args, String> {
             "--allow-terminal" => args.terminal = true,
             "--allow-power" => args.power = true,
             "--allow-mount" => args.mount = true,
+            "--app-domain" => {
+                let name = value("a domain, like max-server")?;
+                if !hearth_proto::dns_name(&name) {
+                    return Err(format!(
+                        "--app-domain {name}: not a plain DNS name (lowercase letters, digits, hyphens and dots)"
+                    ));
+                }
+                args.app_domain = Some(name);
+            }
             "-V" | "--version" => {
                 println!("hearthd {}", update::current());
                 std::process::exit(0);
@@ -704,6 +728,7 @@ async fn main() {
                 mount: args.mount,
             },
             files,
+            app_domain: args.app_domain.clone(),
             owner,
         },
         containers: RwLock::default(),
@@ -716,6 +741,7 @@ async fn main() {
         mounts: disks::staging(),
         release: update::State::default(),
         cloud: cloud::State::default(),
+        app_names: appnames::State::default(),
     });
 
     tokio::spawn(host::sample_loop(shared.clone()));

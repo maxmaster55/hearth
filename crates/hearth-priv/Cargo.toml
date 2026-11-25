@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 hearth-kit.workspace = true
+hearth-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # O_NOFOLLOW and O_NONBLOCK, to open a file the hearth user can swap.

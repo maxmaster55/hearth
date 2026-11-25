@@ -21,6 +21,11 @@ pub const SAMBA_FILE: &str = "/etc/samba/hearth.conf";
 pub const SAMBA_MAIN: &str = "/etc/samba/smb.conf";
 pub const SAMBA_INCLUDE: &str = "include = /etc/samba/hearth.conf";
 pub const FUSE_CONF: &str = "/etc/fuse.conf";
+/// The nginx file the helper owns: one `server` per app name. It starts
+/// with [`UNIT_MARK`], and a file there without it is never replaced.
+pub const PROXY_FILE: &str = "/etc/nginx/conf.d/hearth-apps.conf";
+/// More names than any one server runs apps.
+pub const MAX_SITES: usize = 500;
 
 /// Where the helper unpacks a release: on disk, not in /run's memory, in a
 /// folder only root can enter.
@@ -123,6 +128,11 @@ pub enum Request {
     /// `hearthd.service`. The helper itself is not replaced: only the
     /// installer does that.
     UpdateHearth {},
+    /// Every app name Hearth wants, written whole to [`PROXY_FILE`] under
+    /// the conf file's `app_domain`, checked with `nginx -t` and loaded.
+    AppSites {
+        sites: Vec<Site>,
+    },
 }
 
 impl Request {
@@ -157,6 +167,18 @@ pub struct Pool {
     pub members: Vec<String>,
 }
 
+/// One app name: `<name>.<app_domain>` is passed to the app's port on
+/// this machine.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    pub name: String,
+    pub port: u16,
+    /// The app itself answers with TLS.
+    #[serde(default)]
+    pub https: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Share {
@@ -187,6 +209,7 @@ pub enum Program {
     Userdel,
     Passwd,
     Tar,
+    Nginx,
 }
 
 impl Program {
@@ -204,6 +227,7 @@ impl Program {
             Program::Userdel => "userdel",
             Program::Passwd => "passwd",
             Program::Tar => "tar",
+            Program::Nginx => "nginx",
         }
     }
 }
@@ -264,6 +288,11 @@ pub enum Step {
     /// Removes [`UNPACK_DIR`]. The helper also does this when an update
     /// fails partway.
     ClearUnpacked,
+    /// Writes `text` to [`PROXY_FILE`] and has `nginx -t` check the whole
+    /// configuration; when it fails, puts back what was there before.
+    ProxyFile {
+        text: String,
+    },
 }
 
 impl Step {
@@ -296,6 +325,7 @@ impl Step {
             }
             Step::CheckRelease => "check the unpacked release".into(),
             Step::ClearUnpacked => format!("remove {UNPACK_DIR}"),
+            Step::ProxyFile { .. } => format!("write {PROXY_FILE} and check it with nginx -t"),
         }
     }
 }
@@ -310,6 +340,10 @@ pub struct Conf {
     pub allow_mount: bool,
     /// Installing a release hearthd downloaded and checked.
     pub allow_update: bool,
+    /// Giving each app a name in nginx, under `app_domain`.
+    pub allow_proxy: bool,
+    /// The domain app names go under, as written; checked when used.
+    pub app_domain: Option<String>,
 }
 
 impl Conf {
@@ -328,6 +362,8 @@ impl Conf {
                 "allow_power" => conf.allow_power = value == "true",
                 "allow_mount" => conf.allow_mount = value == "true",
                 "allow_update" => conf.allow_update = value == "true",
+                "allow_proxy" => conf.allow_proxy = value == "true",
+                "app_domain" if !value.is_empty() => conf.app_domain = Some(value.into()),
                 _ => {}
             }
         }
@@ -364,6 +400,10 @@ pub struct Machine {
     pub made: Vec<String>,
     /// The accounts Samba has a password for (`pdbedit -L`).
     pub samba_users: Vec<String>,
+    /// Whether nginx is installed, with its `conf.d` folder.
+    pub nginx: bool,
+    /// What [`PROXY_FILE`] holds, if it exists; empty if it cannot be read.
+    pub proxy_file: Option<String>,
 }
 
 /// One block device from lsblk.
@@ -615,6 +655,82 @@ pub fn render_samba(shares: &[Share], mac: bool) -> String {
         }
     }
     text
+}
+
+/// The variable that carries `Connection` for WebSockets. The machine's
+/// own nginx files may define `$connection_upgrade` already, and a second
+/// `map` of one name stops nginx, so this one is Hearth's own.
+const PROXY_CONNECTION: &str = "$hearth_app_connection";
+
+/// The helper's nginx file, from sites already checked: one `server` per
+/// app, answering `<name>.<domain>` on port 80 and passing everything,
+/// WebSockets and large uploads included, to the app on this machine. No
+/// sites leaves the mark alone.
+pub fn render_app_sites(sites: &[Site], domain: &str) -> String {
+    let mut text = format!("{UNIT_MARK}\n");
+    if sites.is_empty() {
+        return text;
+    }
+    text.push_str(&format!(
+        "# One name per Hearth app, under {domain}.\n\nmap $http_upgrade {PROXY_CONNECTION} {{\n    default upgrade;\n    ''      close;\n}}\n"
+    ));
+    for site in sites {
+        let (scheme, tls) = if site.https {
+            ("https", "        proxy_ssl_verify off;\n")
+        } else {
+            ("http", "")
+        };
+        text.push_str(&format!(
+            "
+server {{
+    listen 80;
+    listen [::]:80;
+    server_name {name}.{domain};
+    client_max_body_size 0;
+
+    location / {{
+        proxy_pass {scheme}://127.0.0.1:{port};
+{tls}        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection {PROXY_CONNECTION};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400;
+        proxy_buffering off;
+    }}
+}}
+",
+            name = site.name,
+            port = site.port,
+        ));
+    }
+    text
+}
+
+/// Checks app names for [`PROXY_FILE`]: each one DNS label that fits
+/// under `domain`, none twice, a real port, and not more than
+/// [`MAX_SITES`].
+fn check_sites(sites: &[Site], domain: &str) -> Result<(), String> {
+    if sites.len() > MAX_SITES {
+        return Err(format!("More than {MAX_SITES} app names were asked for."));
+    }
+    for (i, site) in sites.iter().enumerate() {
+        if hearth_proto::app_host(&site.name, domain).is_none() {
+            return Err(format!(
+                "{:?} is not an app name Hearth allows (lowercase letters, digits and hyphens)",
+                site.name
+            ));
+        }
+        if sites[..i].iter().any(|s| s.name == site.name) {
+            return Err(format!("Two apps are named {}.", site.name));
+        }
+        if site.port == 0 {
+            return Err(format!("{} has no port to pass to.", site.name));
+        }
+    }
+    Ok(())
 }
 
 /// A remote share's user name, which goes into the option list: nothing
@@ -1126,6 +1242,44 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
             let verb = if mount { "enable" } else { "disable" };
             vec![run(Program::Systemctl, vec![verb, "--now", "--", &unit])]
         }
+        Request::AppSites { sites } => {
+            if !conf.allow_proxy {
+                return Err(
+                    "App names are off in /etc/hearth/helper.conf (allow_proxy = true turns them on)."
+                        .into(),
+                );
+            }
+            // Only the conf file's domain: the request never names one.
+            let domain = conf
+                .app_domain
+                .as_deref()
+                .filter(|domain| hearth_proto::dns_name(domain))
+                .ok_or(
+                    "App names need app_domain in /etc/hearth/helper.conf, a plain DNS name such as max-server.",
+                )?;
+            if !machine.nginx {
+                return Err(
+                    "App names need nginx, and it is not installed (no nginx program or /etc/nginx/conf.d). Install it, then try again."
+                        .into(),
+                );
+            }
+            check_sites(&sites, domain)?;
+            let path = Path::new(PROXY_FILE);
+            safe_place(machine, path)?;
+            if let Some(text) = &machine.proxy_file {
+                if text.lines().next() != Some(UNIT_MARK) {
+                    return Err(format!(
+                        "{PROXY_FILE} was written by someone else, so it is not replaced"
+                    ));
+                }
+            }
+            vec![
+                Step::ProxyFile {
+                    text: render_app_sites(&sites, domain),
+                },
+                run(Program::Systemctl, vec!["reload", "--", "nginx.service"]),
+            ]
+        }
         Request::FuseAllowOther {} => vec![Step::AddLine {
             path: FUSE_CONF.into(),
             line: "user_allow_other".into(),
@@ -1230,6 +1384,8 @@ mod tests {
                 allow_power: false,
                 allow_mount: true,
                 allow_update: false,
+                allow_proxy: true,
+                app_domain: Some("max-server".into()),
             },
             own_units: vec!["mnt-hearth-pool.mount".into()],
             foreign_units: vec!["mnt-admin.mount".into()],
@@ -1240,6 +1396,8 @@ mod tests {
             accounts: vec!["root".into(), "alex".into(), "bin".into(), "kim".into()],
             made: vec!["alex".into()],
             samba_users: vec!["alex".into(), "kim".into()],
+            nginx: true,
+            proxy_file: None,
         }
     }
 
@@ -1661,7 +1819,7 @@ mod tests {
     #[test]
     fn the_conf_file_is_read() {
         let conf = Conf::parse(
-            "data_root = /DATA\n# allow_power = true\nallow_power=true\nstacks = relative\nallow_mount = false\nallow_update = true\n",
+            "data_root = /DATA\n# allow_power = true\nallow_power=true\nstacks = relative\nallow_mount = false\nallow_update = true\nallow_proxy = true\napp_domain = max-server # the server's name\n",
         );
         assert_eq!(
             conf,
@@ -1671,8 +1829,11 @@ mod tests {
                 allow_power: true,
                 allow_mount: false,
                 allow_update: true,
+                allow_proxy: true,
+                app_domain: Some("max-server".into()),
             }
         );
+        assert_eq!(Conf::parse("app_domain =\n").app_domain, None);
     }
 
     #[test]
@@ -1750,5 +1911,179 @@ mod tests {
                 "run systemctl restart --no-block -- hearthd.service",
             ]
         );
+    }
+
+    fn sites(m: &Machine, sites: Value) -> Result<Vec<Step>, String> {
+        let request = serde_json::from_value(json!({ "op": "app_sites", "sites": sites }))
+            .map_err(|e| e.to_string())?;
+        plan(request, m)
+    }
+
+    #[test]
+    fn app_names_are_written_checked_and_loaded() {
+        let m = machine();
+        let steps = sites(&m, json!([{ "name": "hermes", "port": 8642 }])).unwrap();
+        let described: Vec<String> = steps.iter().map(Step::describe).collect();
+        assert_eq!(
+            described,
+            [
+                format!("write {PROXY_FILE} and check it with nginx -t"),
+                "run systemctl reload -- nginx.service".to_owned(),
+            ]
+        );
+        let Step::ProxyFile { text } = &steps[0] else {
+            panic!()
+        };
+        assert!(text.starts_with(UNIT_MARK));
+        assert!(text.contains("server_name hermes.max-server;\n"));
+        assert!(text.contains("proxy_pass http://127.0.0.1:8642;\n"));
+        assert!(!text.contains("proxy_ssl_verify"));
+        // Its own WebSocket variable, never the machine's.
+        assert!(text.contains("map $http_upgrade $hearth_app_connection {"));
+        assert!(!text.contains("$connection_upgrade"));
+        // An app that answers with TLS is reached with TLS.
+        let steps = sites(
+            &m,
+            json!([{ "name": "vault", "port": 8443, "https": true }]),
+        )
+        .unwrap();
+        let Step::ProxyFile { text } = &steps[0] else {
+            panic!()
+        };
+        assert!(
+            text.contains("proxy_pass https://127.0.0.1:8443;\n        proxy_ssl_verify off;\n")
+        );
+        // No apps: the mark alone, still checked and loaded.
+        let steps = sites(&m, json!([])).unwrap();
+        assert_eq!(
+            steps[0],
+            Step::ProxyFile {
+                text: format!("{UNIT_MARK}\n")
+            }
+        );
+        assert_eq!(steps.len(), 2);
+    }
+
+    #[test]
+    fn app_names_are_checked() {
+        let m = machine();
+        for bad in [
+            json!([{ "name": "Hermes", "port": 1 }]),
+            json!([{ "name": "-x", "port": 1 }]),
+            json!([{ "name": "x-", "port": 1 }]),
+            json!([{ "name": "a.b", "port": 1 }]),
+            json!([{ "name": "a b", "port": 1 }]),
+            json!([{ "name": "x;}", "port": 1 }]),
+            json!([{ "name": "", "port": 1 }]),
+            json!([{ "name": "a".repeat(64), "port": 1 }]),
+            json!([{ "name": "x", "port": 0 }]),
+            json!([{ "name": "x", "port": 65536 }]),
+            json!([{ "name": "x", "port": 1 }, { "name": "x", "port": 2 }]),
+            // The request never names a domain, a file or config text.
+            json!([{ "name": "x", "port": 1, "domain": "evil.example" }]),
+        ] {
+            assert!(sites(&m, bad.clone()).is_err(), "{bad}");
+        }
+        let many: Vec<Value> = (0..=MAX_SITES)
+            .map(|i| json!({ "name": format!("app{i}"), "port": 1000 }))
+            .collect();
+        assert!(sites(&m, json!(many)).is_err());
+        assert!(ask(json!({ "op": "app_sites", "sites": [], "domain": "x" })).is_err());
+        assert!(sites(&m, json!([{ "name": "x", "port": 65535 }])).is_ok());
+    }
+
+    #[test]
+    fn app_names_need_the_switch_the_domain_nginx_and_their_own_file() {
+        let one = json!([{ "name": "hermes", "port": 8642 }]);
+        let mut m = machine();
+        m.conf.allow_proxy = false;
+        assert!(sites(&m, one.clone()).is_err_and(|e| e.contains("allow_proxy")));
+        let mut m = machine();
+        for domain in [None, Some("max server"), Some("Max"), Some("x.")] {
+            m.conf.app_domain = domain.map(str::to_owned);
+            assert!(
+                sites(&m, one.clone()).is_err_and(|e| e.contains("app_domain")),
+                "{domain:?}"
+            );
+        }
+        let mut m = machine();
+        m.nginx = false;
+        assert!(sites(&m, one.clone()).is_err_and(|e| e.contains("nginx")));
+        // Someone else's file of that name stays as it is; the helper's
+        // own is replaced.
+        let mut m = machine();
+        m.proxy_file = Some("server { listen 80; }\n".into());
+        assert!(sites(&m, one.clone()).is_err_and(|e| e.contains("someone else")));
+        m.proxy_file = Some(String::new());
+        assert!(sites(&m, one.clone()).is_err());
+        m.proxy_file = Some(format!("{UNIT_MARK}\nold\n"));
+        assert!(sites(&m, one.clone()).is_ok());
+        // A conf.d that someone other than root can change is refused.
+        let mut m = machine();
+        m.root_only = |path| path != Path::new("/etc/nginx/conf.d");
+        assert!(sites(&m, one).is_err_and(|e| e.contains("someone other than root")));
+    }
+
+    #[test]
+    fn the_nginx_file_for_two_apps() {
+        let site = |name: &str, port, https| Site {
+            name: name.into(),
+            port,
+            https,
+        };
+        let text = render_app_sites(
+            &[site("hermes", 8642, false), site("vault", 8443, true)],
+            "max-server",
+        );
+        let golden = r#"# Written by hearth-priv. Changes are replaced.
+# One name per Hearth app, under max-server.
+
+map $http_upgrade $hearth_app_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name hermes.max-server;
+    client_max_body_size 0;
+
+    location / {
+        proxy_pass http://127.0.0.1:8642;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $hearth_app_connection;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400;
+        proxy_buffering off;
+    }
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name vault.max-server;
+    client_max_body_size 0;
+
+    location / {
+        proxy_pass https://127.0.0.1:8443;
+        proxy_ssl_verify off;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $hearth_app_connection;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400;
+        proxy_buffering off;
+    }
+}
+"#;
+        assert_eq!(text, golden);
     }
 }

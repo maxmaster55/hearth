@@ -1,4 +1,4 @@
-//! The shapes avatars and the mascot are drawn with, and the morphs between
+//! The shapes app avatars are drawn with, and the morphs between
 //! them. Outlines are polar curves sampled to points; `weave_geometry` finds
 //! the point correspondence and interpolates.
 

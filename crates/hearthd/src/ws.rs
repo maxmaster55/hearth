@@ -134,6 +134,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
         demo: shared.config.demo,
         events: shared.db.recent_events(EVENT_BACKLOG),
         caps: shared.config.caps,
+        app_domain: shared.config.app_domain.clone().unwrap_or_default(),
         notify_url: shared.db.get(ops::NOTIFY_KEY).unwrap_or_default(),
         jobs: shared.jobs.snapshot(),
     };

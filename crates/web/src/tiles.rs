@@ -12,13 +12,19 @@ use crate::anim::Anim;
 use crate::shapes::{self, Morph};
 use crate::{dom, with};
 
-/// The address the Open link points at, on the host the page was opened from.
-pub(crate) fn open_href(scheme: &str, port: u16, index: &str) -> Option<String> {
+/// The address the Open link points at, for an app with a port: its own
+/// name under `domain` (`--app-domain`) when it has one, else its port on
+/// the host the page was opened from.
+pub(crate) fn open_href(app: &App, domain: &str) -> Option<String> {
+    let port = app.port?;
+    if let Some(name) = hearth_proto::app_host(&app.id, domain) {
+        return Some(hearth_proto::named_url(&name, &app.index));
+    }
     let host = dom::window().location().hostname().unwrap_or_default();
     if host.is_empty() {
         return None;
     }
-    Some(hearth_proto::open_url(scheme, &host, port, index))
+    Some(hearth_proto::open_url(&app.scheme, &host, port, &app.index))
 }
 
 /// What the avatar's springs write to. Hover and sleep both move the same
@@ -193,7 +199,7 @@ impl Tile {
 
     /// Brings the tile in line with the server, unless the person has just
     /// flipped the switch and the server has not caught up yet.
-    pub fn update(&mut self, anim: &mut Anim, app: &App, now_ms: f64) {
+    pub fn update(&mut self, anim: &mut Anim, app: &App, domain: &str, now_ms: f64) {
         // What the line under the name says while the app is on.
         self.category = match app.state {
             AppState::Restarting => "Keeps restarting".to_owned(),
@@ -201,10 +207,9 @@ impl Tile {
             _ => app.category.clone(),
         };
         self.badge.set_hidden(!app.update);
-        match app
-            .port
-            .filter(|_| app.running())
-            .and_then(|port| open_href(&app.scheme, port, &app.index))
+        match Some(app)
+            .filter(|app| app.running())
+            .and_then(|app| open_href(app, domain))
         {
             Some(href) => {
                 dom::attr(&self.open, "href", &href);

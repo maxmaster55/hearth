@@ -40,6 +40,11 @@ pub fn adopt(jobs: Vec<Job>) {
     });
 }
 
+/// Whether any job is still running.
+pub fn running() -> bool {
+    with(|panel| panel.jobs.iter().any(|j| j.state == JobState::Running))
+}
+
 /// Takes in news of a job. True when it has just finished, whichever way.
 pub fn on_job(id: u64, title: String, state: JobState, line: Option<String>) -> bool {
     with(|panel| panel.on_job(id, title, state, line))
