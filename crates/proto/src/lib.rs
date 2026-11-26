@@ -290,15 +290,24 @@ pub struct Source {
     pub apps: usize,
 }
 
+/// Scheme used when a file does not say `http` or `https`. The store, the
+/// app list, and [`open_url`] all read this so the default lives in one place.
+pub const DEFAULT_SCHEME: &str = "http";
+
 /// `http` or `https`, or nothing when `raw` is not one of those.
 pub fn open_scheme(raw: &str) -> Option<&'static str> {
     if raw.trim().eq_ignore_ascii_case("https") {
         Some("https")
-    } else if raw.trim().eq_ignore_ascii_case("http") {
-        Some("http")
+    } else if raw.trim().eq_ignore_ascii_case(DEFAULT_SCHEME) {
+        Some(DEFAULT_SCHEME)
     } else {
         None
     }
+}
+
+/// [`open_scheme`], or [`DEFAULT_SCHEME`] when `raw` is empty or anything else.
+pub fn scheme_or_http(raw: &str) -> &'static str {
+    open_scheme(raw).unwrap_or(DEFAULT_SCHEME)
 }
 
 /// A path that stays on the app's own host: it starts with one `/` and
@@ -322,7 +331,7 @@ pub fn open_index(raw: &str) -> Option<&str> {
 /// A missing or unknown scheme is `http`. `index` is appended only when
 /// [`open_index`] accepts it.
 pub fn open_url(scheme: &str, host: &str, port: u16, index: &str) -> String {
-    let scheme = open_scheme(scheme).unwrap_or("http");
+    let scheme = scheme_or_http(scheme);
     let index = open_index(index).unwrap_or("");
     format!("{scheme}://{host}:{port}{index}")
 }
@@ -854,7 +863,9 @@ pub enum ClientMsg {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_host, dns_label, dns_name, named_url, open_url};
+    use super::{
+        app_host, dns_label, dns_name, named_url, open_url, scheme_or_http, DEFAULT_SCHEME,
+    };
 
     #[test]
     fn apps_are_named_by_their_id_when_it_is_a_dns_label() {
@@ -910,6 +921,8 @@ mod tests {
 
     #[test]
     fn the_open_url_is_scheme_port_and_index() {
+        assert_eq!(scheme_or_http(""), DEFAULT_SCHEME);
+        assert_eq!(scheme_or_http("HTTPS"), "https");
         assert_eq!(open_url("", "box", 8384, "/"), "http://box:8384/");
         assert_eq!(open_url("http", "box", 3001, ""), "http://box:3001");
         assert_eq!(

@@ -376,9 +376,12 @@ pub(crate) fn managed_file(shared: &Shared, id: &str) -> Result<PathBuf, String>
 
 /// The store page: every app from every source, and the sources.
 pub fn store_reply(shared: &Shared) -> ServerMsg {
-    let installed: Vec<String> = apps::scan_stacks(&shared.config.stacks)
+    let installed: Vec<store::InstalledStack> = apps::scan_stacks(&shared.config.stacks)
         .into_iter()
-        .map(|s| s.id)
+        .map(|stack| store::InstalledStack {
+            id: stack.id,
+            name: stack.name,
+        })
         .collect();
     let apps = store::list(&shared.catalogs(), &installed, shared.engines.state());
     let count = |name: &str| {
@@ -762,28 +765,32 @@ fn install(shared: &Arc<Shared>, id: String, compose: String) -> Reply {
     let Some(found) = store::entry(&shared.catalogs(), &id) else {
         return Err("That app is not in the catalog.".into());
     };
-    // The older folder name only names a stack that is already there. A
-    // fresh install always uses the compose name.
-    let id = if id != found.id && apps::compose_file(&shared.config.stacks.join(&id)).is_none() {
-        found.id.clone()
-    } else {
-        id
-    };
+    // An install is named by the compose name. The older folder id only
+    // recognizes a stack a previous Hearth installed; it is not a second
+    // way to install.
+    if id != found.id {
+        return Err(format!(
+            "{id} is an older folder name. Install this app as {}.",
+            found.id
+        ));
+    }
     let dir = shared.config.stacks.join(&id);
     if apps::compose_file(&dir).is_some() {
         return Err("That app is already installed.".into());
     }
-    // The other name is the compose name or the older folder name. A stack
-    // there is this same app; installing again would start a second project.
-    let other = if found.id == id {
-        found.legacy_id.clone()
-    } else {
-        Some(found.id.clone())
-    };
-    if let Some(other) = other {
-        if apps::compose_file(&shared.config.stacks.join(&other)).is_some() {
+    // The older folder is this app only when its compose name is the new
+    // id. Another stack that merely reused the folder name is left alone.
+    if let Some(legacy) = &found.legacy_id {
+        let legacy_dir = shared.config.stacks.join(legacy);
+        let stack = store::InstalledStack {
+            id: legacy.clone(),
+            name: apps::compose_file(&legacy_dir)
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .and_then(|text| apps::project_name(&text)),
+        };
+        if store::stack_is_app(&found, &stack) {
             return Err(format!(
-                "This app is already installed as {other}. Installing it again would start a second copy."
+                "This app is already installed as {legacy}. Installing it again would start a second copy."
             ));
         }
     }
