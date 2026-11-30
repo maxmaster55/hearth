@@ -1,0 +1,47 @@
+table inet hearth_traffic
+delete table inet hearth_traffic
+table inet hearth_traffic {
+	set local4 {
+		type ipv4_addr; flags interval
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+	}
+	set local6 {
+		type ipv6_addr; flags interval
+		elements = { ::1, fc00::/7, fe80::/10, ff00::/8 }
+	}
+	counter up_My.app-1_x { packets 0 bytes 0 }
+	counter dn_My.app-1_x { packets 0 bytes 0 }
+	chain up_My.app-1_x {
+		drop
+		counter name "up_My.app-1_x"
+	}
+	chain dn_My.app-1_x {
+		counter name "dn_My.app-1_x"
+		drop
+	}
+	counter up_jellyfin { packets 0 bytes 0 }
+	counter dn_jellyfin { packets 0 bytes 0 }
+	chain up_jellyfin {
+		limit rate over 125000 bytes/second burst 262144 bytes drop
+		counter name "up_jellyfin"
+	}
+	chain dn_jellyfin {
+		counter name "dn_jellyfin"
+		limit rate over 1250000 bytes/second burst 1250000 bytes drop
+	}
+	counter up_nextcloud { packets 0 bytes 0 }
+	counter dn_nextcloud { packets 0 bytes 0 }
+	chain up_nextcloud {
+		counter name "up_nextcloud"
+	}
+	chain dn_nextcloud {
+		counter name "dn_nextcloud"
+	}
+	chain forward {
+		type filter hook forward priority 10; policy accept;
+		ip daddr != @local4 ip saddr vmap { 172.18.0.2 : jump up_jellyfin, 172.18.0.3 : jump up_nextcloud, 172.19.0.3 : jump up_My.app-1_x, 172.20.0.2 : jump up_nextcloud }
+		ip saddr != @local4 ip daddr vmap { 172.18.0.2 : jump dn_jellyfin, 172.18.0.3 : jump dn_nextcloud, 172.19.0.3 : jump dn_My.app-1_x, 172.20.0.2 : jump dn_nextcloud }
+		ip6 daddr != @local6 ip6 saddr vmap { 2001:db8:18::2 : jump up_jellyfin }
+		ip6 saddr != @local6 ip6 daddr vmap { 2001:db8:18::2 : jump dn_jellyfin }
+	}
+}
