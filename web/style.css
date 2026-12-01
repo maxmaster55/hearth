@@ -131,7 +131,7 @@ h2{font-weight:800;font-size:22px;letter-spacing:-.02em}
 .apps-head h1{margin:8px 0 0 8px}
 .filters{display:flex;flex-wrap:wrap;gap:8px}
 .filter{height:32px;padding:0 16px;border-radius:16px;border:1px solid var(--s3);background:var(--card);color:var(--mut);font-weight:var(--w-s);font-size:var(--t-s);transition:border-radius .2s cubic-bezier(.3,1.4,.4,1),padding .2s cubic-bezier(.3,1.4,.4,1),background-color .15s ease,color .15s ease,transform .15s ease-out}
-.filter[aria-pressed="true"]{border-radius:16px;background:var(--ink);color:#fff;border-color:var(--ink)}
+.filter[aria-pressed="true"]{border-radius:16px;background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .filter:active{transform:scale(.96)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(190px,100%),1fr));gap:8px}
 .tile{border-radius:var(--r-xl);background:var(--card);box-shadow:0 0 0 1px var(--edge);padding:18px;display:flex;flex-direction:column;gap:14px;min-width:0}
