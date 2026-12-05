@@ -409,6 +409,11 @@ def catalog_identity(hearthd):
             app = installed and installed["exampleapp"]
             check("the installed app opens with its scheme and index",
                   state == "done" and app and open_url(app) == "https://box:8443/admin", app)
+            ws.send({"type": "install", "id": "notthename", "compose": "services:\n  web:\n    image: linuxserver/syncthing:1\n"})
+            error = ws.of("error")
+            check("an install message that uses the older folder name is refused",
+                  error and "notthename" in error["text"] and "syncthing" in error["text"]
+                  and "older folder" in error["text"], error)
             legacy = os.path.join(data, "demo", "stacks", "notthename")
             os.makedirs(legacy, exist_ok=True)
             with open(os.path.join(legacy, "compose.yaml"), "w") as handle:
@@ -425,9 +430,8 @@ def catalog_identity(hearthd):
                   error and "notthename" in error["text"] and "second copy" in error["text"], error)
             ws.send({"type": "install", "id": "notthename", "compose": "services:\n  web:\n    image: linuxserver/syncthing:1\n"})
             error = ws.of("error")
-            check("an install message that uses the older folder name is refused",
-                  error and "notthename" in error["text"] and "syncthing" in error["text"]
-                  and "older folder" in error["text"], error)
+            check("an older folder that is already installed is refused as installed",
+                  error and "already installed" in error["text"], error)
             unrelated = os.path.join(data, "demo", "stacks", "beta")
             os.makedirs(unrelated, exist_ok=True)
             with open(os.path.join(unrelated, "compose.yaml"), "w") as handle:
@@ -438,8 +442,8 @@ def catalog_identity(hearthd):
             ids = [a["id"] for a in store["apps"]] if store else []
             alpha = catalog.get("alpha-new") or {}
             check("a different app in the old folder is not this app",
-                  len(ids) == len(set(ids)) and alpha.get("name") == "Alpha" and not alpha.get("installed")
-                  and not (catalog.get("beta") or {}).get("installed"), catalog)
+                  len(ids) == len(set(ids)) and alpha.get("name") == "Alpha" and not alpha.get("installed"),
+                  catalog)
             ws.send({"type": "get_compose", "id": "alpha-new", "store": True})
             compose = ws.of("compose")
             ws.send({"type": "install", "id": "alpha-new", "compose": compose["text"] if compose else ""})

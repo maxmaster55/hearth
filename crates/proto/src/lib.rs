@@ -290,19 +290,54 @@ pub struct Source {
     pub apps: usize,
 }
 
+/// Schemes an app may open with. The default is one of these; it is not
+/// itself the thing [`open_scheme`] matches, so changing it cannot drop
+/// `http` or `https`.
+const OPEN_SCHEMES: [&str; 2] = ["https", "http"];
+
 /// Scheme used when a file does not say `http` or `https`. The store, the
 /// app list, and [`open_url`] all read this so the default lives in one place.
 pub const DEFAULT_SCHEME: &str = "http";
 
+const fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The default has to be a scheme [`open_scheme`] accepts. Compared as bytes
+/// because `str` is not comparable in a const.
+const fn default_is_known_scheme() -> bool {
+    let want = DEFAULT_SCHEME.as_bytes();
+    let mut i = 0;
+    while i < OPEN_SCHEMES.len() {
+        if bytes_eq(OPEN_SCHEMES[i].as_bytes(), want) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const _: () = assert!(
+    default_is_known_scheme(),
+    "the default scheme must be one open_scheme accepts"
+);
+
 /// `http` or `https`, or nothing when `raw` is not one of those.
 pub fn open_scheme(raw: &str) -> Option<&'static str> {
-    if raw.trim().eq_ignore_ascii_case("https") {
-        Some("https")
-    } else if raw.trim().eq_ignore_ascii_case(DEFAULT_SCHEME) {
-        Some(DEFAULT_SCHEME)
-    } else {
-        None
-    }
+    let raw = raw.trim();
+    OPEN_SCHEMES
+        .into_iter()
+        .find(|scheme| scheme.eq_ignore_ascii_case(raw))
 }
 
 /// [`open_scheme`], or [`DEFAULT_SCHEME`] when `raw` is empty or anything else.
