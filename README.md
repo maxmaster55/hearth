@@ -6,6 +6,10 @@
 
 Small Rust servers · WebAssembly frontends · one SQLite file · nothing hidden
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
+
 [Try it](#try-it-in-a-minute) · [Hearth](#hearth) · [Beacon](#beacon) · [Build](#build-and-run) · [Security](#security) · [Checks](#check-it)
 
 <img src="docs/screenshots/hearth-home.png" alt="Hearth's home page: a mascot says all is good and one app is napping, beside live CPU, memory, storage and network tiles" width="100%">
@@ -284,9 +288,9 @@ first time it is needed.
 
 ### A name for every app
 
-With it on, the app `hermes` on a server named under `max-server` is at
-`http://hermes.max-server/`, and its Open link goes there instead of to
-`http://max-server:<port>/`. Hearth writes one nginx file,
+With it on, the app `hermes` on a server named under `homeserver` is at
+`http://hermes.homeserver/`, and its Open link goes there instead of to
+`http://homeserver:<port>/`. Hearth writes one nginx file,
 `/etc/nginx/conf.d/hearth-apps.conf`, with one `server` per app that has a
 port and an id made of lowercase letters, digits and hyphens. It passes
 everything on to the app's port, WebSockets and large uploads included. The
@@ -296,12 +300,12 @@ nginx's 502 until it is started. nginx checks every change (`nginx -t`)
 before it is loaded, and a change it refuses is put back and shown once in
 the activity log.
 
-It takes two switches, like power and disks: `--app-domain max-server` on
+It takes two switches, like power and disks: `--app-domain homeserver` on
 `ExecStart` in `hearthd.service`, and in `/etc/hearth/helper.conf`
 
 ```
 allow_proxy = true
-app_domain = max-server
+app_domain = homeserver
 ```
 
 The helper uses only the domain in its own file. Also:
@@ -309,7 +313,7 @@ The helper uses only the domain in its own file. Also:
 - nginx must be installed and own port 80, so `hearthd` listens on another
   port (`--bind 0.0.0.0:8787`). Hearth only adds its file to nginx's
   `conf.d`; a file of that name that Hearth did not write is never replaced.
-- DNS must send `*.max-server` (every name under the domain) to the server:
+- DNS must send `*.homeserver` (every name under the domain) to the server:
   a wildcard record on your router or DNS server. Hearth does not set it up.
 - Turning it off again (dropping the flag) leaves the last file in place;
   delete `/etc/nginx/conf.d/hearth-apps.conf` and reload nginx to remove the
@@ -470,3 +474,18 @@ the machine it runs on, so it fails on one that is running hot.
   login, a reverse proxy with HTTPS, VMs, RAID or ZFS.
 - Beacon: UPnP, several internet connections with failover, VLANs, DNS over
   TLS, traffic history per device, a second Wi-Fi band at once.
+
+## API
+
+Both daemons are driven by a JSON + WebSocket API, usable from scripts and
+apps with a bearer token. See [docs/api.md](docs/api.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for
+reporting vulnerabilities. This project follows the
+[Contributor Covenant](CODE_OF_CONDUCT.md).
+
+## Licence
+
+[MIT](LICENSE).

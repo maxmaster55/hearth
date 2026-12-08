@@ -1,5 +1,5 @@
 //! A name for every app (`--app-domain`): the app `hermes` on a server
-//! named under `max-server` answers at `http://hermes.max-server/`. nginx
+//! named under `homeserver` answers at `http://hermes.homeserver/`. nginx
 //! on the machine does the passing; `hearth-priv` writes its file
 //! (`app_sites`), so this side only decides which names there should be
 //! and asks when that changes.
@@ -137,7 +137,7 @@ mod tests {
             app("sleepy", Some(7000), "", AppState::Stopped),
         ];
         assert_eq!(
-            sites(&apps, "max-server", &[]),
+            sites(&apps, "homeserver", &[]),
             [
                 site("hermes", 8642, false),
                 site("sleepy", 7000, false),
@@ -154,16 +154,16 @@ mod tests {
         // Docker reports no port for a stopped container.
         let apps = [app("hermes", None, "http", AppState::Stopped)];
         assert_eq!(
-            sites(&apps, "max-server", &before),
+            sites(&apps, "homeserver", &before),
             [site("hermes", 8642, false)]
         );
         // A running app without a port has none.
         let apps = [app("hermes", None, "http", AppState::Running)];
-        assert!(sites(&apps, "max-server", &before).is_empty());
+        assert!(sites(&apps, "homeserver", &before).is_empty());
         // A changed port is the new one.
         let apps = [app("hermes", Some(8643), "http", AppState::Stopped)];
         assert_eq!(
-            sites(&apps, "max-server", &before),
+            sites(&apps, "homeserver", &before),
             [site("hermes", 8643, false)]
         );
     }

@@ -526,7 +526,7 @@ fn parse_args() -> Result<Args, String> {
             "--allow-power" => args.power = true,
             "--allow-mount" => args.mount = true,
             "--app-domain" => {
-                let name = value("a domain, like max-server")?;
+                let name = value("a domain, like homeserver")?;
                 if !hearth_proto::dns_name(&name) {
                     return Err(format!(
                         "--app-domain {name}: not a plain DNS name (lowercase letters, digits, hyphens and dots)"

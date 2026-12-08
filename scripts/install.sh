@@ -295,7 +295,7 @@ allow_update = true
 # needs hearthd's --app-domain with the same name, nginx installed, and DNS
 # for *.<app_domain> pointing at this machine.
 # allow_proxy = true
-# app_domain = max-server
+# app_domain = homeserver
 CONF
     chmod 0644 "$CONF"
 fi
