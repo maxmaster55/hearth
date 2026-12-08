@@ -4,6 +4,11 @@
 //! ([`OneHash`]), Hearth has named people. Passwords are stored as Argon2
 //! hashes. A session is a random token in an HttpOnly cookie; only its
 //! SHA-256 is stored, so the database alone cannot be used to log in.
+//!
+//! Apps that are not a browser (the Android app, scripts) ask the login for
+//! the token itself with `"token": true` and send it back as
+//! `Authorization: Bearer <token>`. It is the same session as the cookie:
+//! same lifetime, same account, ended the same way.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -15,7 +20,7 @@ use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{ConnectInfo, State};
-use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -224,7 +229,7 @@ impl Auth {
 
     /// The account whose live session these request headers carry.
     fn account<'a>(&self, headers: &'a HeaderMap) -> Option<(&'a str, String)> {
-        let token = self.session_cookie(headers)?;
+        let token = self.presented_token(headers)?;
         let hash = hash_token(token);
         if !self.db.session_is_live(&hash, now()) {
             return None;
@@ -276,6 +281,12 @@ impl Auth {
             self.note_failure();
         }
         account
+    }
+
+    /// The session token a request carries: an `Authorization: Bearer`
+    /// header from an app, else the cookie from a browser.
+    fn presented_token<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        bearer(headers).or_else(|| self.session_cookie(headers))
     }
 
     fn session_cookie<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -366,16 +377,33 @@ fn is_local(peer: SocketAddr, headers: &HeaderMap) -> bool {
     peer.ip().is_loopback() && !PROXY_HEADERS.iter().any(|name| headers.contains_key(*name))
 }
 
+/// The token of an `Authorization: Bearer <token>` header. A browser never
+/// adds this header to a request another site makes, so it needs no Origin
+/// check of its own.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-fn logged_in(auth: &Auth, headers: &HeaderMap, account: &str) -> Response {
+/// A new session as a cookie, and in the body as well when an app asked for
+/// the token (`want_token`); a browser page never needs to see it.
+fn logged_in(auth: &Auth, headers: &HeaderMap, account: &str, want_token: bool) -> Response {
     let Some(token) = auth.new_session(account) else {
         return fail(StatusCode::UNAUTHORIZED, auth.mismatch());
     };
     let set = cookie(auth.cookie, &token, SESSION_LIFE.as_secs(), headers);
-    ([(SET_COOKIE, set)], Json(json!({ "ok": true }))).into_response()
+    let body = if want_token {
+        json!({ "ok": true, "token": token, "expires_in": SESSION_LIFE.as_secs() })
+    } else {
+        json!({ "ok": true })
+    };
+    ([(SET_COOKIE, set)], Json(body)).into_response()
 }
 
 // ---- Handlers ------------------------------------------------------------
@@ -402,6 +430,9 @@ pub struct SetupBody {
     password: String,
     #[serde(default)]
     code: String,
+    /// Return the session token in the reply, for an app that is not a browser.
+    #[serde(default)]
+    token: bool,
 }
 
 async fn setup(
@@ -466,7 +497,7 @@ async fn setup(
             format!("The password was not saved, because {message}"),
         );
     }
-    logged_in(&auth, &headers, &account)
+    logged_in(&auth, &headers, &account, body.token)
 }
 
 #[derive(Deserialize)]
@@ -475,6 +506,9 @@ pub struct LoginBody {
     #[serde(default)]
     name: String,
     password: String,
+    /// Return the session token in the reply, for an app that is not a browser.
+    #[serde(default)]
+    token: bool,
 }
 
 async fn login(
@@ -495,7 +529,7 @@ async fn login(
         );
     }
     match auth.check(body.name.trim().to_owned(), body.password).await {
-        Some(account) => logged_in(&auth, &headers, &account),
+        Some(account) => logged_in(&auth, &headers, &account, body.token),
         None if auth.accounts.named()
             && body.name.trim().is_empty()
             && auth.accounts.find("").is_none() =>
@@ -592,7 +626,7 @@ async fn logout(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
             "This request came from another site.",
         );
     }
-    if let Some(token) = auth.session_cookie(&headers) {
+    if let Some(token) = auth.presented_token(&headers) {
         auth.db.drop_session(&hash_token(token));
     }
     (
@@ -672,6 +706,55 @@ mod tests {
         // The raw token is not what the database holds.
         assert!(!auth.db.session_is_live(&token, now()));
         assert!(auth.db.session_is_live(&hash_token(&token), now()));
+    }
+
+    #[test]
+    fn a_bearer_token_is_the_same_session_as_the_cookie() {
+        let auth = auth();
+        let token = auth.new_session("").unwrap();
+        let bearer = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+            headers
+        };
+        assert!(auth.is_authed(&bearer(&format!("Bearer {token}"))));
+        assert!(auth.is_authed(&bearer(&format!("bearer  {token}"))));
+        assert!(!auth.is_authed(&bearer("Bearer not-a-session")));
+        assert!(!auth.is_authed(&bearer(&format!("Basic {token}"))));
+        assert!(!auth.is_authed(&bearer("Bearer ")));
+        // A header with a wrong token is not rescued by a good cookie: what
+        // the app sent is what is checked.
+        let mut both = bearer("Bearer not-a-session");
+        both.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE_NAME}={token}")).unwrap(),
+        );
+        assert!(!auth.is_authed(&both));
+        auth.db.drop_session(&hash_token(&token));
+        assert!(!auth.is_authed(&bearer(&format!("Bearer {token}"))));
+    }
+
+    #[test]
+    fn the_token_is_in_the_reply_only_when_asked_for() {
+        let auth = auth();
+        auth.accounts
+            .create("", &hash_password("correct horse").unwrap())
+            .unwrap();
+        let body = |want: bool| {
+            let reply = logged_in(&auth, &HeaderMap::new(), "", want);
+            assert!(reply.headers().contains_key(SET_COOKIE));
+            let bytes = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(axum::body::to_bytes(reply.into_body(), usize::MAX))
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        assert!(body(false).get("token").is_none());
+        let with = body(true);
+        let token = with["token"].as_str().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(auth.db.session_is_live(&hash_token(token), now()));
     }
 
     #[test]
