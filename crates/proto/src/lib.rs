@@ -873,15 +873,15 @@ mod tests {
         ] {
             assert!(!dns_label(bad), "{bad}");
         }
-        assert!(dns_name("max-server") && dns_name("home.example.org"));
-        for bad in ["", "max-server.", ".lan", "a..b", "a b", "Max"] {
+        assert!(dns_name("homeserver") && dns_name("home.example.org"));
+        for bad in ["", "homeserver.", ".lan", "a..b", "a b", "Max"] {
             assert!(!dns_name(bad), "{bad}");
         }
         assert_eq!(
-            app_host("hermes", "max-server").as_deref(),
-            Some("hermes.max-server")
+            app_host("hermes", "homeserver").as_deref(),
+            Some("hermes.homeserver")
         );
-        assert_eq!(app_host("my_app", "max-server"), None);
+        assert_eq!(app_host("my_app", "homeserver"), None);
         assert_eq!(app_host("hermes", "bad domain"), None);
         let long = [
             "a".repeat(63),
@@ -895,16 +895,16 @@ mod tests {
             "too long as a whole"
         );
         assert_eq!(
-            named_url("hermes.max-server", "/admin"),
-            "http://hermes.max-server/admin"
+            named_url("hermes.homeserver", "/admin"),
+            "http://hermes.homeserver/admin"
         );
         assert_eq!(
-            named_url("hermes.max-server", ""),
-            "http://hermes.max-server/"
+            named_url("hermes.homeserver", ""),
+            "http://hermes.homeserver/"
         );
         assert_eq!(
-            named_url("hermes.max-server", "//evil.example"),
-            "http://hermes.max-server/"
+            named_url("hermes.homeserver", "//evil.example"),
+            "http://hermes.homeserver/"
         );
     }
 

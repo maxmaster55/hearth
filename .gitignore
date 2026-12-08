@@ -3,3 +3,5 @@
 /web-net/pkg
 __pycache__/
 /dist
+/AGENTS.md
+/CLAUDE.md

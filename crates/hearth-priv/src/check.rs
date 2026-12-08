@@ -1255,7 +1255,7 @@ pub fn plan(request: Request, machine: &Machine) -> Result<Vec<Step>, String> {
                 .as_deref()
                 .filter(|domain| hearth_proto::dns_name(domain))
                 .ok_or(
-                    "App names need app_domain in /etc/hearth/helper.conf, a plain DNS name such as max-server.",
+                    "App names need app_domain in /etc/hearth/helper.conf, a plain DNS name such as homeserver.",
                 )?;
             if !machine.nginx {
                 return Err(
@@ -1385,7 +1385,7 @@ mod tests {
                 allow_mount: true,
                 allow_update: false,
                 allow_proxy: true,
-                app_domain: Some("max-server".into()),
+                app_domain: Some("homeserver".into()),
             },
             own_units: vec!["mnt-hearth-pool.mount".into()],
             foreign_units: vec!["mnt-admin.mount".into()],
@@ -1819,7 +1819,7 @@ mod tests {
     #[test]
     fn the_conf_file_is_read() {
         let conf = Conf::parse(
-            "data_root = /DATA\n# allow_power = true\nallow_power=true\nstacks = relative\nallow_mount = false\nallow_update = true\nallow_proxy = true\napp_domain = max-server # the server's name\n",
+            "data_root = /DATA\n# allow_power = true\nallow_power=true\nstacks = relative\nallow_mount = false\nallow_update = true\nallow_proxy = true\napp_domain = homeserver # the server's name\n",
         );
         assert_eq!(
             conf,
@@ -1830,7 +1830,7 @@ mod tests {
                 allow_mount: false,
                 allow_update: true,
                 allow_proxy: true,
-                app_domain: Some("max-server".into()),
+                app_domain: Some("homeserver".into()),
             }
         );
         assert_eq!(Conf::parse("app_domain =\n").app_domain, None);
@@ -1935,7 +1935,7 @@ mod tests {
             panic!()
         };
         assert!(text.starts_with(UNIT_MARK));
-        assert!(text.contains("server_name hermes.max-server;\n"));
+        assert!(text.contains("server_name hermes.homeserver;\n"));
         assert!(text.contains("proxy_pass http://127.0.0.1:8642;\n"));
         assert!(!text.contains("proxy_ssl_verify"));
         // Its own WebSocket variable, never the machine's.
@@ -2033,10 +2033,10 @@ mod tests {
         };
         let text = render_app_sites(
             &[site("hermes", 8642, false), site("vault", 8443, true)],
-            "max-server",
+            "homeserver",
         );
         let golden = r#"# Written by hearth-priv. Changes are replaced.
-# One name per Hearth app, under max-server.
+# One name per Hearth app, under homeserver.
 
 map $http_upgrade $hearth_app_connection {
     default upgrade;
@@ -2046,7 +2046,7 @@ map $http_upgrade $hearth_app_connection {
 server {
     listen 80;
     listen [::]:80;
-    server_name hermes.max-server;
+    server_name hermes.homeserver;
     client_max_body_size 0;
 
     location / {
@@ -2066,7 +2066,7 @@ server {
 server {
     listen 80;
     listen [::]:80;
-    server_name vault.max-server;
+    server_name vault.homeserver;
     client_max_body_size 0;
 
     location / {
