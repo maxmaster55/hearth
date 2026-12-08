@@ -2201,6 +2201,31 @@ def run(port, tmp, files):
     check("the terminal runs a real shell", b"hearth-42" in output, output[-80:])
     term.sock.close()
     check("a terminal for an unknown container is refused", Socket(port, COOKIE, "/ws/term?container=nope").status == 404)
+    # A shell lives no longer than the session that opened it.
+    status, _, set_cookie = request(port, "POST", "/api/login", {"password": PASSWORD})
+    short = (set_cookie or "").split(";")[0]
+    term = Socket(port, short, "/ws/term")
+    term.send_bytes(b"echo up-$((6*7))\n")
+    output, deadline = b"", time.time() + 8
+    while time.time() < deadline and b"up-42" not in output:
+        frame = term.raw(1.0)
+        if frame and frame[0] == 0x2:
+            output += frame[1]
+    request(port, "POST", "/api/logout", {}, cookie=short)
+    term.send_bytes(b"echo still-$((6*7))\n")
+    output, closed, deadline = b"", False, time.time() + 10
+    while time.time() < deadline and not closed:
+        try:
+            frame = term.raw(1.0)
+        except (ConnectionError, OSError):
+            closed = True
+            break
+        if frame and frame[0] == 0x8:
+            closed = True
+        elif frame and frame[0] == 0x2:
+            output += frame[1]
+    check("logging out ends a terminal that is open", status == 200 and closed and b"still-42" not in output,
+          (status, closed, output[-60:]))
 
     # ---- Password ---------------------------------------------------------------
     status, body, _ = request(port, "POST", "/api/password", {"current": "wrong wrong", "new": "another password"}, cookie=COOKIE)

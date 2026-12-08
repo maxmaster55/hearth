@@ -19,7 +19,7 @@ pub async fn upgrade(
 ) -> Response {
     // The socket carries everything, so this is where login is enforced.
     match shared.auth.guard(&headers) {
-        Ok(()) => ws.on_upgrade(move |socket| client(socket, shared)),
+        Ok(()) => ws.on_upgrade(move |socket| client(socket, shared, headers)),
         Err(refusal) => refusal,
     }
 }
@@ -29,7 +29,19 @@ async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
     socket.send(Message::Text(text.into())).await.is_ok()
 }
 
-async fn client(mut socket: WebSocket, shared: Arc<Shared>) {
+/// Sends while the socket's session still holds. After a logout or a
+/// password change elsewhere the session is gone: nothing more is sent and
+/// the socket closes, so an open tab or app cannot keep control.
+async fn send_live(
+    socket: &mut WebSocket,
+    shared: &Shared,
+    headers: &HeaderMap,
+    msg: &ServerMsg,
+) -> bool {
+    shared.auth.is_authed(headers) && send(socket, msg).await
+}
+
+async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) {
     let mut snapshots = shared.snapshot.subscribe();
     let mut wire = shared.wire.subscribe();
     let first = [
@@ -45,7 +57,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>) {
         stage::message(&shared),
     ];
     for msg in &first {
-        if !send(&mut socket, msg).await {
+        if !send_live(&mut socket, &shared, &headers, msg).await {
             return;
         }
     }
@@ -57,20 +69,20 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>) {
                     return;
                 }
                 let msg = ServerMsg::Snapshot(snapshots.borrow_and_update().clone());
-                if !send(&mut socket, &msg).await {
+                if !send_live(&mut socket, &shared, &headers, &msg).await {
                     return;
                 }
             }
             shared_msg = wire.recv() => match shared_msg {
                 Ok(msg) => {
-                    if !send(&mut socket, &msg).await {
+                    if !send_live(&mut socket, &shared, &headers, &msg).await {
                         return;
                     }
                 }
                 // A slow tab missed some messages. The draft is the one that
                 // must not be stale, so send it again.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if !send(&mut socket, &stage::message(&shared)).await {
+                    if !send_live(&mut socket, &shared, &headers, &stage::message(&shared)).await {
                         return;
                     }
                 }
@@ -78,6 +90,10 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>) {
             },
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(text))) => {
+                    // Nor does a command from an ended session run.
+                    if !shared.auth.is_authed(&headers) {
+                        return;
+                    }
                     let replies = match serde_json::from_str::<ClientMsg>(text.as_str()) {
                         Ok(msg) => ops::handle(&shared, msg).await.unwrap_or_else(|text| {
                             // The page may have shown the change already;
@@ -87,7 +103,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>) {
                         Err(e) => vec![ServerMsg::Error { text: format!("Unreadable command: {e}") }],
                     };
                     for reply in &replies {
-                        if !send(&mut socket, reply).await {
+                        if !send_live(&mut socket, &shared, &headers, reply).await {
                             return;
                         }
                     }
