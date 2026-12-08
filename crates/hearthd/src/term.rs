@@ -78,10 +78,21 @@ pub async fn upgrade(
         }
         command
     };
-    socket.on_upgrade(move |socket| bridge(socket, command))
+    socket.on_upgrade(move |socket| bridge(socket, command, shared, headers))
 }
 
-async fn bridge(mut socket: WebSocket, mut command: CommandBuilder) {
+/// How often an idle terminal checks that its session still holds.
+const SESSION_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A shell, for as long as the session that opened it holds. A logout, a
+/// password change elsewhere or a removed account ends the session, and
+/// with it the shell: within `SESSION_CHECK` when idle, at once on input.
+async fn bridge(
+    mut socket: WebSocket,
+    mut command: CommandBuilder,
+    shared: Arc<Shared>,
+    headers: HeaderMap,
+) {
     command.env("TERM", "xterm-256color");
     let size = PtySize {
         rows: 24,
@@ -127,8 +138,14 @@ async fn bridge(mut socket: WebSocket, mut command: CommandBuilder) {
         }
     });
 
+    let mut check = tokio::time::interval(SESSION_CHECK);
     loop {
         tokio::select! {
+            _ = check.tick() => {
+                if !shared.auth.is_authed(&headers) {
+                    break;
+                }
+            }
             output = out_rx.recv() => match output {
                 Some(bytes) => {
                     if socket.send(Message::Binary(bytes.into())).await.is_err() {
@@ -139,6 +156,8 @@ async fn bridge(mut socket: WebSocket, mut command: CommandBuilder) {
                 None => break,
             },
             frame = socket.recv() => match frame {
+                // Keystrokes from an ended session never reach the shell.
+                Some(Ok(_)) if !shared.auth.is_authed(&headers) => break,
                 Some(Ok(Message::Binary(bytes))) => {
                     if in_tx.send(bytes.to_vec()).await.is_err() {
                         break;
