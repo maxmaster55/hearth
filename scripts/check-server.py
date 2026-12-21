@@ -285,7 +285,8 @@ def engine_too_old_then_recovers(hearthd):
 
 
 def open_url(app, host="box"):
-    """scheme://host:port plus the index path. Mirrors hearth_proto::open_url."""
+    """scheme://host:port plus the index path. Mirrors hearth_proto::open_url,
+    including its http default for a missing scheme."""
     return f"{app.get('scheme') or 'http'}://{host}:{app.get('port')}{app.get('index') or ''}"
 
 
@@ -337,6 +338,18 @@ def catalog_identity(hearthd):
                 "    before_install:\n"
                 "      en_US: Use a strong password.\n"
             )
+        beta = os.path.join(apps, "Beta")
+        os.makedirs(beta)
+        with open(os.path.join(beta, "docker-compose.yml"), "w") as handle:
+            handle.write(
+                "name: alpha-new\n"
+                "services:\n"
+                "  web:\n"
+                "    image: example/alpha:1\n"
+                "x-casaos:\n"
+                "  title: Alpha\n"
+                "  port_map: \"9\"\n"
+            )
         elsewhere = os.path.join(apps, "Elsewhere")
         os.makedirs(elsewhere)
         with open(os.path.join(elsewhere, "docker-compose.yml"), "w") as handle:
@@ -371,7 +384,7 @@ def catalog_identity(hearthd):
             syn = catalog.get("syncthing") or {}
             fits = host in ("amd64", "arm", "arm64")
             check("the official sample is keyed by its compose name and opens at its index",
-                  set(catalog) == {"syncthing", "exampleapp", "otherarch"}
+                  set(catalog) == {"syncthing", "exampleapp", "otherarch", "alpha-new"}
                   and syn.get("name") == "Syncthing" and syn.get("store_id") is None
                   and open_url(syn) == "http://box:8384/" and not syn.get("installed")
                   and (not syn.get("unavailable")) == fits, syn)
@@ -396,6 +409,11 @@ def catalog_identity(hearthd):
             app = installed and installed["exampleapp"]
             check("the installed app opens with its scheme and index",
                   state == "done" and app and open_url(app) == "https://box:8443/admin", app)
+            ws.send({"type": "install", "id": "notthename", "compose": "services:\n  web:\n    image: linuxserver/syncthing:1\n"})
+            error = ws.of("error")
+            check("an install message that uses the older folder name is refused",
+                  error and "notthename" in error["text"] and "syncthing" in error["text"]
+                  and "older folder" in error["text"], error)
             legacy = os.path.join(data, "demo", "stacks", "notthename")
             os.makedirs(legacy, exist_ok=True)
             with open(os.path.join(legacy, "compose.yaml"), "w") as handle:
@@ -410,6 +428,27 @@ def catalog_identity(hearthd):
             error = ws.of("error")
             check("installing it again under the compose name is refused",
                   error and "notthename" in error["text"] and "second copy" in error["text"], error)
+            ws.send({"type": "install", "id": "notthename", "compose": "services:\n  web:\n    image: linuxserver/syncthing:1\n"})
+            error = ws.of("error")
+            check("an older folder that is already installed is refused as installed",
+                  error and "already installed" in error["text"], error)
+            unrelated = os.path.join(data, "demo", "stacks", "beta")
+            os.makedirs(unrelated, exist_ok=True)
+            with open(os.path.join(unrelated, "compose.yaml"), "w") as handle:
+                handle.write("name: otherapp\nservices:\n  web:\n    image: example/otherapp:1\n")
+            ws.send({"type": "store"})
+            store = ws.of("store")
+            catalog = {a["id"]: a for a in store["apps"]} if store else {}
+            ids = [a["id"] for a in store["apps"]] if store else []
+            alpha = catalog.get("alpha-new") or {}
+            check("a different app in the old folder is not this app",
+                  len(ids) == len(set(ids)) and alpha.get("name") == "Alpha" and not alpha.get("installed"),
+                  catalog)
+            ws.send({"type": "get_compose", "id": "alpha-new", "store": True})
+            compose = ws.of("compose")
+            ws.send({"type": "install", "id": "alpha-new", "compose": compose["text"] if compose else ""})
+            state, _ = ws.job("Installing Alpha")
+            check("installing it is not blocked by that other folder", state == "done", state)
             ws.sock.close()
 
 

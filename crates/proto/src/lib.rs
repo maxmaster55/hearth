@@ -290,15 +290,59 @@ pub struct Source {
     pub apps: usize,
 }
 
+/// Schemes an app may open with. The default is one of these; it is not
+/// itself the thing [`open_scheme`] matches, so changing it cannot drop
+/// `http` or `https`.
+const OPEN_SCHEMES: [&str; 2] = ["https", "http"];
+
+/// Scheme used when a file does not say `http` or `https`. The store, the
+/// app list, and [`open_url`] all read this so the default lives in one place.
+pub const DEFAULT_SCHEME: &str = "http";
+
+const fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The default has to be a scheme [`open_scheme`] accepts. Compared as bytes
+/// because `str` is not comparable in a const.
+const fn default_is_known_scheme() -> bool {
+    let want = DEFAULT_SCHEME.as_bytes();
+    let mut i = 0;
+    while i < OPEN_SCHEMES.len() {
+        if bytes_eq(OPEN_SCHEMES[i].as_bytes(), want) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const _: () = assert!(
+    default_is_known_scheme(),
+    "the default scheme must be one open_scheme accepts"
+);
+
 /// `http` or `https`, or nothing when `raw` is not one of those.
 pub fn open_scheme(raw: &str) -> Option<&'static str> {
-    if raw.trim().eq_ignore_ascii_case("https") {
-        Some("https")
-    } else if raw.trim().eq_ignore_ascii_case("http") {
-        Some("http")
-    } else {
-        None
-    }
+    let raw = raw.trim();
+    OPEN_SCHEMES
+        .into_iter()
+        .find(|scheme| scheme.eq_ignore_ascii_case(raw))
+}
+
+/// [`open_scheme`], or [`DEFAULT_SCHEME`] when `raw` is empty or anything else.
+pub fn scheme_or_http(raw: &str) -> &'static str {
+    open_scheme(raw).unwrap_or(DEFAULT_SCHEME)
 }
 
 /// A path that stays on the app's own host: it starts with one `/` and
@@ -322,7 +366,7 @@ pub fn open_index(raw: &str) -> Option<&str> {
 /// A missing or unknown scheme is `http`. `index` is appended only when
 /// [`open_index`] accepts it.
 pub fn open_url(scheme: &str, host: &str, port: u16, index: &str) -> String {
-    let scheme = open_scheme(scheme).unwrap_or("http");
+    let scheme = scheme_or_http(scheme);
     let index = open_index(index).unwrap_or("");
     format!("{scheme}://{host}:{port}{index}")
 }
@@ -854,7 +898,9 @@ pub enum ClientMsg {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_host, dns_label, dns_name, named_url, open_url};
+    use super::{
+        app_host, dns_label, dns_name, named_url, open_url, scheme_or_http, DEFAULT_SCHEME,
+    };
 
     #[test]
     fn apps_are_named_by_their_id_when_it_is_a_dns_label() {
@@ -910,6 +956,8 @@ mod tests {
 
     #[test]
     fn the_open_url_is_scheme_port_and_index() {
+        assert_eq!(scheme_or_http(""), DEFAULT_SCHEME);
+        assert_eq!(scheme_or_http("HTTPS"), "https");
         assert_eq!(open_url("", "box", 8384, "/"), "http://box:8384/");
         assert_eq!(open_url("http", "box", 3001, ""), "http://box:3001");
         assert_eq!(

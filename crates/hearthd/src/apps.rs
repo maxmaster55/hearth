@@ -88,6 +88,11 @@ pub fn project_name(compose: &str) -> Option<String> {
 }
 
 impl Meta {
+    /// The scheme an open link uses. A missing or unknown scheme is http.
+    pub fn scheme_or_http(&self) -> String {
+        hearth_proto::scheme_or_http(self.scheme.as_deref().unwrap_or("")).to_owned()
+    }
+
     /// Why this app cannot be installed here, when its architecture list
     /// leaves this machine out. An empty list means it runs everywhere.
     pub fn unavailable_reason(&self) -> Option<String> {
@@ -317,6 +322,8 @@ fn tips_of(value: &serde_yaml_ng::Value) -> Option<String> {
 pub struct Stack {
     pub id: String,
     pub file: PathBuf,
+    /// Compose project `name`, when the file has a legal one.
+    pub name: Option<String>,
     pub meta: Meta,
 }
 
@@ -334,8 +341,15 @@ pub fn scan_stacks(dir: &Path) -> Vec<Stack> {
                 .ok()
                 .filter(|name| valid_id(name))?;
             let file = compose_file(&entry.path())?;
-            let meta = Meta::parse(&std::fs::read_to_string(&file).unwrap_or_default());
-            Some(Stack { id, file, meta })
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let name = project_name(&text);
+            let meta = Meta::parse(&text);
+            Some(Stack {
+                id,
+                file,
+                name,
+                meta,
+            })
         })
         .collect();
     stacks.sort_by(|a, b| a.id.cmp(&b.id));
@@ -401,7 +415,7 @@ pub fn assemble(
                         cpu: sum.cpu + u.cpu,
                         mem: sum.mem + u.mem,
                     });
-            let scheme = meta.scheme.clone().unwrap_or_else(|| "http".into());
+            let scheme = meta.scheme_or_http();
             let index = meta.index.clone().unwrap_or_default();
             App {
                 name: meta.title.unwrap_or_else(|| display_name(&id)),
@@ -629,6 +643,7 @@ mod tests {
         let stack = Stack {
             id: "jellyfin".into(),
             file: "/stacks/jellyfin/compose.yaml".into(),
+            name: Some("jellyfin".into()),
             meta: Meta {
                 title: Some("Jellyfin".into()),
                 port: Some(8096),
@@ -795,6 +810,7 @@ mod tests {
         let stack = Stack {
             id: "exampleapp".into(),
             file: "/stacks/exampleapp/compose.yaml".into(),
+            name: Some("exampleapp".into()),
             meta: Meta {
                 title: Some("Example".into()),
                 port: Some(8443),

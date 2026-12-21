@@ -37,23 +37,17 @@ pub struct Catalog {
     pub root: PathBuf,
 }
 
-struct Entry {
-    /// Compose `name` when it is a legal id, otherwise the folder id.
-    id: String,
+/// One catalog app. `id` is the compose `name` when that is a legal install
+/// id, otherwise the folder id.
+#[derive(Clone)]
+pub struct Entry {
+    pub id: String,
     /// Every catalog that offers this id, the one installs use first.
-    sources: Vec<String>,
+    pub sources: Vec<String>,
     /// Listed in its first catalog's `recommend-list.json`.
-    recommended: bool,
+    pub recommended: bool,
     /// The folder id when an older Hearth would have installed under it
     /// and that name differs from `id`.
-    legacy_id: Option<String>,
-    meta: Meta,
-    text: String,
-}
-
-/// One catalog app, found by its install id or by the older folder id.
-pub struct CatalogEntry {
-    pub id: String,
     pub legacy_id: Option<String>,
     pub meta: Meta,
     pub text: String,
@@ -238,23 +232,72 @@ fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
     out
 }
 
-/// The stack this catalog row belongs to. An older install keeps its folder
-/// name, so the row points at that stack instead of offering a second one.
-fn published_id(entry: &Entry, installed: &[String]) -> String {
-    if installed.iter().any(|have| have == &entry.id) {
-        return entry.id.clone();
+/// Whether `stack` is this catalog app. The install-id folder is this app
+/// even when its `name:` was edited, so the store does not offer a second
+/// copy. An older folder counts only when the file's compose name is the new
+/// id: a different app that reused the folder is not this one.
+pub(crate) fn stack_is_app(entry: &Entry, stack: &apps::Stack) -> bool {
+    if stack.id == entry.id {
+        return true;
     }
-    if let Some(legacy) = &entry.legacy_id {
-        if installed.iter().any(|have| have == legacy) {
-            return legacy.clone();
-        }
-    }
-    entry.id.clone()
+    entry.legacy_id.as_deref() == Some(stack.id.as_str())
+        && stack.name.as_deref() == Some(entry.id.as_str())
 }
 
-fn to_store_app(entry: Entry, installed: &[String], engines: engine::State) -> StoreApp {
-    let id = published_id(&entry, installed);
-    let installed_here = installed.iter().any(|have| have == &id);
+/// The catalog app this stack is. An older folder whose compose name is a
+/// catalog id is that app, which wins when the folder is also some other
+/// app's install id. Otherwise the folder is the install id.
+fn matched_entry<'a>(all: &'a [Entry], stack: &apps::Stack) -> Option<&'a Entry> {
+    if let Some(found) = all.iter().find(|entry| {
+        entry.legacy_id.as_deref() == Some(stack.id.as_str()) && stack_is_app(entry, stack)
+    }) {
+        return Some(found);
+    }
+    all.iter().find(|entry| stack_is_app(entry, stack))
+}
+
+/// The installed stack this row belongs to. The install-id folder wins when
+/// both it and the older folder are present.
+fn installed_stack<'a>(
+    entry: &Entry,
+    installed: &'a [apps::Stack],
+    all: &[Entry],
+) -> Option<&'a apps::Stack> {
+    let mut legacy = None;
+    for stack in installed {
+        if matched_entry(all, stack).map(|found| found.id.as_str()) != Some(entry.id.as_str()) {
+            continue;
+        }
+        if stack.id == entry.id {
+            return Some(stack);
+        }
+        if legacy.is_none() {
+            legacy = Some(stack);
+        }
+    }
+    legacy
+}
+
+/// The id the store row is shown under. An older install keeps its folder
+/// name, so the row points at that stack. That folder is used only when no
+/// other row already has it as an install id, so the list never shows two
+/// rows with the same id.
+fn published_id(entry: &Entry, stack: Option<&apps::Stack>, exact: &HashSet<String>) -> String {
+    let Some(stack) = stack else {
+        return entry.id.clone();
+    };
+    if entry.legacy_id.as_deref() != Some(stack.id.as_str()) || exact.contains(&stack.id) {
+        return entry.id.clone();
+    }
+    stack.id.clone()
+}
+
+fn to_store_app(
+    entry: Entry,
+    id: String,
+    installed_here: bool,
+    engines: engine::State,
+) -> StoreApp {
     let Entry {
         meta,
         text,
@@ -276,7 +319,7 @@ fn to_store_app(entry: Entry, installed: &[String], engines: engine::State) -> S
     } else {
         engine_note
     };
-    let scheme = meta.scheme.clone().unwrap_or_else(|| "http".into());
+    let scheme = meta.scheme_or_http();
     let index = meta.index.clone().unwrap_or_default();
     StoreApp {
         name: meta.title.unwrap_or_else(|| apps::display_name(&id)),
@@ -300,40 +343,66 @@ fn to_store_app(entry: Entry, installed: &[String], engines: engine::State) -> S
     }
 }
 
-/// Every store's compose text by install id, and by older folder id too.
-pub fn files(catalogs: &[Catalog]) -> std::collections::HashMap<String, String> {
+/// The catalog app an installed stack belongs to. Same rule as
+/// [`stack_is_app`], and an older folder whose compose name is a catalog id
+/// wins over a different app that merely shares that folder name. The update
+/// check and `take_store_file` both use this, so a stack installed under an
+/// old folder is not given another app's compose file.
+pub fn entry_for_stack(catalogs: &[Catalog], stack: &apps::Stack) -> Option<Entry> {
+    let all = entries(catalogs);
+    matched_entry(&all, stack).cloned()
+}
+
+/// Every installed stack's store compose text, keyed by the stack folder.
+/// The value is [`entry_for_stack`]'s file, so a folder id that is also some
+/// other app's install id still maps to the app the stack actually is.
+pub fn files(
+    catalogs: &[Catalog],
+    stacks: &[apps::Stack],
+) -> std::collections::HashMap<String, String> {
     let all = entries(catalogs);
     let mut out = std::collections::HashMap::new();
-    // Install ids first, so an older folder id never shadows a real one.
-    for entry in &all {
-        out.entry(entry.id.clone())
-            .or_insert_with(|| entry.text.clone());
-    }
-    for entry in all {
-        if let Some(legacy) = entry.legacy_id {
-            out.entry(legacy).or_insert(entry.text);
+    for stack in stacks {
+        if let Some(entry) = matched_entry(&all, stack) {
+            out.insert(stack.id.clone(), entry.text.clone());
         }
     }
     out
 }
 
-/// The catalog app whose install id or older folder id is `id`.
-pub fn entry(catalogs: &[Catalog], id: &str) -> Option<CatalogEntry> {
-    entries(catalogs)
-        .into_iter()
-        .find(|entry| entry.id == id || entry.legacy_id.as_deref() == Some(id))
-        .map(|entry| CatalogEntry {
-            id: entry.id,
-            legacy_id: entry.legacy_id,
-            meta: entry.meta,
-            text: entry.text,
-        })
+/// The catalog app `id` names. An install id matches before any older folder
+/// id, and the folder is used only when nothing's install id is `id`. A v1
+/// folder called `beta` therefore cannot hide the app whose compose name is
+/// `beta`.
+pub fn entry(catalogs: &[Catalog], id: &str) -> Option<Entry> {
+    let mut all = entries(catalogs);
+    let index = all.iter().position(|entry| entry.id == id).or_else(|| {
+        all.iter()
+            .position(|entry| entry.legacy_id.as_deref() == Some(id))
+    })?;
+    Some(all.swap_remove(index))
 }
 
-pub fn list(catalogs: &[Catalog], installed: &[String], engines: engine::State) -> Vec<StoreApp> {
-    let mut list: Vec<StoreApp> = entries(catalogs)
+pub fn list(
+    catalogs: &[Catalog],
+    installed: &[apps::Stack],
+    engines: engine::State,
+) -> Vec<StoreApp> {
+    let all = entries(catalogs);
+    let exact: HashSet<String> = all.iter().map(|entry| entry.id.clone()).collect();
+    let rows: Vec<(String, bool)> = all
+        .iter()
+        .map(|entry| {
+            let stack = installed_stack(entry, installed, &all);
+            let id = published_id(entry, stack, &exact);
+            let installed_here = stack.is_some_and(|stack| stack.id == id);
+            (id, installed_here)
+        })
+        .collect();
+    let mut list: Vec<StoreApp> = all
         .into_iter()
-        .map(|entry| to_store_app(entry, installed, engines))
+        .zip(rows)
+        .map(|(entry, (id, installed_here))| to_store_app(entry, id, installed_here, engines))
         .collect();
     list.sort_by_key(|a| a.name.to_lowercase());
     list
@@ -358,6 +427,15 @@ pub fn check_compose(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stack(id: &str, name: Option<&str>) -> apps::Stack {
+        apps::Stack {
+            id: id.to_owned(),
+            file: PathBuf::new(),
+            name: name.map(str::to_owned),
+            meta: Meta::default(),
+        }
+    }
 
     /// One catalog, under a fixed name.
     fn one(root: &Path) -> Vec<Catalog> {
@@ -393,7 +471,7 @@ mod tests {
         let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog");
         let list = list(
             &one(&catalog),
-            &["jellyfin".to_owned()],
+            &[stack("jellyfin", None)],
             engine::State::default(),
         );
         assert!(list.len() >= 8, "only {} entries", list.len());
@@ -538,12 +616,122 @@ mod tests {
         assert!(!fresh[0].installed);
         let kept = list(
             &one(dir.path()),
-            &["notthename".to_owned()],
+            &[stack("notthename", Some("syncthing"))],
             engine::State::default(),
         );
         assert_eq!(kept[0].id, "notthename");
         assert!(kept[0].installed);
         assert_eq!(kept[0].name, "Syncthing");
+        // The folder name alone is not enough: a different compose name is
+        // a different app, and so is a file that does not name one.
+        let unrelated = list(
+            &one(dir.path()),
+            &[stack("notthename", Some("other"))],
+            engine::State::default(),
+        );
+        assert_eq!(unrelated[0].id, "syncthing");
+        assert!(!unrelated[0].installed);
+        let nameless = list(
+            &one(dir.path()),
+            &[stack("notthename", None)],
+            engine::State::default(),
+        );
+        assert_eq!(nameless[0].id, "syncthing");
+        assert!(!nameless[0].installed);
+    }
+
+    #[test]
+    fn an_older_folder_does_not_hide_another_apps_install_id() {
+        // Folder Beta sorts first and its old id is `beta`, which is also
+        // folder Zed's compose name. Looking up `beta` has to return Zed.
+        let alpha = "name: alpha-new\nservices:\n  web:\n    image: example/alpha\nx-casaos:\n  title: Alpha\n  port_map: \"1\"\n";
+        let beta = "name: beta\nservices:\n  web:\n    image: example/beta\nx-casaos:\n  title: Beta\n  port_map: \"2\"\n";
+        let dir = scratch(&[("Beta", alpha), ("Zed", beta)]);
+        let catalogs = one(dir.path());
+        let found = entry(&catalogs, "beta").unwrap();
+        assert_eq!(found.id, "beta");
+        assert_eq!(found.legacy_id.as_deref(), Some("zed"));
+        assert_eq!(found.meta.title.as_deref(), Some("Beta"));
+        assert!(found.text.contains("example/beta"));
+        let by_folder = entry(&catalogs, "zed").unwrap();
+        assert_eq!(by_folder.id, "beta");
+        let alpha_app = entry(&catalogs, "alpha-new").unwrap();
+        assert_eq!(alpha_app.legacy_id.as_deref(), Some("beta"));
+
+        // The update check and take_store_file key the store file by the
+        // stack, not by the folder string. Alpha lives in folder `beta`, so
+        // that stack is Alpha's file and never Beta's.
+        let alpha_stack = stack("beta", Some("alpha-new"));
+        let for_alpha = entry_for_stack(&catalogs, &alpha_stack).unwrap();
+        assert_eq!(for_alpha.id, "alpha-new");
+        assert!(for_alpha.text.contains("example/alpha"));
+        assert!(!for_alpha.text.contains("example/beta"));
+        let by_stack = files(&catalogs, &[alpha_stack]);
+        assert!(by_stack["beta"].contains("example/alpha"));
+        assert!(!by_stack["beta"].contains("example/beta"));
+        let beta_stack = stack("zed", Some("beta"));
+        let for_beta = entry_for_stack(&catalogs, &beta_stack).unwrap();
+        assert_eq!(for_beta.id, "beta");
+        assert!(for_beta.text.contains("example/beta"));
+        let beta_files = files(&catalogs, &[beta_stack]);
+        assert!(beta_files["zed"].contains("example/beta"));
+
+        let fresh = list(&catalogs, &[], engine::State::default());
+        assert_unique_ids(&fresh);
+        assert_eq!(fresh.len(), 2);
+
+        let installed = list(
+            &catalogs,
+            &[stack("beta", Some("beta"))],
+            engine::State::default(),
+        );
+        assert_unique_ids(&installed);
+        assert_eq!(installed.len(), 2);
+        let beta_row = installed.iter().find(|app| app.id == "beta").unwrap();
+        assert!(beta_row.installed);
+        assert_eq!(beta_row.name, "Beta");
+        let alpha_row = installed.iter().find(|app| app.id == "alpha-new").unwrap();
+        assert!(!alpha_row.installed);
+
+        // The folder `beta` is Alpha's old install. Beta's install id is the
+        // same string, so Alpha cannot take that row; Beta is not installed
+        // either, because the file's compose name is alpha-new.
+        let collided = list(
+            &catalogs,
+            &[stack("beta", Some("alpha-new"))],
+            engine::State::default(),
+        );
+        assert_unique_ids(&collided);
+        assert_eq!(collided.len(), 2);
+        assert!(collided.iter().all(|app| !app.installed));
+        let mut ids: Vec<&str> = collided.iter().map(|app| app.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["alpha-new", "beta"]);
+    }
+
+    #[test]
+    fn an_edited_name_in_the_install_folder_stays_that_app() {
+        let text = "name: jellyfin\nservices:\n  web:\n    image: example/j\nx-casaos:\n  title: Jellyfin\n  port_map: \"1\"\n";
+        let dir = scratch(&[("jellyfin", text)]);
+        let kept = stack("jellyfin", Some("renamed"));
+        let apps = list(
+            &one(dir.path()),
+            std::slice::from_ref(&kept),
+            engine::State::default(),
+        );
+        assert_eq!(apps[0].id, "jellyfin");
+        assert!(apps[0].installed);
+        let found = entry_for_stack(&one(dir.path()), &kept).unwrap();
+        assert_eq!(found.id, "jellyfin");
+        assert!(found.text.contains("example/j"));
+    }
+
+    fn assert_unique_ids(apps: &[hearth_proto::StoreApp]) {
+        let mut ids: Vec<&str> = apps.iter().map(|app| app.id.as_str()).collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "{ids:?}");
     }
 
     #[test]
@@ -579,7 +767,7 @@ mod tests {
         assert!(!hidden[0].installed);
         let apps = list(
             &one(dir.path()),
-            &["otherarch".to_owned()],
+            &[stack("otherarch", None)],
             engine::State::default(),
         );
         assert_eq!(apps.len(), 1);
