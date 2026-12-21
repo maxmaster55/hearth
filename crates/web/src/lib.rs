@@ -1076,7 +1076,27 @@ fn wire_page() {
         }
     });
 
-    hearth_ui::theme::wire("hearth-theme", "th-lagoon");
+    hearth_ui::theme::wire("hearth-theme", "th-op");
+
+    // Point the Beacon rail button at the sibling beacon.<domain> host when
+    // Hearth is reached by hostname, keeping the default href otherwise.
+    if let Some(link) = dom::doc().get_element_by_id("nav-beacon") {
+        let loc = window.location();
+        if let (Ok(proto), Ok(host)) = (loc.protocol(), loc.hostname()) {
+            for prefix in ["hearth.", "casa.", "apps."] {
+                if let Some(rest) = host.strip_prefix(prefix) {
+                    let port = loc.port().unwrap_or_default();
+                    let suffix = if port.is_empty() {
+                        String::new()
+                    } else {
+                        format!(":{port}")
+                    };
+                    dom::attr(&link, "href", &format!("{proto}//beacon.{rest}{suffix}"));
+                    break;
+                }
+            }
+        }
+    }
 
     // Each rail item is a page, named by the address bar's hash.
     let from_hash = || {

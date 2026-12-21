@@ -771,7 +771,7 @@ fn palette_items() -> Vec<palette::Item> {
 fn wire_page() {
     let doc = dom::doc();
     dom::fill_icons(&doc.document_element().expect("has a root"));
-    theme::wire("beacon-theme", "th-grape");
+    theme::wire("beacon-theme", "th-op");
     sheet::wire();
     jobs::wire();
     palette::wire(palette_items);

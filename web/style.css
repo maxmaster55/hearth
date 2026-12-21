@@ -2,6 +2,8 @@
    grouped, shape-led cards. Movement is driven by springs in the wasm
    frontend; the only transitions here are short colour and press cues. */
 
+.th-op{--bg:#E9E7E2;--s1:#F7F6F3;--s2:#DAD7D0;--s3:#CFCAC0;--card:#F7F6F3;--edge:#DDD9D0;--ink:#121212;--mut:#3E3B36;--faint:#5B5852;--p:#FF5A1F;--onp:#121212;--pc:#141412;--onpc:#FF6A33;--a1:#2952E8;--ona1:#F5F7FF;--a2:#141412;--ona2:#F3EFE7;--a3:#FFC93C;--ona3:#121212;--ok:#D3F0E1;--onok:#0B4F31;--warnbg:#FFC93C;--onwarn:#121212;--dangerbg:#FFDAD3;--ondanger:#8C1D00;--info:#DDE4FF;--oninfo:#0B1F66;--hero:#141412;--onhero:#F3EFE7;--hero-mut:#A8A39A;--cobalt:#2952E8;--signal:#FF5A1F;color-scheme:light}
+.th-op-night{--bg:#0D0D0C;--s1:#1A1A18;--s2:#262522;--s3:#3A3935;--card:#1A1A18;--edge:#2B2A27;--ink:#F1EDE6;--mut:#C9C4BA;--faint:#9C978E;--p:#FF6B35;--onp:#121212;--pc:#22211E;--onpc:#FF7847;--a1:#7C9CFF;--ona1:#0B1226;--a2:#F1EDE6;--ona2:#121212;--a3:#FFC93C;--ona3:#121212;--ok:#12392A;--onok:#B4E8CD;--warnbg:#574500;--onwarn:#FFE08A;--dangerbg:#59252A;--ondanger:#FFDAD6;--info:#1F2A4D;--oninfo:#DDE4FF;--hero:#060605;--onhero:#F1EDE6;--hero-mut:#A8A39A;--cobalt:#7C9CFF;--signal:#FF6B35;color-scheme:dark}
 .th-lagoon{--bg:#f4fafb;--s1:#e6f0f2;--s2:#d5e4e8;--ink:#171c1e;--mut:#3f484b;--p:#006879;--onp:#ffffff;--pc:#a9edff;--onpc:#001f26;--a1:#ffd9e2;--ona1:#3e001d;--a2:#dfe0ff;--ona2:#1a1c4b;--a3:#ffe08a;--ona3:#241a00}
 .th-grape{--bg:#fdf7ff;--s1:#f1e8f7;--s2:#e4d9ee;--ink:#1d1a22;--mut:#4a4458;--p:#6a3fc4;--onp:#ffffff;--pc:#e6d9ff;--onpc:#21005d;--a1:#ffd8e9;--ona1:#3b0025;--a2:#c8f0dc;--ona2:#002114;--a3:#ffe08a;--ona3:#241a00}
 .th-tangerine{--bg:#fff8f4;--s1:#fbeade;--s2:#f3dccb;--ink:#221a14;--mut:#52443a;--p:#a04100;--onp:#ffffff;--pc:#ffdbc8;--onpc:#341100;--a1:#d5e8ff;--ona1:#001d35;--a2:#e3e9a8;--ona2:#1b1d00;--a3:#ffd9e2;--ona3:#3e001d}
@@ -24,6 +26,21 @@
   --ok:#12392a;--onok:#b4e8cd;--warnbg:#574500;--onwarn:#ffe08a;
   --dangerbg:#59252a;--ondanger:#ffdad6;--info:#1f3346;--oninfo:#d0e4ff;
 }
+/* OP theme chassis refinements: dark hero, concentric radii, expressive type & spring pills */
+.th-op,.th-op-night{--r-m:16px;--r-l:28px;--r-xl:44px;--t-2xl:30px;--t-3xl:52px}
+.th-op body,.th-op-night body{font-family:"Roboto Flex","Inter",system-ui,sans-serif}
+.th-op h1,.th-op-night h1,.th-op h2,.th-op-night h2{font-weight:850;font-stretch:118%;letter-spacing:-.025em}
+.th-op .stat-label,.th-op-night .stat-label,.th-op small,.th-op-night small,.th-op .card-head,.th-op-night .card-head{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;font-weight:500;letter-spacing:.08em;text-transform:uppercase}
+.th-op .cpu-num,.th-op-night .cpu-num,.th-op .stat-num,.th-op-night .stat-num{font-variant-numeric:tabular-nums}
+.th-op .hero,.th-op-night .hero{--card:var(--hero);--edge:var(--hero-edge,transparent);--ink:var(--onhero);--mut:#CFCAC0;--faint:var(--hero-mut);--s1:#232321;--s2:#2A2A28;--s3:#4A4844}
+.th-op-night .hero{--hero-edge:#2B2A27}
+.th-op .cpu,.th-op-night .cpu{background:var(--card);color:var(--ink);box-shadow:0 0 0 1px var(--edge)}
+.th-op .primary,.th-op-night .primary{border-radius:22px;transition:border-radius .35s cubic-bezier(.2,1.6,.4,1),transform .22s cubic-bezier(.2,1.6,.4,1)}
+.th-op .primary:hover,.th-op-night .primary:hover{border-radius:16px}
+.th-op .primary:active,.th-op-night .primary:active{border-radius:14px;transform:scale(.96)}
+.nav-beacon .nav-pill{background:var(--info);color:var(--oninfo);box-shadow:inset 0 0 0 1px var(--edge)}
+.nav-beacon:hover .nav-pill{background:var(--cobalt,var(--p));color:var(--ona1,var(--onp))}
+@media (prefers-reduced-motion:reduce){.th-op .primary,.th-op-night .primary{transition:none}}
 
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}

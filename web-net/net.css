@@ -1,6 +1,10 @@
 /* Beacon: what a router needs on top of Hearth's design system
    (pkg/hearth.css). Same tokens, shapes and motion rules. */
 
+/* OP theme: Beacon keeps the shared OP chassis but leads with Cobalt (#2952E8 / #7C9CFF). */
+.th-op{--p:#2952E8;--onp:#F5F7FF;--pc:#14161D;--onpc:#7FA0FF;--a1:#FF5A1F;--ona1:#121212}
+.th-op-night{--p:#7C9CFF;--onp:#0B1226;--pc:#1F2330;--onpc:#8DA9FF;--a1:#FF6B35;--ona1:#121212}
+
 /* A beacon for a logo: a drop with a light in it. */
 .logo span{border-radius:50% 50% 50% 8px;transform:none}
 .logo span+span{inset:14px;border-radius:50%;background:var(--bg);transform:none}

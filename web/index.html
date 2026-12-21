@@ -1,15 +1,24 @@
 <!doctype html>
-<html lang="en" class="th-lagoon">
+<html lang="en" class="th-op">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hearth</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<meta name="theme-color" content="#006879">
+<meta name="theme-color" content="#E9E7E2">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&family=JetBrains+Mono:ital,wght@0,400..700;1,400..700&display=swap">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&family=JetBrains+Mono:ital,wght@0,400..700;1,400..700&family=Roboto+Flex:opsz,wdth,wght@8..144,100..125,400..900&display=swap">
 <link rel="stylesheet" href="style.css">
+<script>
+  try {
+    const saved = localStorage.getItem("hearth-theme");
+    const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    const theme = /^th-(op|op-night|lagoon|grape|tangerine|night)$/.test(saved || "") ? saved : dark ? "th-op-night" : "th-op";
+    document.documentElement.className = theme;
+  } catch (e) {}
+</script>
 </head>
 <body>
 <section class="gate" id="gate" hidden>
@@ -37,8 +46,11 @@
   <a class="nav" href="#files" id="nav-files" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="folder"></span></span>Files</a>
   <a class="nav" href="#terminal" id="nav-terminal" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="square-terminal"></span></span>Terminal</a>
   <a class="nav" href="#settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
+  <a class="nav nav-beacon" id="nav-beacon" href="https://beacon.max-server" target="_blank" rel="noopener noreferrer" title="Open Beacon router"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="wifi"></span></span>Beacon</a>
   <div class="themes" role="group" aria-label="Colour theme">
-    <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="true"><span style="background:#006879;border-radius:50%"></span></button>
+    <button class="theme" data-theme="th-op" aria-label="OP theme" aria-pressed="true"><span style="background:#FF5A1F;border-radius:10px"></span></button>
+    <button class="theme" data-theme="th-op-night" aria-label="OP Night theme" aria-pressed="false"><span style="background:#1A1A18;box-shadow:inset 0 0 0 2px #FF7847;border-radius:10px"></span></button>
+    <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span></button>
     <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="false"><span style="background:#6a3fc4;border-radius:30%"></span></button>
     <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span></button>
     <button class="theme" data-theme="th-night" aria-label="Night theme" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span></button>
