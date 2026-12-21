@@ -6,13 +6,31 @@ use web_sys::Element;
 
 use crate::dom;
 
-pub const THEMES: [&str; 4] = ["th-lagoon", "th-grape", "th-tangerine", "th-night"];
-const DARK: &str = "th-night";
+pub const THEMES: [&str; 6] = [
+    "th-op",
+    "th-op-night",
+    "th-lagoon",
+    "th-grape",
+    "th-tangerine",
+    "th-night",
+];
+const DARK: &str = "th-op-night";
 
 fn apply(name: &str) {
     let root = dom::doc().document_element().expect("has a root");
     for theme in THEMES {
         dom::toggle_class(&root, theme, theme == name);
+    }
+    if let Ok(Some(meta)) = dom::doc().query_selector(r#"meta[name="theme-color"]"#) {
+        let colour = match name {
+            "th-op" => "#E9E7E2",
+            "th-op-night" => "#0D0D0C",
+            "th-lagoon" => "#f4fafb",
+            "th-grape" => "#fdf7ff",
+            "th-tangerine" => "#fff8f4",
+            _ => "#0f1416",
+        };
+        dom::attr(&meta, "content", colour);
     }
     for button in buttons() {
         let on = button.get_attribute("data-theme").as_deref() == Some(name);
