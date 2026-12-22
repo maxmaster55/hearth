@@ -89,14 +89,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             send("tool.completed", tool="server_run", error=False, preview="")
             return send("run.completed", output="Up 3 days. <img src=x onerror=window.pwned=1>")
         command = "docker restart jellyfin"
-        state["prompt"] = uuid.uuid4().hex
-        send("tool.started", tool="server_run", preview=command)
+        question = state["prompt"] = uuid.uuid4().hex
+        send("tool.started", tool="server_run", tool_call_id="c1", preview=command)
         send("approval.request", kind="approval", prompt_id=state["prompt"], execution_generation=7,
              command="<server_run>", description=f"Jellyfin stopped answering.\n$ {command}")
         choice = state["said"].get()
         if choice == "stop":
             return send("run.cancelled")
-        send("tool.completed", tool="server_run", error=False, preview="")
+        send("approval.settled", prompt_id=question, execution_generation=7)
+        send("tool.completed", tool="server_run", tool_call_id="c1", error=choice == "deny", preview="")
         send("run.completed", output="Jellyfin is back." if choice == "once" else "Fine, I left it alone.")
 
 

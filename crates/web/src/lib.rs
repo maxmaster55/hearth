@@ -1037,6 +1037,8 @@ fn wire_page() {
         gate::submit();
     });
     dom::listen_forever(&dom::id("logout"), "click", |_: web_sys::Event| {
+        // While there is still a login to stop the agent with.
+        with(|ui| ui.new_chat());
         gate::log_out()
     });
     dom::listen_forever(&dom::id("mascot"), "click", |_: web_sys::Event| {

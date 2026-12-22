@@ -165,7 +165,14 @@ impl Wave {
             clock: 0.0,
             drawn: None,
         };
-        (wave, move |v: f64| fraction.set(v.clamp(0.0, 1.0)))
+        (wave, move |v: f64| {
+            // A NaN would never reach the end of the wave.
+            fraction.set(if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            })
+        })
     }
 
     /// Moves the wave on. With `still` it keeps its shape and only follows

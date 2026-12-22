@@ -34,6 +34,30 @@ struct Question {
     request: String,
     /// The turn of the run it belongs to; Hermes checks it with the answer.
     generation: u64,
+    /// What was answered, once a button was pressed.
+    said: Option<&'static str>,
+}
+
+impl Question {
+    /// Takes the buttons off and says how it ended.
+    fn close(self) {
+        if let Ok(Some(actions)) = self.card.query_selector(".actions") {
+            dom::text(&actions, self.said.unwrap_or("Not answered"));
+        }
+        dom::toggle_class(&self.card, "answered", true);
+    }
+
+    /// Lets the buttons be pressed, or not while an answer is on its way.
+    fn enable(&self, on: bool) {
+        if let Ok(buttons) = self.card.query_selector_all("[data-answer]") {
+            for i in 0..buttons.length() {
+                if let Some(button) = buttons.item(i) {
+                    let button: Element = button.unchecked_into();
+                    let _ = button.toggle_attribute_with_force("disabled", !on);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct State {
@@ -49,9 +73,11 @@ pub(crate) struct State {
     stream: Option<Stream>,
     /// The reply being written, and its text so far.
     reply: Option<(HtmlElement, String)>,
-    /// The command being run.
-    tool: Option<HtmlElement>,
-    question: Option<Question>,
+    /// The commands being run, by the id of the call. There can be several.
+    tools: Vec<(String, HtmlElement)>,
+    questions: Vec<Question>,
+    /// A change was allowed and has not finished.
+    changing: bool,
 }
 
 /// A new conversation's name: `hearth-` and 32 hex digits.
@@ -73,8 +99,9 @@ impl State {
             run: None,
             stream: None,
             reply: None,
-            tool: None,
-            question: None,
+            tools: Vec::new(),
+            questions: Vec::new(),
+            changing: false,
         }
     }
 
@@ -148,7 +175,6 @@ impl Ui {
         self.agent.session = new_session();
         self.end_turn(Pose::Smile, "Ready when you are.");
         self.agent.reply = None;
-        self.agent.tool = None;
         dom::id("agent-log").set_inner_html("");
         dom::id("agent-start").set_hidden(false);
     }
@@ -164,13 +190,29 @@ impl Ui {
     fn end_turn(&mut self, pose: Pose, state: &str) {
         self.agent.stream = None;
         self.agent.run = None;
-        self.drop_question("Not answered");
-        if let Some(row) = self.agent.tool.take() {
+        self.agent.changing = false;
+        for question in std::mem::take(&mut self.agent.questions) {
+            question.close();
+        }
+        for (_, row) in self.agent.tools.drain(..) {
             dom::toggle_class(&row, "running", false);
         }
         self.agent.reply = None;
         self.set_agent_busy(false);
         self.agent.face.flash(pose, 2.0, Pose::Smile);
+        say_state(state);
+    }
+
+    /// Says and shows what is going on, after something about it changed.
+    fn show_progress(&mut self) {
+        let (pose, state) = if self.agent.questions.iter().any(|q| q.said.is_none()) {
+            (Pose::Alert, "Waiting for your answer.")
+        } else if !self.agent.tools.is_empty() {
+            (Pose::Working, "Running a command…")
+        } else {
+            (Pose::Thinking, "Thinking…")
+        };
+        self.agent.face.set(pose);
         say_state(state);
     }
 
@@ -253,21 +295,29 @@ impl Ui {
             },
         );
         let watched = source.clone();
+        let abandoned = run.clone();
         let error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
             // The browser reconnects on its own until it is told there is
             // nothing to connect to.
             if watched.ready_state() != EventSource::CLOSED {
                 return;
             }
+            let run = abandoned.clone();
             spawn_local(async move {
+                let mut lost = false;
                 with(|ui| {
                     if ui.agent.turn == turn && ui.agent.busy {
                         ui.agent_note(
                             "Lost the line to the agent. Ask again to pick up where it was.",
                         );
                         ui.end_turn(Pose::Sad, "Lost the line.");
+                        lost = true;
                     }
                 });
+                // Nobody can answer or stop it from here any more.
+                if lost {
+                    let _ = api("POST", &format!("/api/agent/runs/{run}/stop"), Body::None).await;
+                }
             });
         });
         source.set_onmessage(Some(message.as_ref().unchecked_ref()));
@@ -287,28 +337,41 @@ impl Ui {
                 self.write_reply(text("delta"));
                 say_state("Answering…");
             }
-            "message.interim" if event["already_streamed"] != Value::Bool(true) => {
+            "message.interim" => {
+                // What comes next is a new paragraph either way.
                 self.agent.reply = None;
-                self.write_reply(text("text"));
+                if event["already_streamed"] != Value::Bool(true) {
+                    self.write_reply(text("text"));
+                    self.agent.reply = None;
+                }
             }
             // Hermes also reports its own bookkeeping; only commands count.
             "tool.started" if text("tool") == "server_run" => {
                 self.agent.reply = None;
-                self.show_tool(text("preview"));
-                self.agent.face.set(Pose::Working);
-                say_state("Running a command…");
+                self.show_tool(text("tool_call_id"), text("preview"));
+                self.show_progress();
             }
             "tool.completed" if text("tool") == "server_run" => {
-                self.finish_tool(event["error"] == Value::Bool(true));
-                self.drop_question("Not answered");
-                self.agent.face.set(Pose::Thinking);
-                say_state("Thinking…");
+                let id = text("tool_call_id");
+                if let Some(at) = self.agent.tools.iter().position(|(call, _)| call == id) {
+                    let (_, row) = self.agent.tools.remove(at);
+                    dom::toggle_class(&row, "running", false);
+                    dom::toggle_class(&row, "failed", event["error"] == Value::Bool(true));
+                }
+                if self.agent.tools.is_empty() {
+                    self.agent.changing = false;
+                }
+                self.show_progress();
             }
             "approval.request" => self.ask(
                 text("description"),
                 text("prompt_id"),
                 event["execution_generation"].as_u64().unwrap_or_default(),
             ),
+            "approval.settled" => {
+                self.settle(text("prompt_id"));
+                self.show_progress();
+            }
             "run.completed" => {
                 let output = text("output").trim();
                 let shown = self
@@ -326,7 +389,11 @@ impl Ui {
                 self.end_turn(Pose::Happy, "Ready when you are.");
             }
             "run.cancelled" => {
-                self.agent_note("Stopped.");
+                self.agent_note(if self.agent.changing {
+                    "Stopped. The command you allowed may still finish."
+                } else {
+                    "Stopped."
+                });
                 self.end_turn(Pose::Smile, "Ready when you are.");
             }
             "run.failed" | "run.interrupted" => {
@@ -358,36 +425,22 @@ impl Ui {
         add(|_| dom::text(element, text));
     }
 
-    fn show_tool(&mut self, command: &str) {
-        self.agent.tool = Some(add(|log| {
+    fn show_tool(&mut self, id: &str, command: &str) {
+        let row = add(|log| {
             let row = part(log, "div", "agent-tool running", "");
             part(&row, "span", "agent-led", "");
-            let code = part(
-                &row,
-                "code",
-                "",
-                if command.is_empty() {
-                    "command"
-                } else {
-                    command
-                },
-            );
-            dom::attr(&code, "title", command);
+            let shown = if command.is_empty() {
+                "command"
+            } else {
+                command
+            };
+            dom::attr(&part(&row, "code", "", shown), "title", command);
             row
-        }));
-    }
-
-    fn finish_tool(&mut self, failed: bool) {
-        if let Some(row) = self.agent.tool.take() {
-            dom::toggle_class(&row, "running", false);
-            if failed {
-                dom::toggle_class(&row, "failed", true);
-            }
-        }
+        });
+        self.agent.tools.push((id.to_owned(), row));
     }
 
     fn ask(&mut self, description: &str, request: &str, generation: u64) {
-        self.drop_question("Not answered");
         let (why, command) = read_question(description);
         let card = add(|log| {
             let card = part(log, "section", "agent-ask", "");
@@ -405,80 +458,81 @@ impl Ui {
                 let button = part(&actions, "button", class, label);
                 dom::attr(&button, "type", "button");
                 dom::attr(&button, "data-answer", choice);
+                dom::attr(&button, "data-request", request);
             }
             log.set_scroll_top(log.scroll_height());
             card
         });
         // On a phone the page is taller than the screen: show the buttons.
         card.scroll_into_view_with_bool(false);
-        self.agent.question = Some(Question {
+        self.agent.questions.push(Question {
             card,
             request: request.to_owned(),
             generation,
+            said: None,
         });
-        self.agent.face.set(Pose::Alert);
-        say_state("Waiting for your answer.");
+        self.show_progress();
     }
 
-    /// Takes the buttons off the open question and says how it ended.
-    fn drop_question(&mut self, how: &str) {
-        if let Some(question) = self.agent.question.take() {
-            if let Ok(Some(actions)) = question.card.query_selector(".actions") {
-                dom::text(&actions, how);
-            }
-            dom::toggle_class(&question.card, "answered", true);
+    /// Closes a question that no longer waits for an answer.
+    fn settle(&mut self, request: &str) {
+        if let Some(at) = self
+            .agent
+            .questions
+            .iter()
+            .position(|q| q.request == request)
+        {
+            self.agent.questions.remove(at).close();
         }
     }
 
-    fn answer_agent(&mut self, choice: &str) {
+    fn answer_agent(&mut self, request: &str, choice: &str) {
         let Some(run) = self.agent.run.clone() else {
             return;
         };
-        let Some(body) =
-            self.agent.question.as_ref().map(
-                |q| json!({ "choice": choice, "request": q.request, "generation": q.generation }),
-            )
-        else {
+        let waiting = self
+            .agent
+            .questions
+            .iter_mut()
+            .find(|q| q.request == request);
+        let Some(question) = waiting.filter(|q| q.said.is_none()) else {
             return;
         };
         let allowed = choice == "once";
-        self.drop_question(if allowed {
+        question.said = Some(if allowed {
             "Allowed once"
         } else {
             "Not allowed"
         });
-        self.agent.face.set(if allowed {
-            Pose::Working
-        } else {
-            Pose::Thinking
-        });
-        say_state(if allowed {
-            "Running a command…"
-        } else {
-            "Thinking…"
-        });
-        let turn = self.agent.turn;
-        if let (false, Some(row)) = (allowed, &self.agent.tool) {
-            dom::toggle_class(row, "failed", true);
-        }
+        question.enable(false);
+        let body =
+            json!({ "choice": choice, "request": request, "generation": question.generation });
+        self.agent.changing |= allowed;
+        self.show_progress();
+        let (turn, request) = (self.agent.turn, request.to_owned());
         spawn_local(async move {
             let path = format!("/api/agent/runs/{run}/approval");
             let answer = api("POST", &path, Body::Json(body)).await;
-            if matches!(answer, Ok((200, _))) {
-                return;
-            }
             with(|ui| {
-                if ui.agent.turn == turn {
-                    let why = answer
-                        .as_ref()
-                        .ok()
-                        .and_then(|(_, reply)| reply["error"].as_str());
-                    ui.agent_note(
-                        why.unwrap_or(
-                            "Your answer did not reach the agent, so nothing was changed.",
-                        ),
-                    );
+                if ui.agent.turn != turn {
+                    return;
                 }
+                if matches!(answer, Ok((200, _))) {
+                    return ui.settle(&request);
+                }
+                // Still open here means nothing says it was taken: ask again.
+                let Some(question) = ui.agent.questions.iter_mut().find(|q| q.request == request)
+                else {
+                    return;
+                };
+                question.said = None;
+                question.enable(true);
+                let why = answer
+                    .as_ref()
+                    .ok()
+                    .and_then(|(_, reply)| reply["error"].as_str());
+                ui.agent_note(why.unwrap_or("Could not confirm your answer. Try again."));
+                ui.show_progress();
             });
         });
     }
@@ -498,6 +552,7 @@ impl Ui {
                 with(|ui| {
                     if ui.agent.turn == turn && ui.agent.busy {
                         ui.agent_note("Could not stop the agent. Try again.");
+                        ui.show_progress();
                     }
                 });
             }
@@ -526,7 +581,7 @@ pub(crate) fn wire() {
         "keydown",
         |e: web_sys::KeyboardEvent| {
             // Enter also ends a word in an input method; that is not a send.
-            if e.key() == "Enter" && !e.shift_key() && !e.is_composing() {
+            if e.key() == "Enter" && !e.shift_key() && !e.is_composing() && e.key_code() != 229 {
                 e.prevent_default();
                 send_composer();
             }
@@ -548,11 +603,11 @@ pub(crate) fn wire() {
         }
     });
     dom::listen_forever(&dom::id("agent-log"), "click", |e: web_sys::Event| {
-        if let Some(choice) =
-            dom::hit(&e, "[data-answer]").and_then(|b| b.get_attribute("data-answer"))
-        {
-            with(|ui| ui.answer_agent(&choice));
-        }
+        let Some(button) = dom::hit(&e, "[data-answer]") else {
+            return;
+        };
+        let read = |name: &str| button.get_attribute(name).unwrap_or_default();
+        with(|ui| ui.answer_agent(&read("data-request"), &read("data-answer")));
     });
 }
 

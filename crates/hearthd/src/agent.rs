@@ -112,6 +112,10 @@ impl Link {
 
 /// The key goes out with every request, so plain HTTP is for this machine.
 fn keeps_key_private(base: &str) -> bool {
+    // `http://127.0.0.1:x@elsewhere` is elsewhere.
+    if base.contains('@') {
+        return false;
+    }
     if let Some(rest) = base.strip_prefix("https://") {
         return !rest.is_empty();
     }
@@ -362,6 +366,7 @@ mod tests {
             "http://10.10.10.254:8642",
             "http://127.0.0.1.evil.example",
             "http://127.0.0.1@evil.example",
+            "http://127.0.0.1:80@evil.example",
             "https://",
             "ftp://127.0.0.1",
             "",
