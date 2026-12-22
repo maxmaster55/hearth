@@ -20,6 +20,9 @@ fn items() -> Vec<Item> {
         if ui.caps.files {
             all.push(("Files".into(), "Page", "files".into()));
         }
+        if ui.caps.agent {
+            all.push(("Agent".into(), "Page", "agent".into()));
+        }
         if ui.caps.terminal {
             all.push(("Terminal".into(), "Page", "terminal".into()));
         }

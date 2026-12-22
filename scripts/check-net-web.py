@@ -104,7 +104,7 @@ PROBE = r"""
     await rep("the mascot is painted: a body that fills much of its canvas", canvas && share > 0.25 && share < 0.9, share);
     const at = canvas ? (canvas.width * (canvas.height >> 1) + (canvas.width >> 2)) * 4 : 0;
     const body = canvas ? [...pixels().slice(at, at + 3)].join(",") : "";
-    await rep("in the theme's colour", body === "106,63,196", body);
+    await rep("in the theme's colour", body === "41,82,232", body);
     const frames = new Set(await sample(2500, print));
     await rep("it moves while idle", frames.size > 3, frames.size);
     const calm = print();

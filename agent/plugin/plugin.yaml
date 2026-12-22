@@ -1,0 +1,12 @@
+name: hearth-server
+label: Hearth server
+kind: standalone
+version: 1.0.0
+author: maxmaster55
+description: >
+  One tool, server_run: runs a shell command on the machine Hearth manages.
+  Commands run in a read-only sandbox; anything that changes the machine
+  needs a person's yes for that exact command.
+provides_tools:
+  - server_run
+provides_hooks: []

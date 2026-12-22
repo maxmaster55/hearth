@@ -18,6 +18,9 @@ pub struct Snapshot {
     /// Whole-machine CPU use, 0 to 100.
     pub cpu: f32,
     pub cores: u32,
+    /// Use of each core, 0 to 100.
+    #[serde(default)]
+    pub core_load: Vec<f32>,
     /// Hottest sensor, when the machine reports one.
     pub temp_c: Option<f32>,
     pub mem_used: u64,
@@ -412,6 +415,9 @@ pub struct Caps {
     /// Mount and unmount disks, and USB auto-mount (`--allow-mount`).
     #[serde(default)]
     pub mount: bool,
+    /// Talk to the Hearth agent (`--agent-url`).
+    #[serde(default)]
+    pub agent: bool,
 }
 
 /// One block device as `lsblk` lists it: a disk, or a partition or volume
