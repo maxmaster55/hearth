@@ -194,6 +194,7 @@ light or dark setting.
 | `--files DIR` | off | File browser confined to `DIR` |
 | `--allow-power` | off | Restart and shut down from the UI, through `hearth-priv` (below) |
 | `--allow-mount` | off | List disks, mount and unmount them, join them into a mergerfs pool at the data root (each change undone unless kept within a minute), turn USB auto-mount on or off, share folders over SMB, connect to shares on other machines, and mount cloud drives, through `hearth-priv` |
+| `--agent-url URL`, `--agent-key-file FILE` | off | An Agent page: a chat with an agent that Hermes runs, see [`agent/README.md`](agent/README.md) |
 | `--app-domain NAME` | off | Give each app a name, `<app id>.NAME`, in the machine's nginx, through `hearth-priv`, and open apps there (below) |
 
 A new install uses the compose file's `name` as the stack folder, the Compose

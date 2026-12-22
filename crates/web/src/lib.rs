@@ -3,12 +3,14 @@
 //! with it. Everything that moves is a weave spring (see `anim.rs`), so a
 //! value that changes mid-animation is followed, never restarted.
 
+mod agent;
 mod app;
 mod files;
 mod gate;
 mod home;
 mod jobs;
 mod palette;
+mod parts;
 mod settings;
 mod storage;
 mod store;
@@ -33,13 +35,12 @@ pub(crate) use anim::rise;
 use anim::{bar_spring, number_spring, Anim};
 use tiles::Tile;
 
-const EQ_BARS: usize = 14;
 const NET_SAMPLES: usize = 30;
 /// Events kept on the Activity page, and on the home page's short list.
 const SHOWN_EVENTS: usize = 30;
 const RECENT_EVENTS: usize = 4;
-const PAGES: [&str; 9] = [
-    "home", "apps", "app", "store", "storage", "activity", "files", "terminal", "settings",
+const PAGES: [&str; 10] = [
+    "home", "agent", "apps", "app", "store", "storage", "activity", "files", "terminal", "settings",
 ];
 /// CPU use above which the mascot looks busy.
 const BUSY_CPU: f32 = 70.0;
@@ -152,12 +153,10 @@ pub(crate) struct Ui {
     filter: String,
     pub(crate) tiles: Vec<Tile>,
     disks: Vec<DiskRow>,
-    cpu_history: VecDeque<f64>,
     net_history: VecDeque<f64>,
     mood: Mood,
     // Springs.
     cpu: u32,
-    eq: Vec<u32>,
     mem: u32,
     mem_bar: u32,
     sto: u32,
@@ -165,6 +164,11 @@ pub(crate) struct Ui {
     net: u32,
     temp: u32,
     mascot: Mascot,
+    wave: parts::Wave,
+    orb: parts::Orb,
+    pub(crate) agent: agent::State,
+    /// The person prefers no motion.
+    still: bool,
     toast: Toast,
     gate_nudge: u32,
     // Network sparkline.
@@ -186,27 +190,16 @@ impl Ui {
 
         // Numbers roll to their new value instead of jumping.
         let cpu_el = dom::id("cpu-num");
+        let mut dial = parts::dial(&dom::id("cpu-dial"));
         let cpu = anim.spring(0.0, "default", move |v| {
-            dom::text(&cpu_el, &format!("{:.0}", v.max(0.0)))
+            dom::text(&cpu_el, &format!("{:.0}", v.max(0.0)));
+            dial(v);
         });
-        let eq_box = dom::id("eq");
-        let eq = (0..EQ_BARS)
-            .map(|_| {
-                let bar = dom::el("span", "");
-                let _ = eq_box.append_child(&bar);
-                anim.spring(0.04, "expressive", move |v| {
-                    dom::style(
-                        &bar,
-                        "transform",
-                        &format!("scaleY({:.3})", v.clamp(0.02, 1.2)),
-                    )
-                })
-            })
-            .collect();
         let mem = number_spring(&mut anim, "mem-num");
-        let mem_bar = bar_spring(&mut anim, dom::id("mem-bar"));
+        let mem_bar = anim.spring(0.0, "default", parts::leds(&dom::id("mem-bar")));
         let sto = number_spring(&mut anim, "sto-num");
-        let sto_bar = bar_spring(&mut anim, dom::id("sto-bar"));
+        let (wave, fill) = parts::Wave::new(&dom::id("sto-bar"));
+        let sto_bar = anim.spring(0.0, "default", fill);
         let (net_el, net_unit) = (dom::id("net-num"), dom::id("net-unit"));
         let net = anim.spring(0.0, "default", move |megabits| {
             // Below 1 Mb/s the figure reads better in kb/s.
@@ -221,9 +214,11 @@ impl Ui {
             }
         });
         let temp_el = dom::id("temp-num");
+        let mut gauge = parts::gauge(&dom::id("temp-bar"));
         let temp = anim.spring(0.0, "default", move |v| {
             if v > 0.5 {
                 dom::text(&temp_el, &format!("{v:.0}"));
+                gauge(v);
             }
         });
 
@@ -263,11 +258,9 @@ impl Ui {
             filter: "All".into(),
             tiles: Vec::new(),
             disks: Vec::new(),
-            cpu_history: VecDeque::new(),
             net_history: VecDeque::new(),
             mood: Mood::Waking,
             cpu,
-            eq,
             mem,
             mem_bar,
             sto,
@@ -275,6 +268,10 @@ impl Ui {
             net,
             temp,
             mascot: Mascot::mount(&dom::id("mascot"), Mood::Waking.pose(false), reduced),
+            wave,
+            orb: parts::Orb::mount(&dom::id("orb")),
+            agent: agent::State::new(reduced),
+            still: reduced,
             toast,
             gate_nudge,
             spark,
@@ -293,11 +290,20 @@ impl Ui {
         }
         let charting = self.hist.live && self.draw_history(dt);
         // The mascot breathes and blinks for as long as it is on screen.
-        let mascot_showing = self.page == "home" && !dom::id("shell").hidden();
-        if mascot_showing {
+        let showing = !dom::id("shell").hidden();
+        let home_showing = showing && self.page == "home";
+        if home_showing {
             self.mascot.tick(dt);
+            self.wave.tick(dt, self.still);
+            if hearth_ui::jobs::running() {
+                self.orb.tick(dt, self.still);
+            }
         }
-        moving || self.spark_live || charting || mascot_showing
+        let agent_showing = showing && self.page == "agent";
+        if agent_showing {
+            self.agent.tick(dt, self.still);
+        }
+        moving || self.spark_live || charting || home_showing || agent_showing
     }
 
     /// Sets an element's markup, unless it already holds exactly that.
@@ -341,6 +347,7 @@ impl Ui {
                 self.notify_url = notify_url;
                 dom::id("nav-files").set_hidden(!caps.files);
                 dom::id("nav-terminal").set_hidden(!caps.terminal);
+                dom::id("nav-agent").set_hidden(!caps.agent);
                 self.adopt_jobs(jobs);
                 // A reconnect starts a fresh session on the server: whatever
                 // this page was following has to be asked for again.
@@ -409,25 +416,7 @@ impl Ui {
         }
 
         self.anim.to(self.cpu, s.cpu as f64);
-        if self.cpu_history.len() == EQ_BARS {
-            self.cpu_history.pop_front();
-        }
-        self.cpu_history.push_back(s.cpu as f64);
-        // Newest reading on the right; bars not yet filled stay flat. The
-        // bars show the shape of recent load, so they scale to its peak (the
-        // big number carries the absolute value). The 20% floor keeps an idle
-        // machine from looking busy.
-        let peak = self.cpu_history.iter().copied().fold(20.0, f64::max);
-        let empty = EQ_BARS - self.cpu_history.len();
-        for (i, id) in self.eq.iter().enumerate() {
-            let value = if i < empty {
-                0.0
-            } else {
-                self.cpu_history[i - empty]
-            };
-            self.anim
-                .to(*id, 0.04 + (value / peak).clamp(0.0, 1.0) * 0.96);
-        }
+        dom::set_html("cores", parts::cores(&s.core_load));
 
         let (mem_value, mem_unit) = fmt::scaled(s.mem_used, s.mem_total);
         self.anim.to(self.mem, mem_value);
@@ -469,10 +458,12 @@ impl Ui {
                 self.anim.to(self.temp, celsius as f64);
                 dom::text(&dom::id("temp-unit"), "°C");
                 dom::text(&dom::id("temp-foot"), "Hottest sensor");
+                dom::id("temp-bar").set_hidden(false);
             }
             None => {
                 dom::text(&dom::id("temp-num"), "–");
                 dom::text(&dom::id("temp-unit"), "");
+                dom::id("temp-bar").set_hidden(true);
                 dom::text(&dom::id("temp-foot"), "This machine reports no sensor.");
             }
         }
@@ -612,6 +603,7 @@ impl Ui {
         let allowed = match name {
             "files" => self.caps.files || !self.online,
             "terminal" => self.caps.terminal || !self.online,
+            "agent" => self.caps.agent || !self.online,
             _ => PAGES.contains(&name),
         };
         let (name, arg) = if allowed { (name, arg) } else { ("home", "") };
@@ -663,6 +655,7 @@ impl Ui {
     fn enter_page(&mut self) {
         match self.page.as_str() {
             "home" => self.refresh_history(true),
+            "agent" => self.open_agent(),
             "app" => self.open_app(),
             "store" => self.open_store(),
             "files" => self.open_files(),
@@ -977,6 +970,7 @@ impl Ui {
     pub(crate) fn settle_mascot(&mut self) {
         let pose = self.resting_pose();
         self.mascot.rest(pose);
+        dom::id("orb").set_hidden(!hearth_ui::jobs::running());
     }
 
     /// A poke: a moment of delight, then back to how things are.
@@ -1029,6 +1023,7 @@ fn wire_page() {
     sheet::wire();
     jobs::wire();
     home::wire();
+    agent::wire();
     app::wire();
     store::wire();
     files::wire();
@@ -1042,6 +1037,8 @@ fn wire_page() {
         gate::submit();
     });
     dom::listen_forever(&dom::id("logout"), "click", |_: web_sys::Event| {
+        // While there is still a login to stop the agent with.
+        with(|ui| ui.new_chat());
         gate::log_out()
     });
     dom::listen_forever(&dom::id("mascot"), "click", |_: web_sys::Event| {
@@ -1122,6 +1119,8 @@ fn wire_page() {
             with(|ui| {
                 ui.anim.set_reduced(reduced);
                 ui.mascot.set_still(reduced);
+                ui.agent.set_still(reduced);
+                ui.still = reduced;
             });
         });
     }

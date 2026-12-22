@@ -24,9 +24,9 @@ weaver-icons = { git = "https://github.com/maxmaster55/weaver-icons", default-fe
 [dependencies.web-sys]
 version = "0.3"
 features = [
-    "Clipboard", "CloseEvent", "CssStyleDeclaration", "Document", "DomRect", "DomTokenList", "Element",
-    "Event", "EventTarget", "File", "FileList", "Blob", "Headers", "HtmlCollection",
-    "HtmlDialogElement", "HtmlElement", "HtmlFormElement", "HtmlIFrameElement", "HtmlInputElement", "HtmlSelectElement",
+    "CanvasRenderingContext2d", "Clipboard", "CloseEvent", "CssStyleDeclaration", "Document", "DomRect", "DomTokenList", "Element",
+    "Event", "EventSource", "EventTarget", "File", "FileList", "Blob", "Headers", "HtmlCollection",
+    "HtmlCanvasElement", "HtmlDialogElement", "HtmlElement", "HtmlFormElement", "HtmlIFrameElement", "HtmlInputElement", "HtmlSelectElement",
     "HtmlTextAreaElement", "KeyboardEvent", "Location",
     "MediaQueryList", "MessageEvent", "MouseEvent", "Navigator", "Node", "NodeList", "PointerEvent",
     "Request", "RequestInit", "Response", "Storage", "Text", "WebSocket", "Window",

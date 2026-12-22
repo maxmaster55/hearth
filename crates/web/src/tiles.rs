@@ -281,7 +281,7 @@ pub(crate) fn mark(name: &str, icon: Option<&str>) -> String {
     let letters = dom::esc(&initials(name));
     match icon {
         Some(url) => format!(
-            r#"<img src="{}" alt="{letters}" loading="lazy" onerror="this.replaceWith(this.alt)">"#,
+            r#"<img src="{}" alt="{letters}" loading="lazy" onload="this.classList.add('shown')" onerror="this.replaceWith(this.alt)">"#,
             dom::esc(url)
         ),
         None => letters,

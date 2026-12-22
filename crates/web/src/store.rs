@@ -2,7 +2,7 @@
 
 use hearth_proto::{ClientMsg, Source, StoreApp};
 
-use crate::{dom, sheet, tiles, with, Ui};
+use crate::{dom, fmt, sheet, tiles, with, Ui};
 
 /// Why a compose file was asked for.
 #[derive(Clone, Copy, PartialEq)]
@@ -17,7 +17,40 @@ pub(crate) enum Purpose {
 pub(crate) struct State {
     apps: Vec<StoreApp>,
     sources: Vec<Source>,
+    /// The category chip in force; `All` for every category.
     filter: String,
+    /// The store pill in force; `All` for every store.
+    store: String,
+    /// What was typed into the search box.
+    query: String,
+}
+
+impl State {
+    /// Nothing filtered, nothing typed.
+    fn clear_filters(&mut self) {
+        self.filter = "All".into();
+        self.store = "All".into();
+        self.query.clear();
+    }
+
+    fn filtered(&self) -> bool {
+        !self.query.trim().is_empty() || self.filter != "All" || self.store != "All"
+    }
+}
+
+/// Whether `app` answers `query`, which is already lowercase.
+fn answers(app: &StoreApp, query: &str) -> bool {
+    let haystack = [
+        app.name.as_str(),
+        app.tagline.as_str(),
+        app.description.as_str(),
+        app.category.as_str(),
+        app.id.as_str(),
+    ]
+    .join(" ")
+        + " "
+        + &app.sources.join(" ");
+    haystack.to_lowercase().contains(query)
 }
 
 impl Ui {
@@ -69,6 +102,26 @@ impl Ui {
         self.html("store-sources", rows);
     }
 
+    /// Every store the page can filter by: the ones hearthd reports, then
+    /// any name an app says it came from.
+    fn store_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .store
+            .sources
+            .iter()
+            .filter(|s| s.apps > 0 || s.builtin)
+            .map(|s| s.name.clone())
+            .collect();
+        for app in &self.store.apps {
+            for name in &app.sources {
+                if !name.is_empty() && !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    }
+
     fn render_store(&mut self) {
         let mut categories: Vec<&str> = self
             .store
@@ -81,6 +134,8 @@ impl Ui {
         if !categories.contains(&self.store.filter.as_str()) {
             self.store.filter = "All".into();
         }
+
+        // Category chips, the current one swollen so the row reads as one control.
         let chip = |name: &str, on: bool| {
             format!(
                 r#"<button class="filter" data-filter="{0}" aria-pressed="{on}">{0}</button>"#,
@@ -100,21 +155,75 @@ impl Ui {
             },
         );
 
+        // Store pills, each with how many apps it offers.
+        let names = self.store_names();
+        // With one store there are no pills, and nothing to filter by.
+        if names.len() < 2 || !names.contains(&self.store.store) {
+            self.store.store = "All".into();
+        }
+        let pills = if names.len() > 1 {
+            let pill = |label: &str, value: &str, on: bool| {
+                format!(
+                    r#"<button class="filter pill" data-store="{0}" aria-pressed="{on}">{1}</button>"#,
+                    dom::esc(value),
+                    dom::esc(label)
+                )
+            };
+            let mut markup = pill("All stores", "All", self.store.store == "All");
+            for name in &names {
+                let count = self
+                    .store
+                    .apps
+                    .iter()
+                    .filter(|a| a.sources.iter().any(|s| s == name))
+                    .count();
+                markup.push_str(&pill(
+                    &format!("{name}  {count}"),
+                    name,
+                    self.store.store == *name,
+                ));
+            }
+            markup
+        } else {
+            String::new()
+        };
+        self.html("store-pills", pills);
+
+        // The apps that survive the search, the store pill and the category chip.
+        let query = self.store.query.trim().to_lowercase();
         let mut cards = String::new();
+        let mut shown = 0usize;
         for (index, app) in self.store.apps.iter().enumerate() {
             if self.store.filter != "All" && app.category != self.store.filter {
                 continue;
             }
-            // Recommended by its store, and which other stores offer it.
+            if self.store.store != "All" && !app.sources.iter().any(|s| s == &self.store.store) {
+                continue;
+            }
+            if !query.is_empty() && !answers(app, &query) {
+                continue;
+            }
+            shown += 1;
+
             let mut about = dom::esc(&app.tagline);
             if app.sources.len() > 1 {
                 about.push_str(&format!("<br>From {}", dom::esc(&app.sources.join(", "))));
             }
-            let state = if app.recommended {
-                format!("{}, recommended", app.category)
+            let recommended = if app.recommended {
+                r#"<span class="badge rec">Recommended</span>"#.to_owned()
             } else {
-                app.category.clone()
+                String::new()
             };
+            let from = app
+                .sources
+                .first()
+                .map(|s| {
+                    format!(
+                        r#"<span class="badge from">{}</span>"#,
+                        dom::esc(s)
+                    )
+                })
+                .unwrap_or_default();
             let installed = if app.installed {
                 format!(
                     r##"<a class="more" href="#app/{}">Installed</a>"##,
@@ -139,16 +248,46 @@ impl Ui {
                 )
             };
             cards.push_str(&format!(
-                r#"<article class="tile"><div class="tile-top"><span class="mini t{}" aria-hidden="true">{}</span><span class="state">{}</span></div><div><div class="tile-name">{}</div><p>{}</p></div>{action}</article>"#,
+                r#"<article class="tile"><div class="tile-top"><span class="mini t{}" aria-hidden="true">{}</span><span class="state">{}</span></div><div class="tile-body"><div class="tile-name">{}</div><p>{}</p></div><div class="tile-foot">{from}{recommended}</div>{action}</article>"#,
                 index % 4,
                 tiles::mark(&app.name, app.icon.as_deref()),
-                dom::esc(&state),
+                dom::esc(&app.category),
                 dom::esc(&app.name),
                 about,
             ));
         }
-        dom::id("store-empty").set_hidden(!self.store.apps.is_empty());
         self.html("store-grid", cards);
+
+        // What the search left, in words.
+        let total = self.store.apps.len();
+        let count = if total == 0 {
+            "No apps yet".to_owned()
+        } else if self.store.filtered() {
+            format!(
+                "Showing {shown} of {total} {}",
+                if total == 1 { "app" } else { "apps" }
+            )
+        } else {
+            format!(
+                "{} from {}",
+                fmt::plural(total, "app"),
+                fmt::plural(self.store_names().len().max(1), "store")
+            )
+        };
+        self.html("store-count", count);
+
+        let empty = total == 0 || shown == 0;
+        dom::id("store-empty").set_hidden(!empty);
+        if empty {
+            let text = if total == 0 {
+                "The catalog is empty. Point hearthd at a store with Add a store."
+            } else {
+                "No apps match that search."
+            };
+            self.html("store-empty-text", text.to_owned());
+            dom::id("store-empty-clear").set_hidden(total == 0);
+        }
+        dom::id("store-clear").set_hidden(self.store.query.is_empty());
     }
 
     /// A compose file arrived: open the editor for whatever asked for it.
@@ -236,6 +375,44 @@ fn ask_custom() {
     });
 }
 
+/// Typing in the box narrows the page as it goes: one `input` listener,
+/// no request to the server.
+fn on_search() {
+    let query = dom::input("store-search").value();
+    with(|ui| {
+        if ui.store.query == query {
+            return;
+        }
+        ui.store.query = query;
+        ui.render_store();
+    });
+}
+
+/// The store page is the only one that has a search box, so the shortcuts
+/// check that it is on screen before taking the key.
+fn store_page_shown() -> bool {
+    dom::doc()
+        .query_selector(r#".page[data-page="store"]:not([hidden])"#)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// True while the caret is somewhere a key is a character, not a command.
+fn caret_is_typing() -> bool {
+    let Some(active) = dom::doc().active_element() else {
+        return false;
+    };
+    let tag = active.tag_name().to_lowercase();
+    tag == "input"
+        || tag == "textarea"
+        || tag == "select"
+        || active
+            .get_attribute("contenteditable")
+            .map(|v| v != "false")
+            .unwrap_or(false)
+}
+
 pub(crate) fn wire() {
     dom::listen_forever(&dom::id("store-custom"), "click", |_: web_sys::Event| {
         ask_custom()
@@ -252,6 +429,39 @@ pub(crate) fn wire() {
     dom::listen_forever(&dom::id("store-refresh"), "click", |_: web_sys::Event| {
         with(|ui| ui.request(ClientMsg::RefreshSources));
     });
+
+    // Search: as you type, and the two keys people expect in a search box.
+    dom::listen_forever(&dom::id("store-search"), "input", |_: web_sys::Event| {
+        on_search()
+    });
+    dom::listen_forever(&dom::id("store-search"), "keydown", |e: web_sys::KeyboardEvent| {
+        if e.key() == "Escape" {
+            e.prevent_default();
+            dom::input("store-search").set_value("");
+            on_search();
+        }
+    });
+    let clear = |_: web_sys::Event| {
+        dom::input("store-search").set_value("");
+        on_search();
+        let _ = dom::id("store-search").focus();
+    };
+    dom::listen_forever(&dom::id("store-clear"), "click", clear);
+    dom::listen_forever(&dom::id("store-empty-clear"), "click", |_: web_sys::Event| {
+        with(|ui| {
+            ui.store.clear_filters();
+            dom::input("store-search").set_value("");
+            ui.render_store();
+        });
+    });
+    dom::listen_forever(&dom::window(), "keydown", |e: web_sys::KeyboardEvent| {
+        if e.key() == "/" && !caret_is_typing() && store_page_shown() {
+            e.prevent_default();
+            let _ = dom::id("store-search").focus();
+            let _ = dom::input("store-search").select();
+        }
+    });
+
     dom::listen_forever(&dom::id("store-sources"), "click", |e: web_sys::Event| {
         let Some(button) = dom::hit(&e, "[data-remove-source]") else {
             return;
@@ -286,6 +496,16 @@ pub(crate) fn wire() {
         {
             with(|ui| {
                 ui.store.filter = name;
+                ui.render_store();
+            });
+        }
+    });
+    dom::listen_forever(&dom::id("store-pills"), "click", |e: web_sys::Event| {
+        if let Some(name) =
+            dom::hit(&e, "[data-store]").and_then(|b| b.get_attribute("data-store"))
+        {
+            with(|ui| {
+                ui.store.store = name;
                 ui.render_store();
             });
         }

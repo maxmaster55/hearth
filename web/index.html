@@ -43,6 +43,7 @@
   <a class="nav" href="#store"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="store"></span></span>Store</a>
   <a class="nav" href="#storage"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="hard-drive"></span></span>Storage</a>
   <a class="nav" href="#activity"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="activity"></span></span>Activity</a>
+  <a class="nav" href="#agent" id="nav-agent" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="bot"></span></span>Agent</a>
   <a class="nav" href="#files" id="nav-files" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="folder"></span></span>Files</a>
   <a class="nav" href="#terminal" id="nav-terminal" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="square-terminal"></span></span>Terminal</a>
   <a class="nav" href="#settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
@@ -68,6 +69,7 @@
             <span class="chip solid"><span class="live" aria-hidden="true"></span><span id="host">Hearth</span></span>
             <span class="chip" id="uptime" hidden></span>
             <span class="chip" id="demo" hidden>Simulated apps</span>
+            <span class="orb" id="orb" role="img" aria-label="Working" hidden></span>
           </div>
           <h1 id="headline">Waking up…</h1>
           <p id="status">Connecting to the server.</p>
@@ -80,9 +82,9 @@
       </section>
 
       <section class="cpu" aria-label="CPU" data-enter>
-        <div class="card-head"><span>CPU</span><span id="cpu-meta"></span></div>
-        <div class="cpu-num"><span id="cpu-num">0</span><small>%</small></div>
-        <div class="eq" id="eq" aria-hidden="true"></div>
+        <div class="card-head"><span><span class="mod" aria-hidden="true">A1 · </span>CPU</span><span id="cpu-meta"></span></div>
+        <div class="dial" id="cpu-dial" aria-hidden="true"></div>
+        <div class="cpu-foot"><div class="cpu-num"><span id="cpu-num">0</span><small>%</small></div><div class="cores" id="cores" aria-hidden="true"></div></div>
       </section>
     </div>
 
@@ -92,23 +94,24 @@
 
     <section class="stats" aria-label="System">
       <div class="stat s1" data-enter>
-        <div class="stat-label">Memory</div>
+        <div class="stat-label"><span class="mod" aria-hidden="true">A2 · </span>Memory</div>
         <div class="stat-num"><span id="mem-num">0</span><small id="mem-of"></small></div>
-        <div class="meter"><div class="meter-fill" id="mem-bar"></div></div>
+        <div class="leds" id="mem-bar" aria-hidden="true"></div>
       </div>
       <a class="stat s2" href="#storage" data-enter>
-        <div class="stat-label">Storage</div>
+        <div class="stat-label"><span class="mod" aria-hidden="true">A3 · </span>Storage</div>
         <div class="stat-num"><span id="sto-num">0</span><small id="sto-of"></small></div>
-        <div class="meter"><div class="meter-fill" id="sto-bar"></div></div>
+        <div class="wave" id="sto-bar" aria-hidden="true"></div>
       </a>
       <div class="stat s3" data-enter>
-        <div class="stat-label">Network</div>
+        <div class="stat-label"><span class="mod" aria-hidden="true">A4 · </span>Network</div>
         <div class="stat-num"><span class="icon" data-icon="arrow-down" aria-hidden="true"></span><span id="net-num">0</span><small id="net-unit">Mb/s</small></div>
         <div class="net-foot"><span id="net-up"></span><span class="spark" id="spark" aria-hidden="true"></span></div>
       </div>
       <div class="stat s4" data-enter>
-        <div class="stat-label">Temperature</div>
+        <div class="stat-label"><span class="mod" aria-hidden="true">A5 · </span>Temperature</div>
         <div class="stat-num"><span id="temp-num">–</span><small id="temp-unit"></small></div>
+        <div class="gauge" id="temp-bar" aria-hidden="true" hidden></div>
         <div class="stat-foot" id="temp-foot"></div>
       </div>
     </section>
@@ -133,6 +136,29 @@
       <div class="panel-head"><h2>Recent activity</h2><a class="more" href="#activity">See all</a></div>
       <div class="events" id="events-recent"></div>
       <p class="empty" id="events-recent-empty">Nothing has happened yet. Starting or stopping an app shows up here.</p>
+    </section>
+  </div>
+
+  <div class="page" data-page="agent" hidden>
+    <section class="agent" aria-label="Agent">
+      <header class="agent-head">
+        <span class="agent-face" id="agent-face" aria-hidden="true"></span>
+        <div class="agent-title">
+          <h1>Agent</h1>
+          <p><span class="orb" id="agent-orb" aria-hidden="true" hidden></span><span id="agent-state" role="status">Ready when you are.</span></p>
+        </div>
+        <button class="more" id="agent-new" type="button">New chat</button>
+      </header>
+      <div class="agent-start" id="agent-start">
+        <p>Ask about this server. The agent can look around on its own. Before it changes anything, it shows you the exact command and waits for your yes.</p>
+        <div class="chipsets"><button class="filter" type="button">How is the server doing?</button><button class="filter" type="button">What is filling up the disks?</button><button class="filter" type="button">Any errors in the last day?</button></div>
+      </div>
+      <div class="agent-log" id="agent-log" role="log" aria-label="Conversation" tabindex="0"></div>
+      <form class="agent-form" id="agent-form">
+        <textarea id="agent-text" rows="2" maxlength="4000" placeholder="Ask about this server" aria-label="Message"></textarea>
+        <button class="primary small" id="agent-send" type="submit">Send</button>
+        <button class="more" id="agent-stop" type="button" hidden>Stop</button>
+      </form>
     </section>
   </div>
 
@@ -181,13 +207,29 @@
   </div>
 
   <div class="page" data-page="store" hidden>
-    <div class="apps-head" data-enter>
-      <h1>Store</h1>
-      <div class="filters" id="store-filters" role="group" aria-label="Filter the store"></div>
+    <div class="store-head" data-enter>
+      <div class="store-title">
+        <h1>Store</h1>
+        <p class="store-count" id="store-count" role="status" aria-live="polite"></p>
+      </div>
+      <div class="store-find" id="store-find" role="search">
+        <span class="icon" data-icon="search" aria-hidden="true"></span>
+        <input id="store-search" type="search" placeholder="Search apps, categories, stores" aria-label="Search the store" autocomplete="off" spellcheck="false">
+        <kbd class="store-kbd" id="store-kbd" aria-hidden="true">/</kbd>
+        <button class="store-clear" id="store-clear" type="button" aria-label="Clear the search" hidden>
+          <span class="icon" data-icon="x" aria-hidden="true"></span>
+        </button>
+      </div>
       <button class="more" id="store-custom" type="button">Custom install</button>
     </div>
-    <div class="grid store" id="store-grid"></div>
-    <p class="empty" id="store-empty" hidden>The catalog is empty. Point hearthd at one with --catalog.</p>
+    <div class="store-pills" id="store-pills" role="group" aria-label="Filter by store"></div>
+    <div class="filters" id="store-filters" role="group" aria-label="Filter the store by category"></div>
+    <div class="grid store" id="store-grid"><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span></div>
+    <div class="store-empty" id="store-empty" hidden>
+      <span class="icon" data-icon="search" aria-hidden="true"></span>
+      <p id="store-empty-text">No apps match that search.</p>
+      <button class="more" id="store-empty-clear" type="button">Clear filters</button>
+    </div>
     <section class="panel" aria-label="Stores" data-enter>
       <div class="panel-head"><h2>Stores</h2><span><button class="more" id="store-refresh" type="button">Refresh</button><button class="more" id="store-add" type="button">Add a store</button></span></div>
       <div class="sources" id="store-sources"></div>

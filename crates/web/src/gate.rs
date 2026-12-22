@@ -21,6 +21,11 @@ pub(crate) fn init() {
         appear: |form| with(|ui| crate::rise(&mut ui.anim, form, 0.0)),
         nudge: || with(|ui| ui.nudge_gate()),
         say: |text| with(|ui| ui.say(text, None)),
-        leave: || with(|ui| ui.close_socket()),
+        leave: || {
+            with(|ui| {
+                ui.close_socket();
+                ui.new_chat();
+            })
+        },
     });
 }

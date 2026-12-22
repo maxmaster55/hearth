@@ -109,6 +109,7 @@ pub async fn sample_loop(shared: Arc<Shared>) {
             s.uptime_secs = System::uptime();
             s.cpu = cpu;
             s.cores = sys.cpus().len() as u32;
+            s.core_load = sys.cpus().iter().map(|c| c.cpu_usage().round()).collect();
             s.temp_c = temp;
             s.mem_used = mem_used;
             s.mem_total = mem_total;

@@ -95,6 +95,52 @@ PROBE = r"""
       await send("done", {});
       return;
     }
+    // Started with an agent, played by scripts/fake-hermes.py.
+    if (MODE === "agent") {
+      await rep("an agent adds its page to the rail", !$("#nav-agent").hidden);
+      location.hash = "#agent";
+      await wait(700);
+      const state = () => $("#agent-state").textContent;
+      const say = (text) => { $("#agent-text").value = text; $("#agent-form").requestSubmit(); };
+      const soon = async (test) => { for (let i = 0; i < 60 && !test(); i++) await wait(100); return test(); };
+      const idle = () => soon(() => state() === "Ready when you are." && $("#agent-stop").hidden);
+      await rep("the mascot sits on the agent page", $("#agent-face canvas").width > 50);
+      $("#agent-start button").click();
+      await soon(() => $$(".agent-reply").length === 1);
+      await idle();
+      await rep("a question is answered after a look around", /^Up 3 days\./.test($(".agent-reply").textContent) && $$(".agent-tool").length === 1 && $(".agent-tool code").textContent === "uptime", $("#agent-log").textContent);
+      await rep("what the agent says is text, never markup", !$(".agent-log img") && !window.pwned && /<img/.test($(".agent-reply").textContent));
+      say("please restart jellyfin");
+      await soon(() => $(".agent-ask"));
+      await rep("a change asks first, with the reason and the exact command", $(".agent-ask pre").textContent === "docker restart jellyfin" && /stopped answering/.test($(".agent-ask p").textContent) && state() === "Waiting for your answer.", $(".agent-ask").textContent);
+      $('[data-answer="deny"]').click();
+      await soon(() => $$(".agent-reply").length === 2);
+      await rep("a no leaves it alone and takes the buttons away", /left it alone/.test($$(".agent-reply")[1].textContent) && !$("[data-answer]") && /Not allowed/.test($(".agent-ask").textContent));
+      await idle();
+      say("slow job");
+      await soon(() => /Running/.test(state()));
+      await rep("the orb turns while it works", !$("#agent-orb").hidden && $("#agent-orb canvas").width > 10 && $("#agent-send").hidden);
+      $("#agent-stop").click();
+      await idle();
+      await rep("Stop stops it", /Stopped\./.test($("#agent-log").textContent) && !$("#agent-send").hidden, state());
+      $("#agent-new").click();
+      await rep("a new chat starts empty", !$("#agent-log").children.length && !$("#agent-start").hidden);
+      say("restart jellyfin again");
+      await soon(() => $(".agent-ask"));
+      $('[data-answer="once"]').click();
+      await soon(() => /is back/.test($("#agent-log").textContent));
+      await rep("a yes runs it", /is back/.test($("#agent-log").textContent) && /Allowed once/.test($(".agent-ask").textContent));
+      await idle();
+      say("restart jellyfin once more");
+      await soon(() => $("[data-answer]"));
+      await wait(300);
+      const [yes, no] = $$("[data-answer]").map((b) => b.getBoundingClientRect());
+      await rep("both answers are on screen, the same height", yes.bottom <= innerHeight && yes.top >= 0 && Math.abs(yes.height - no.height) < 1 && yes.height >= 40, `${yes.top}-${yes.bottom} of ${innerHeight}, ${yes.height}/${no.height}`);
+      await rep("no errors on the agent page", errors.length === 0, errors.join("; "));
+      await wait(900);
+      await send("done", {});
+      return;
+    }
     // The night theme, for the dark screenshots.
     if (MODE === "night") { $('.theme[data-theme="th-night"]').click(); await wait(1200); }
     const STILL = { apps: "#apps", app: "#app/immich", store: "#store", files: "#files", terminal: "#terminal", settings: "#settings" };
@@ -108,12 +154,12 @@ PROBE = r"""
     await rep("headline tells the story", /napping|humming/.test($("#headline").textContent), $("#headline").textContent);
     const hidden = $$("[data-enter]").filter((e) => visible(e) && Number(getComputedStyle(e).opacity) < 0.99);
     await rep("entrance has finished and everything is visible", hidden.length === 0, `${hidden.length} still faded`);
-    await rep("live numbers are filled in", parseFloat($("#mem-num").textContent) > 0 && $("#host").textContent.length > 0 && $$("#eq span").length === 14, `mem ${$("#mem-num").textContent} host ${$("#host").textContent}`);
+    await rep("live numbers are filled in", parseFloat($("#mem-num").textContent) > 0 && $("#host").textContent.length > 0 && $$("#mem-bar i.on").length > 0 && $$("#cpu-dial .on").length > 0 && $$("#cores rect").length >= 10 && /^M2\.0/.test($("#sto-bar path").getAttribute("d")), `mem ${$("#mem-num").textContent} host ${$("#host").textContent}`);
     await rep("icons are drawn", $$("[data-icon] svg").length >= 11, $$("[data-icon] svg").length);
     const canvas = $("#mascot canvas");
     const cover = canvas ? mascotCover() : 0;
     await rep("the mascot is painted: a body that fills much of its canvas", canvas && cover > 0.25 && cover < 0.9, cover.toFixed(2));
-    await rep("in the theme's colour", canvas && mascotColour() === "0,104,121", canvas && mascotColour());
+    await rep("in the theme's colour", canvas && mascotColour() === "255,90,31", canvas && mascotColour());
     const sharp = canvas && canvas.width === Math.min(320, Math.round(canvas.getBoundingClientRect().width * devicePixelRatio));
     await rep("its canvas matches its drawn size", sharp && canvas.clientWidth === 190, canvas && `${canvas.width}px for ${canvas.clientWidth} CSS px`);
     await rep("it is a labelled button", $("#mascot").tagName === "BUTTON" && $("#mascot").getAttribute("aria-label") === "Poke the mascot");
@@ -201,7 +247,7 @@ PROBE = r"""
     await wait(700);
     await rep("poking the mascot changes its face", mascotPrint() !== calm);
     await wait(2200);
-    await rep("and after it the mascot is still drawn in the theme's colour", mascotColour() === "0,104,121" && mascotCover() > 0.25, mascotColour());
+    await rep("and after it the mascot is still drawn in the theme's colour", mascotColour() === "255,90,31" && mascotCover() > 0.25, mascotColour());
 
     // Theme.
     $('.theme[data-theme="th-grape"]').click();
@@ -267,6 +313,14 @@ PROBE = r"""
     $$("#store-filters .filter").find((c) => c.textContent === "Tools").click();
     await wait(200);
     await rep("the store filters by category", $$("#store-grid .tile").length === 2, $$("#store-grid .tile").map((t) => $(".tile-name", t).textContent).join(","));
+    $('[data-filter="All"]', $("#store-filters")).click();
+    const search = (text) => { $("#store-search").value = text; $("#store-search").dispatchEvent(new Event("input")); };
+    search("photo zzz");
+    await wait(100);
+    await rep("a search with no match says so", !$("#store-empty").hidden && $$("#store-grid .tile").length === 0 && /No apps match/.test($("#store-empty").textContent));
+    search("uptime");
+    await wait(100);
+    await rep("the store narrows as you type", $$("#store-grid .tile").length === 1 && $("#store-empty").getClientRects().length === 0 && /Showing 1 of/.test($("#store-count").textContent), $("#store-count").textContent);
     $('[data-install="uptimekuma"]').click();
     await until(() => $("#sheet").open);
     await rep("installing first shows the compose file", $("#sheet").open && /louislam\/uptime-kuma/.test($("#sheet-compose").value) && $("#sheet-title").textContent === "Install Uptime Kuma", $("#sheet-title").textContent);
@@ -496,6 +550,14 @@ def run(mode, size, args, report_port, out):
             f.write("hello from the shared folder\n")
         # App names ask a helper that is not there, which only adds an event.
         names = ["--app-domain", "box.test"] if mode == "names" else []
+        hermes = None
+        if mode == "agent":
+            hermes_port, key = free_port(), os.path.join(tmp, "agent.key")
+            with open(key, "w") as f:
+                f.write("test-key\n")
+            hermes = subprocess.Popen([sys.executable, os.path.join(ROOT, "scripts", "fake-hermes.py"),
+                                       str(hermes_port), "test-key"], stdout=subprocess.DEVNULL)
+            names += ["--agent-url", f"http://127.0.0.1:{hermes_port}", "--agent-key-file", key]
         server = subprocess.Popen(
             [args.hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", web,
              "--data", os.path.join(tmp, "data"), "--catalog", os.path.join(ROOT, "catalog"),
@@ -517,6 +579,9 @@ def run(mode, size, args, report_port, out):
         finally:
             server.terminate()
             server.wait()
+            if hermes:
+                hermes.terminate()
+                hermes.wait()
 
 
 def main():
@@ -525,7 +590,7 @@ def main():
     parser.add_argument("--hearthd", default=os.path.join(target, "debug", "hearthd"))
     parser.add_argument("--firefox", default=shutil.which("firefox") or "firefox")
     parser.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "hearth-check"))
-    parser.add_argument("--only", help="run just this mode: probe, still, night, history, apps, app, store, files, terminal, settings, gate or names")
+    parser.add_argument("--only", help="run just this mode: probe, still, night, history, apps, app, store, files, terminal, settings, gate, names or agent")
     args = parser.parse_args()
     if not os.path.exists(args.hearthd):
         sys.exit(f"check-web: {args.hearthd} is missing; run cargo build -p hearthd, or pass --hearthd")
@@ -552,6 +617,8 @@ def main():
         ("settings", (1360, 1300)),
         ("gate", (1360, 900)),
         ("names", (1360, 1100)),
+        ("agent", (1360, 1000)),
+        ("agent", (400, 900)),
     ]
     shots = [run(mode, size, args, report_port, args.out) for mode, size in plan if args.only in (None, mode)]
     failed = 0

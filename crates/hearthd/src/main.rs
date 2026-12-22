@@ -5,6 +5,7 @@
 
 mod accounts;
 mod adopt;
+mod agent;
 mod alerts;
 mod appnames;
 mod apps;
@@ -86,6 +87,8 @@ pub struct Config {
     /// `--app-domain`: each app is named `<id>.<domain>` in nginx, through
     /// hearth-priv.
     pub app_domain: Option<String>,
+    /// The line to Hermes, when the Agent page is on.
+    pub agent: Option<Arc<agent::Link>>,
     /// User and group that own the data folder; apps are told to run as them.
     pub owner: (u32, u32),
 }
@@ -428,6 +431,8 @@ struct Args {
     power: bool,
     mount: bool,
     app_domain: Option<String>,
+    agent_url: Option<String>,
+    agent_key_file: Option<PathBuf>,
     import_casaos: Option<PathBuf>,
     casaos_conf: PathBuf,
     apply: bool,
@@ -475,6 +480,11 @@ Off unless asked for, because each is as powerful as a root shell:
                     nginx, through hearth-priv, and open apps there;
                     helper.conf must say allow_proxy = true and
                     app_domain = NAME as well
+  --agent-url URL   an Agent page that talks to Hermes at URL, a profile's
+                    API address; plain http only on this machine
+  --agent-key-file FILE
+                    the key for that address, on one line; needed with
+                    --agent-url
 
   -V, --version     print the version and exit";
 
@@ -495,6 +505,8 @@ fn parse_args() -> Result<Args, String> {
         power: false,
         mount: false,
         app_domain: None,
+        agent_url: None,
+        agent_key_file: None,
         import_casaos: None,
         casaos_conf: PathBuf::from("/etc/casaos/app-management.conf"),
         apply: false,
@@ -534,6 +546,8 @@ fn parse_args() -> Result<Args, String> {
                 }
                 args.app_domain = Some(name);
             }
+            "--agent-url" => args.agent_url = Some(value("an address")?),
+            "--agent-key-file" => args.agent_key_file = Some(value("a file")?.into()),
             "-V" | "--version" => {
                 println!("hearthd {}", update::current());
                 std::process::exit(0);
@@ -568,6 +582,14 @@ async fn main() {
         Db::open(&args.data.join("hearth.db"), db::MIGRATIONS)
             .unwrap_or_else(|message| die(message)),
     );
+
+    let agent = match (&args.agent_url, &args.agent_key_file) {
+        (Some(url), Some(file)) => Some(Arc::new(
+            agent::Link::open(url, file).unwrap_or_else(|message| die(message)),
+        )),
+        (None, None) => None,
+        _ => die("--agent-url and --agent-key-file go together"),
+    };
 
     // Demo mode keeps its own stacks and a simulated Docker, so trying
     // Hearth out never touches real containers.
@@ -726,7 +748,9 @@ async fn main() {
                 files: files.is_some(),
                 power: args.power,
                 mount: args.mount,
+                agent: agent.is_some(),
             },
+            agent,
             files,
             app_domain: args.app_domain.clone(),
             owner,
@@ -784,6 +808,16 @@ async fn main() {
         )
         .route("/s/{token}", any(files::open_share))
         .route("/api/cloud/{provider}/callback", get(cloud::callback))
+        .route(
+            "/api/agent/runs",
+            post(agent::start).layer(DefaultBodyLimit::max(SMALL_BODY)),
+        )
+        .route("/api/agent/runs/{run}/events", get(agent::events))
+        .route(
+            "/api/agent/runs/{run}/approval",
+            post(agent::answer).layer(DefaultBodyLimit::max(SMALL_BODY)),
+        )
+        .route("/api/agent/runs/{run}/stop", post(agent::stop))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .fallback_service(ServeDir::new(&args.web))
         .with_state(shared.clone())

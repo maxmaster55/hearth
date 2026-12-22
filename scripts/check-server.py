@@ -884,6 +884,76 @@ def privileged_helper(hearthd):
             log.close()
 
 
+def agent_relay(hearthd):
+    """The Agent page's four requests, against scripts/fake-hermes.py: who may
+    make them, what is passed on, and that the key stays in hearthd."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hermes_port, port = free_port(), free_port()
+        key = os.path.join(tmp, "agent.key")
+        with open(key, "w") as f:
+            f.write("relay-secret\n")
+        flags = ["--agent-url", f"http://127.0.0.1:{hermes_port}", "--agent-key-file", key]
+        half = subprocess.run([hearthd, "--demo", "--bind", f"127.0.0.1:{port}"] + flags[:2],
+                              capture_output=True, text=True, timeout=10)
+        check("an agent address without a key does not start", half.returncode != 0 and "go together" in half.stderr, half.stderr)
+        far = subprocess.run([hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--agent-url", "http://10.0.0.1:1", "--agent-key-file", key],
+                             capture_output=True, text=True, timeout=10)
+        check("the key is not sent over plain http to another machine", far.returncode != 0 and "https" in far.stderr, far.stderr)
+        answers = open(os.path.join(tmp, "answers"), "w+")
+        hermes = subprocess.Popen([sys.executable, os.path.join(ROOT, "scripts", "fake-hermes.py"), str(hermes_port), "relay-secret"], stdout=answers)
+        server = subprocess.Popen([hearthd, "--demo", "--bind", f"127.0.0.1:{port}", "--web", os.path.join(ROOT, "web"),
+                                   "--data", os.path.join(tmp, "data")] + flags, stderr=subprocess.DEVNULL)
+        try:
+            listening(port)
+            listening(hermes_port)
+            session = "hearth-" + "a" * 32
+            message = {"text": "restart jellyfin", "session": session}
+            status, _, _ = request(port, "POST", "/api/agent/runs", message)
+            check("the agent needs a login", status == 401, status)
+            _, _, cookie = request(port, "POST", "/api/setup", {"password": PASSWORD})
+            cookie = cookie.split(";")[0]
+            status, _, _ = request(port, "POST", "/api/agent/runs", message, cookie=cookie, headers={"Origin": "http://evil.example"})
+            check("another site cannot talk to the agent", status == 403, status)
+            status, _, _ = request(port, "POST", "/api/agent/runs", dict(message, session="../default"), cookie=cookie)
+            check("a made-up conversation is refused", status == 400, status)
+            status, body, _ = request(port, "POST", "/api/agent/runs", message, cookie=cookie)
+            run = body["run"]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", f"/api/agent/runs/{run}/events", headers={"Cookie": cookie})
+            stream = conn.getresponse()
+            seen, question = [], None
+            while not question:
+                line = stream.readline().decode()
+                if line.startswith("data:"):
+                    seen.append(json.loads(line[5:]))
+                    question = seen[-1] if seen[-1]["event"] == "approval.request" else None
+            check("events arrive as they happen", stream.getheader("Content-Type") == "text/event-stream", seen)
+            path, good = f"/api/agent/runs/{run}/approval", {"request": question["prompt_id"], "generation": 7}
+            status, _, _ = request(port, "POST", path, dict(good, choice="always"), cookie=cookie)
+            check("a standing yes is refused", status in (400, 422), status)
+            status, _, _ = request(port, "POST", path, dict(good, choice="once", request="another"), cookie=cookie)
+            check("an answer to another question is refused", status == 409, status)
+            status, _, _ = request(port, "POST", path, dict(good, choice="once"))
+            check("an answer needs a login", status == 401, status)
+            status, _, _ = request(port, "POST", path, dict(good, choice="once"), cookie=cookie)
+            rest = stream.read().decode()
+            answers.seek(0)
+            check("a yes reaches the agent once", status == 200 and answers.read() == "answer once\n" and "is back" in rest, rest)
+            check("the key never reaches the browser", "relay-secret" not in rest + json.dumps(seen))
+            for bad in ("run_1", "..%2f..%2fhealth", "run_" + "A" * 32):
+                status, _, _ = request(port, "POST", f"/api/agent/runs/{bad}/stop", {}, cookie=cookie)
+                check(f"a run called {bad[:8]} is not asked for", status == 404, status)
+            hermes.terminate()
+            hermes.wait()
+            status, body, _ = request(port, "POST", "/api/agent/runs", message, cookie=cookie)
+            check("Hermes being down is said plainly", status == 502 and "not answering" in body["error"], (status, body))
+        finally:
+            server.terminate()
+            server.wait()
+            hermes.kill()
+            answers.close()
+
+
 def app_names(hearthd):
     """With --app-domain, hearthd asks the helper for one name per app with
     a port: once at start, again when an app is installed or removed, and
@@ -1879,6 +1949,7 @@ def main():
     custom_install(args.hearthd)
     store_updates(args.hearthd)
     privileged_helper(args.hearthd)
+    agent_relay(args.hearthd)
     app_names(args.hearthd)
     disks(args.hearthd)
     pool(args.hearthd)
@@ -1935,7 +2006,7 @@ def run(port, tmp, files):
 
     hello = ws.of("hello")
     check("hello describes the server", hello and hello["demo"] and hello["version"] == 12
-          and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False}, hello and hello["caps"])
+          and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False, "agent": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------
     apps = ws.apps(lambda a: len(a) == 8 and a["immich"]["mem"] > 0, 20)

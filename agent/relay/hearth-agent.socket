@@ -1,0 +1,11 @@
+# A private way from hearthd to the Hermes API inside its container.
+[Unit]
+Description=Hearth agent relay to Hermes
+
+[Socket]
+ListenStream=127.0.0.1:8651
+Accept=yes
+MaxConnections=32
+
+[Install]
+WantedBy=sockets.target

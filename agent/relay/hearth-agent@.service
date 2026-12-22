@@ -1,0 +1,9 @@
+[Unit]
+Description=Hearth agent relay connection
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/bin/sh -c 'exec docker exec -i hermes python3 -I -c "$(cat /usr/local/share/hearth/agent/relay.py)" 8642'
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

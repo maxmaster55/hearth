@@ -1,0 +1,72 @@
+# Hermes profile for the Hearth agent. It has one tool, server_run, from the
+# hearth-server plugin. Everything else is off, twice: not in the platform's
+# list, and disabled by name. Pick the model your Hermes has.
+model:
+  default: gemini-4-neon-medium
+  provider: antigravity-oauth-pool
+fallback_providers:
+  - provider: antigravity-oauth-pool
+    model: gemini-4-hydrogen-medium
+  - provider: antigravity-oauth-pool
+    model: claude-sonnet-5-5-medium
+plugins:
+  enabled:
+    - antigravity-oauth
+    - antigravity-oauth-pool
+    - hearth-server
+  disabled:
+    - google
+    - hermes-mobile-app-connector
+    - qqbot
+    - weixin
+toolsets:
+  - hearth_server
+platform_toolsets:
+  api_server:
+    - hearth_server
+  cli:
+    - hearth_server
+  gui:
+    - hearth_server
+agent:
+  max_turns: 30
+  environment_probe: false
+  disabled_toolsets:
+    - browser
+    - clarify
+    - code_execution
+    - computer_use
+    - connections
+    - cronjob
+    - delegation
+    - desktop_ui
+    - file
+    - image_gen
+    - kanban
+    - memory
+    - messaging
+    - session_search
+    - skills
+    - stt
+    - terminal
+    - todo
+    - tts
+    - video
+    - video_gen
+    - vision
+    - web
+    - x_search
+mcp_servers: {}
+tools:
+  tool_search:
+    enabled: false
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+# A person answers every change. The tool refuses anything these settings
+# would wave through on their own.
+approvals:
+  mode: manual
+  cron_mode: deny
+  single_query_mode: deny
+  unattended_mode: deny
