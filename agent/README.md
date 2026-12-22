@@ -23,6 +23,7 @@ Logs it reads go to the model provider the profile names.
 ## Setting it up
 
 1. On the server: `useradd --system --no-create-home --shell /usr/sbin/nologin hearth-agent`.
+   Copy `relay/hearth-agent.conf` to `/etc/dbus-1/system.d/` and reload `dbus`.
    Hermes needs an ssh host called `server` that can use `sudo` there.
 2. In Hermes: `hermes profile create hearth-agent --no-skills --no-credentials`.
    Copy `profile/config.yaml` and `profile/SOUL.md` into the profile, and

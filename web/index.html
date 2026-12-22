@@ -207,13 +207,29 @@
   </div>
 
   <div class="page" data-page="store" hidden>
-    <div class="apps-head" data-enter>
-      <h1>Store</h1>
-      <div class="filters" id="store-filters" role="group" aria-label="Filter the store"></div>
+    <div class="store-head" data-enter>
+      <div class="store-title">
+        <h1>Store</h1>
+        <p class="store-count" id="store-count" role="status" aria-live="polite"></p>
+      </div>
+      <div class="store-find" id="store-find" role="search">
+        <span class="icon" data-icon="search" aria-hidden="true"></span>
+        <input id="store-search" type="search" placeholder="Search apps, categories, stores" aria-label="Search the store" autocomplete="off" spellcheck="false">
+        <kbd class="store-kbd" id="store-kbd" aria-hidden="true">/</kbd>
+        <button class="store-clear" id="store-clear" type="button" aria-label="Clear the search" hidden>
+          <span class="icon" data-icon="x" aria-hidden="true"></span>
+        </button>
+      </div>
       <button class="more" id="store-custom" type="button">Custom install</button>
     </div>
+    <div class="store-pills" id="store-pills" role="group" aria-label="Filter by store"></div>
+    <div class="filters" id="store-filters" role="group" aria-label="Filter the store by category"></div>
     <div class="grid store" id="store-grid"><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span></div>
-    <p class="empty" id="store-empty" hidden>The catalog is empty. Point hearthd at one with --catalog.</p>
+    <div class="store-empty" id="store-empty" hidden>
+      <span class="icon" data-icon="search" aria-hidden="true"></span>
+      <p id="store-empty-text">No apps match that search.</p>
+      <button class="more" id="store-empty-clear" type="button">Clear filters</button>
+    </div>
     <section class="panel" aria-label="Stores" data-enter>
       <div class="panel-head"><h2>Stores</h2><span><button class="more" id="store-refresh" type="button">Refresh</button><button class="more" id="store-add" type="button">Add a store</button></span></div>
       <div class="sources" id="store-sources"></div>

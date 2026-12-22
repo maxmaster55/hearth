@@ -313,6 +313,14 @@ PROBE = r"""
     $$("#store-filters .filter").find((c) => c.textContent === "Tools").click();
     await wait(200);
     await rep("the store filters by category", $$("#store-grid .tile").length === 2, $$("#store-grid .tile").map((t) => $(".tile-name", t).textContent).join(","));
+    $('[data-filter="All"]', $("#store-filters")).click();
+    const search = (text) => { $("#store-search").value = text; $("#store-search").dispatchEvent(new Event("input")); };
+    search("photo zzz");
+    await wait(100);
+    await rep("a search with no match says so", !$("#store-empty").hidden && $$("#store-grid .tile").length === 0 && /No apps match/.test($("#store-empty").textContent));
+    search("uptime");
+    await wait(100);
+    await rep("the store narrows as you type", $$("#store-grid .tile").length === 1 && $("#store-empty").getClientRects().length === 0 && /Showing 1 of/.test($("#store-count").textContent), $("#store-count").textContent);
     $('[data-install="uptimekuma"]').click();
     await until(() => $("#sheet").open);
     await rep("installing first shows the compose file", $("#sheet").open && /louislam\/uptime-kuma/.test($("#sheet-compose").value) && $("#sheet-title").textContent === "Install Uptime Kuma", $("#sheet-title").textContent);
