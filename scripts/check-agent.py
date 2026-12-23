@@ -76,6 +76,8 @@ reply = run(dict(change, command="echo hunter2"))
 check("a command that would be shown differently is not asked about", not ran and not asked and "secret" in reply["error"])
 check("a hidden character in the reason is refused", "error" in run(dict(change, reason="ok\x1b[8m")) and not ran and not asked)
 check("a gap that pushes the rest out of view is refused", "error" in run(dict(change, command="true" + "\n" * 40 + "reboot")) and not asked)
+for blank in tool.BLANK:
+    check(f"a letter drawn as nothing is refused: U+{ord(blank):04X}", "error" in run(dict(change, command=f"true {blank}; reboot")) and not ran and not asked)
 check("an invisible character is refused", "error" in run({"command": "ls \u202e/"}) and not ran)
 for command in ("docker ps; id", "docker inspect x", "docker exec x id", "docker logs -tf x", "docker logs --follow x",
                 "docker ps $(id)", "docker ps | sh", "docker -H tcp://x ps", "docker ps\nid", "docker",
