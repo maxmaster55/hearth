@@ -38,18 +38,22 @@ fn folder_name(device: &BlockDev) -> String {
 }
 
 /// One line about a device: its file system, size and where it is mounted.
-fn device_row(device: &BlockDev, pool: &[String]) -> String {
+/// `whole` is a disk without partitions, whose name and size are already
+/// the heading above the line.
+fn device_row(device: &BlockDev, pool: &[String], whole: bool) -> String {
     let name = if device.label.is_empty() {
         device.path.clone()
     } else {
         format!("{} ({})", device.label, device.path)
     };
-    let mut about = vec![if device.fstype.is_empty() {
-        "no file system".to_owned()
-    } else {
-        device.fstype.clone()
+    let mut about = vec![match (device.fstype.is_empty(), device.mounts.is_empty()) {
+        (false, _) => device.fstype.clone(),
+        (true, true) => "no file system".to_owned(),
+        (true, false) => "unknown file system".to_owned(),
     }];
-    about.push(fmt::size(device.size));
+    if !whole {
+        about.push(fmt::size(device.size));
+    }
     let mut buttons = String::new();
     for point in &device.mounts {
         about.push(format!("mounted at {}", point.path));
@@ -80,9 +84,13 @@ fn device_row(device: &BlockDev, pool: &[String]) -> String {
             dom::esc(&folder_name(device))
         ));
     }
+    let heading = if whole {
+        String::new()
+    } else {
+        format!(r#"<div class="device-name">{}</div>"#, dom::esc(&name))
+    };
     format!(
-        r#"<div class="source"><div><div class="device-name">{}</div><p>{}</p></div><span class="device-actions">{buttons}</span></div>"#,
-        dom::esc(&name),
+        r#"<div class="source"><div>{heading}<p>{}</p></div><span class="device-actions">{buttons}</span></div>"#,
         dom::esc(&about.join(" · ")),
     )
 }
@@ -156,14 +164,14 @@ impl Ui {
             // The disk itself, when it holds a file system rather than
             // partitions, then everything on it.
             if !disk.fstype.is_empty() || !disk.mounts.is_empty() {
-                rows.push_str(&device_row(disk, &storage.pool));
+                rows.push_str(&device_row(disk, &storage.pool, true));
             }
             for part in storage
                 .devices
                 .iter()
                 .filter(|d| on_disk(&storage, d, &disk.path))
             {
-                rows.push_str(&device_row(part, &storage.pool));
+                rows.push_str(&device_row(part, &storage.pool, false));
             }
             rows.push_str("</div>");
         }

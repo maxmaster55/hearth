@@ -9,7 +9,7 @@ use hearth_ui::anim::{bar_spring, number_spring, Anim};
 use hearth_ui::{chart, dom, fmt};
 use weaver_charts::{AnimatedChart, Chart};
 
-use crate::devices::{blob, icon_for};
+use crate::devices::{blob_of, icon_for};
 use crate::App;
 
 const EQ_BARS: usize = 14;
@@ -92,7 +92,7 @@ pub(crate) struct History {
     points: Vec<HistoryPoint>,
     chart: Option<AnimatedChart>,
     /// What the chart was built for; a change means building it again.
-    built_for: (String, Range, usize),
+    built_for: (String, Range, usize, i32),
     pub(crate) live: bool,
     asked_at: f64,
 }
@@ -104,7 +104,7 @@ impl Default for History {
             range: Range::Hour,
             points: Vec::new(),
             chart: None,
-            built_for: (String::new(), Range::Hour, 0),
+            built_for: (String::new(), Range::Hour, 0, 0),
             live: false,
             asked_at: 0.0,
         }
@@ -227,7 +227,7 @@ impl App {
         self.anim.to(self.view.block_bar, share);
         dom::text(
             &dom::id("block-of"),
-            &format!("% of {} lookups", snap.dns.queries),
+            &format!("% of {} lookups", fmt::count(snap.dns.queries)),
         );
         match internet.latency_ms {
             Some(ms) => {
@@ -303,12 +303,11 @@ impl App {
         let rows: String = busy
             .iter()
             .take(TALKERS)
-            .enumerate()
-            .map(|(index, device)| {
+            .map(|device| {
                 format!(
                     r##"<a class="item" href="#device/{mac}"><span class="{blob}">{icon}</span><span class="grow"><b>{name}</b><span class="sub">{sub}</span></span><span class="bar" aria-hidden="true"><i style="transform:scaleX({width:.3})"></i></span><span class="rate">{rate}</span></a>"##,
                     mac = dom::esc(&device.mac),
-                    blob = blob(index, true),
+                    blob = blob_of(&device.mac, true),
                     icon = dom::icon(icon_for(&device.kind)),
                     name = dom::esc(&device.name),
                     sub = dom::esc(&format!("{} · {}", device.ip, crate::devices::medium_word(device))),
@@ -393,6 +392,7 @@ impl App {
         let too_few = points.len() < 2;
         dom::id("hist-empty").set_hidden(!too_few);
         dom::id("hist-chart").set_hidden(too_few);
+        dom::id("hist-figures").set_hidden(too_few);
         if too_few {
             self.hist.chart = None;
             return;
@@ -409,11 +409,18 @@ impl App {
                 " Mb/s",
             ),
         };
+        dom::set_html(
+            "hist-figures",
+            hearth_ui::chart::figures(&series[0].1, unit),
+        );
         let count = points.len();
-        let key = (self.hist.metric.clone(), self.hist.range, count);
+        // Drawn at the width it has, so the labels stay readable on a phone.
+        let width = dom::id("hist-chart").client_width().clamp(280, 1440);
+        let key = (self.hist.metric.clone(), self.hist.range, count, width);
         if self.hist.chart.is_none() || self.hist.built_for != key {
             // A few time labels along the bottom; the rest stay blank.
-            let step = (count / X_LABELS).max(1);
+            let shown = if width < 600 { X_LABELS / 2 } else { X_LABELS };
+            let step = (count / shown).max(1);
             let labels: Vec<String> = points
                 .iter()
                 .enumerate()
@@ -424,7 +431,7 @@ impl App {
                 })
                 .collect();
             let mut chart = Chart::area()
-                .size(960.0, 240.0)
+                .size(f64::from(width), if width < 600 { 200.0 } else { 240.0 })
                 .smooth(true)
                 .legend(series.len() > 1)
                 .unit(unit)

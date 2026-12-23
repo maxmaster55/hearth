@@ -162,7 +162,7 @@ PROBE = r"""
     const visible = (el) => el.getClientRects().length > 0;
 
     await rep("page loads without errors", errors.length === 0, errors.join("; "));
-    await rep("headline tells the story", /napping|humming/.test($("#headline").textContent), $("#headline").textContent);
+    await rep("headline tells the story", /napping|humming|to look at/.test($("#headline").textContent), $("#headline").textContent);
     const hidden = $$("[data-enter]").filter((e) => visible(e) && Number(getComputedStyle(e).opacity) < 0.99);
     await rep("entrance has finished and everything is visible", hidden.length === 0, `${hidden.length} still faded`);
     await rep("live numbers are filled in", parseFloat($("#mem-num").textContent) > 0 && $("#host").textContent.length > 0 && $$("#mem-bar i.on").length > 0 && $$("#cpu-dial .on").length > 0 && $$("#cores rect").length >= 10 && /^M2\.0/.test($("#sto-bar path").getAttribute("d")), `mem ${$("#mem-num").textContent} host ${$("#host").textContent}`);

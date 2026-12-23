@@ -41,22 +41,28 @@
   <span class="logo" aria-hidden="true"><span></span><span></span></span>
   <a class="nav on" href="#overview" data-nav="overview"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="house"></span></span>Overview</a>
   <a class="nav" href="#devices" data-nav="devices"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="monitor-smartphone"></span></span>Devices</a>
-  <a class="nav" href="#settings/internet" data-nav="internet"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="globe"></span></span>Internet</a>
   <a class="nav" href="#settings/wifi" data-nav="wifi"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="wifi"></span></span>Wi-Fi</a>
   <a class="nav" href="#firewall" data-nav="firewall"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="shield"></span></span>Firewall</a>
-  <a class="nav" href="#settings/dns" data-nav="dns"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="funnel"></span></span>DNS</a>
-  <a class="nav" href="#settings/vpn" data-nav="vpn"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="lock"></span></span>VPN</a>
-  <a class="nav" href="#settings/home" data-nav="settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
-  <div class="themes" role="group" aria-label="Colour theme">
-    <button class="theme" data-theme="th-op" aria-label="OP theme" aria-pressed="true"><span style="background:#2952E8;border-radius:10px"></span></button>
-    <button class="theme" data-theme="th-op-night" aria-label="OP Night theme" aria-pressed="false"><span style="background:#1A1A18;box-shadow:inset 0 0 0 2px #7C9CFF;border-radius:10px"></span></button>
-    <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="false"><span style="background:#6a3fc4;border-radius:30%"></span></button>
-    <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span></button>
-    <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span></button>
-    <button class="theme" data-theme="th-night" aria-label="Night theme (dark)" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span></button>
+  <!-- On a phone these are the More menu; on a wide screen they stay in the rail. -->
+  <div class="nav-more" id="nav-more" popover onclick="if(event.target.closest('a'))this.hidePopover()">
+    <a class="nav" href="#settings/internet" data-nav="internet"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="globe"></span></span>Internet</a>
+    <a class="nav" href="#settings/dns" data-nav="dns"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="funnel"></span></span>DNS</a>
+    <a class="nav" href="#settings/vpn" data-nav="vpn"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="lock"></span></span>VPN</a>
+    <a class="nav" href="#settings/home" data-nav="settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
+    <button class="nav nav-foot" type="button" popovertarget="themes"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="palette"></span></span>Theme</button>
+    <button class="nav" id="logout" type="button"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="log-out"></span></span>Log out</button>
   </div>
-  <button class="nav" id="logout" type="button"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="log-out"></span></span>Log out</button>
+  <button class="nav nav-morebtn" type="button" popovertarget="nav-more"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="ellipsis"></span></span>More</button>
 </nav>
+
+<div class="themes" id="themes" popover role="group" aria-label="Colour theme">
+  <button class="theme" data-theme="th-op" aria-label="OP theme" aria-pressed="true"><span style="background:#2952E8;border-radius:10px"></span>OP</button>
+  <button class="theme" data-theme="th-op-night" aria-label="OP Night theme" aria-pressed="false"><span style="background:#1A1A18;box-shadow:inset 0 0 0 2px #7C9CFF;border-radius:10px"></span>OP Night</button>
+  <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="false"><span style="background:#6a3fc4;border-radius:30%"></span>Grape</button>
+  <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span>Lagoon</button>
+  <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span>Tangerine</button>
+  <button class="theme" data-theme="th-night" aria-label="Night theme" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span>Night</button>
+</div>
 
 <main id="main">
 
@@ -135,6 +141,7 @@
           </div>
         </div>
       </div>
+      <dl class="figures" id="hist-figures"></dl>
       <div class="chart" id="hist-chart" role="img" aria-label="History chart"></div>
       <p class="empty" id="hist-empty" hidden>History builds up while Beacon runs. Check back in a few minutes.</p>
     </section>
@@ -148,7 +155,7 @@
 
   <div class="page" data-page="devices" hidden>
     <div class="apps-head" data-enter>
-      <h1>Devices</h1>
+      <div class="store-title"><h1>Devices</h1><p class="store-count" id="dev-count" hidden></p></div>
       <input class="search" id="dev-search" type="search" placeholder="Name, address or maker" aria-label="Search devices">
     </div>
     <div class="filters" id="dev-filters" role="group" aria-label="Filter devices" data-enter></div>
@@ -162,9 +169,10 @@
     <a class="back" href="#devices"><span class="icon" data-icon="arrow-left"></span>Devices</a>
     <section class="app-hero" id="device-hero" data-enter></section>
     <section class="stats" aria-label="Use" data-enter>
-      <div class="stat s1"><div class="stat-label">Down now</div><div class="stat-num"><span id="device-down">0</span><small id="device-down-unit">Mb/s</small></div></div>
-      <div class="stat s2"><div class="stat-label">Up now</div><div class="stat-num"><span id="device-up">0</span><small id="device-up-unit">Mb/s</small></div></div>
-      <div class="stat s3"><div class="stat-label">Today</div><div class="stat-num"><span id="device-today">0</span><small id="device-today-unit">MB</small></div></div>
+      <div class="stat s1 short"><div class="stat-label">Down now</div><div class="stat-num"><span id="device-down">0</span><small id="device-down-unit">Mb/s</small></div></div>
+      <div class="stat s2 short"><div class="stat-label">Up now</div><div class="stat-num"><span id="device-up">0</span><small id="device-up-unit">Mb/s</small></div></div>
+      <div class="stat s3 short"><div class="stat-label">Today</div><div class="stat-num"><span id="device-today">0</span><small id="device-today-unit">MB</small></div></div>
+      <div class="stat s4 short"><div class="stat-label">Connection</div><div class="stat-word" id="device-link"></div><div class="stat-foot" id="device-link-foot"></div></div>
     </section>
     <div class="row top">
       <section class="panel grow3" aria-label="Rules for this device" data-enter>

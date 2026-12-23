@@ -35,7 +35,9 @@ pub fn bytes(amount: u64, unit: &str) -> String {
 /// A size on its own, in whichever unit reads best: "812 KB", "1.4 GB".
 pub fn size(amount: u64) -> String {
     let amount = amount as f64;
-    if amount >= GB {
+    if amount >= 1024.0 * GB {
+        format!("{:.1} TB", amount / (1024.0 * GB))
+    } else if amount >= GB {
         format!("{:.1} GB", amount / GB)
     } else if amount >= MB {
         format!("{:.0} MB", amount / MB)
@@ -44,6 +46,19 @@ pub fn size(amount: u64) -> String {
     } else {
         format!("{amount:.0} B")
     }
+}
+
+/// A whole number with its thousands apart: "214,880".
+pub fn count(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// Bytes per second as a network speed in bits.
@@ -88,6 +103,50 @@ pub fn day_time(unix_seconds: u64) -> String {
     let date = date(unix_seconds);
     let month = MONTHS[(date.get_month() as usize).min(11)];
     format!("{} {month} {}", date.get_date(), clock(unix_seconds))
+}
+
+/// When something happened: the time if that was today, else the day too.
+pub fn when(unix_seconds: u64) -> String {
+    let now = js_sys::Date::now() as u64 / 1000;
+    if day(now) == day(unix_seconds) {
+        clock(unix_seconds)
+    } else {
+        day_time(unix_seconds)
+    }
+}
+
+/// A Unix time as its local day: "Wednesday 23 December".
+pub fn day(unix_seconds: u64) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let date = date(unix_seconds);
+    format!(
+        "{} {} {}",
+        DAYS[(date.get_day() as usize).min(6)],
+        date.get_date(),
+        MONTHS[(date.get_month() as usize).min(11)]
+    )
 }
 
 /// A Unix time as a short local weekday: "Sat".

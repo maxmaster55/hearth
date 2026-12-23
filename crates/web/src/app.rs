@@ -3,7 +3,7 @@
 
 use hearth_proto::{App, AppDetail, AppState, BackupEvery, BackupFile, ClientMsg, ContainerDetail};
 
-use crate::{dom, fmt, shapes, sheet, store, tiles, with, Ui};
+use crate::{dom, fmt, parts, shapes, sheet, store, tiles, with, Ui};
 
 /// Log lines kept on the page; older ones scroll away.
 const KEEP_LINES: usize = 1500;
@@ -71,6 +71,13 @@ fn container_markup(c: &ContainerDetail) -> String {
         ""
     };
     let mut extra = String::new();
+    let started = js_sys::Date::parse(&c.started_at);
+    if c.state == "running" && started.is_finite() && started > 0.0 {
+        extra.push_str(&format!(
+            "<dt>Running since</dt><dd>{}</dd>",
+            fmt::when((started / 1000.0) as u64)
+        ));
+    }
     if c.restart_count > 0 {
         extra.push_str(&format!("<dt>Restarts</dt><dd>{}</dd>", c.restart_count));
     }
@@ -91,6 +98,31 @@ fn container_markup(c: &ContainerDetail) -> String {
         }),
         networks = dom::esc(&c.networks.join(", ")),
         count = c.env.len(),
+    )
+}
+
+/// A log line with Docker's nanosecond timestamp cut down to the local time
+/// of day. An app of several containers names one first: `web-1 | stamp text`.
+/// A line without a timestamp is left alone.
+fn short_stamp(line: &str) -> String {
+    let (name, line) = match line.split_once(" | ") {
+        Some((name, rest)) if !name.contains(' ') => (format!("{name} | "), rest),
+        _ => (String::new(), line),
+    };
+    let Some((stamp, rest)) = line.split_once(' ') else {
+        return format!("{name}{line}");
+    };
+    let dated = stamp.len() >= 20 && stamp.as_bytes()[10] == b'T' && stamp.ends_with('Z');
+    let time = js_sys::Date::parse(stamp);
+    if !dated || !time.is_finite() {
+        return format!("{name}{line}");
+    }
+    let date = js_sys::Date::new(&time.into());
+    format!(
+        "{name}{:02}:{:02}:{:02}  {rest}",
+        date.get_hours(),
+        date.get_minutes(),
+        date.get_seconds()
     )
 }
 
@@ -217,15 +249,21 @@ impl Ui {
 
         let cpu = *self.app_page.cpu.get_or_insert_with(|| {
             let element = dom::id("app-cpu");
+            let mut bar = parts::leds(&dom::id("app-cpu-bar"));
             self.anim.spring(0.0, "default", move |v| {
-                dom::text(&element, &format!("{:.1}", v.max(0.0)))
+                dom::text(&element, &format!("{:.1}", v.max(0.0)));
+                bar(v / 100.0);
             })
         });
         self.anim.to(cpu, f64::from(app.cpu));
         let mem = *self.app_page.mem.get_or_insert_with(|| {
             let (element, unit) = (dom::id("app-mem"), dom::id("app-mem-unit"));
+            let mut bar = parts::leds(&dom::id("app-mem-bar"));
+            // Of all the memory in the machine.
+            let total = (self.snap.mem_total as f64 / 1_048_576.0).max(1.0);
             self.anim.spring(0.0, "default", move |megabytes| {
                 let megabytes = megabytes.max(0.0);
+                bar(megabytes / total);
                 if megabytes >= 1024.0 {
                     dom::text(&element, &format!("{:.1}", megabytes / 1024.0));
                     dom::text(&unit, "GB");
@@ -240,8 +278,25 @@ impl Ui {
         // Only what applies to this app right now is offered.
         let mut actions = String::new();
         let mut action = |name: &str, label: &str, class: &str| {
+            let icon = dom::icon(match name {
+                "update" => "download",
+                "restart" => "rotate-cw",
+                "pin" => "pin",
+                "terminal" => "square-terminal",
+                "edit" => "file-code",
+                "clone" => "copy",
+                "backup" => "archive",
+                "remove" => "trash-2",
+                _ => "",
+            });
+            // An update is the one thing here that waits for the person.
+            let class = if name == "update" {
+                "primary small".to_owned()
+            } else {
+                format!("more {class}")
+            };
             actions.push_str(&format!(
-                r#"<button class="more {class}" data-act="{name}" type="button">{label}</button>"#
+                r#"<button class="{class}" data-act="{name}" type="button"><span class="icon" aria-hidden="true">{icon}</span>{label}</button>"#
             ));
         };
         if app.update {
@@ -337,7 +392,11 @@ impl Ui {
         dom::id("app-logs-empty").set_hidden(true);
         // Stay at the bottom only if the reader was already there.
         let at_bottom = view.scroll_height() - view.scroll_top() - view.client_height() < 40;
-        let mut text = lines.join("\n");
+        let mut text = lines
+            .iter()
+            .map(|line| short_stamp(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         text.push('\n');
         let _ = view.append_child(&dom::doc().create_text_node(&text));
         self.app_page.batches.push(lines.len());

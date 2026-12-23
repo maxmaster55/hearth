@@ -37,6 +37,8 @@ use tiles::Tile;
 
 const NET_SAMPLES: usize = 30;
 /// Events kept on the Activity page, and on the home page's short list.
+/// From here on a disk is drawn as nearly full.
+const DISK_TIGHT: f64 = 0.85;
 const SHOWN_EVENTS: usize = 30;
 const RECENT_EVENTS: usize = 4;
 const PAGES: [&str; 10] = [
@@ -120,8 +122,11 @@ impl Mood {
 
 struct DiskRow {
     name: String,
+    root: HtmlElement,
     head: HtmlElement,
     amount: HtmlElement,
+    percent: HtmlElement,
+    foot: HtmlElement,
     bar: u32,
 }
 
@@ -565,6 +570,11 @@ impl Ui {
                 .any(|a| a.level == hearth_proto::Level::Warn)
             {
                 mood = Mood::Uneasy;
+                // Not "all good" above a list of things that are not.
+                headline = match self.snap.alerts.len() {
+                    1 => "One thing to look at.".to_owned(),
+                    more => format!("{more} things to look at."),
+                };
             }
         }
         dom::text(&dom::id("headline"), &headline);
@@ -710,14 +720,21 @@ impl Ui {
                 let _ = head.append_child(&label);
                 let _ = head.append_child(&amount);
                 let _ = meter.append_child(&fill);
+                let percent = dom::el("div", "disk-full");
+                let foot = dom::el("div", "disk-foot");
                 let _ = row.append_child(&head);
+                let _ = row.append_child(&percent);
                 let _ = row.append_child(&meter);
+                let _ = row.append_child(&foot);
                 let _ = list.append_child(&row);
                 let bar = bar_spring(&mut self.anim, fill);
                 self.disks.push(DiskRow {
                     name: disk.name.clone(),
+                    root: row,
                     head: label,
                     amount,
+                    percent,
+                    foot,
                     bar,
                 });
             }
@@ -740,7 +757,22 @@ impl Ui {
                 &row.amount,
                 &format!("{value:.digits$} of {}", fmt::bytes(disk.total, unit)),
             );
-            self.anim.to(row.bar, fmt::fraction(disk.used, disk.total));
+            let full = fmt::fraction(disk.used, disk.total);
+            dom::toggle_class(&row.root, "tight", full >= DISK_TIGHT);
+            row.percent
+                .set_inner_html(&format!("{:.0}<small>% full</small>", full * 100.0));
+            let mut about = vec![format!(
+                "{} free",
+                fmt::size(disk.total.saturating_sub(disk.used))
+            )];
+            if let Some(health) = &disk.health {
+                about.push(if health.passed { "Healthy" } else { "Failing" }.to_owned());
+                if let Some(celsius) = health.temp_c {
+                    about.push(format!("{celsius:.0} °C"));
+                }
+            }
+            dom::text(&row.foot, &about.join(" · "));
+            self.anim.to(row.bar, full);
         }
     }
 
@@ -842,6 +874,18 @@ impl Ui {
             tile.root.set_hidden(!visible);
             shown += visible as usize;
         }
+        let on = apps.iter().filter(|a| a.running()).count();
+        let mut count = vec![format!("{on} running")];
+        if on < apps.len() {
+            count.push(format!("{} stopped", apps.len() - on));
+        }
+        let updates = apps.iter().filter(|a| a.update).count();
+        if updates > 0 {
+            count.push(fmt::plural(updates, "update"));
+        }
+        let line = dom::id("apps-count");
+        line.set_hidden(apps.is_empty());
+        dom::text(&line, &count.join(" · "));
         let empty = dom::id("apps-empty");
         empty.set_hidden(shown > 0);
         if shown == 0 {
@@ -903,26 +947,54 @@ impl Ui {
         let row = dom::el("div", "event");
         let mark = dom::el("span", "event-mark");
         dom::attr(&mark, "aria-hidden", "true");
-        dom::text(
-            &mark,
-            &event
-                .app
-                .as_deref()
-                .map(tiles::initials)
-                .unwrap_or_else(|| "·".into()),
-        );
+        match event.app.as_deref() {
+            Some(app) => dom::text(&mark, &tiles::initials(app)),
+            // About the server itself, not one app.
+            None => mark.set_inner_html(&dom::icon("server")),
+        }
         let text = dom::el("span", "event-text");
         dom::text(&text, &event.text);
         let time = dom::el("span", "event-time");
-        dom::text(&time, &fmt::clock(event.time));
+        let by_day = list_id == "events";
+        dom::text(
+            &time,
+            &if by_day {
+                fmt::clock(event.time)
+            } else {
+                fmt::when(event.time)
+            },
+        );
         let _ = row.append_child(&mark);
         let _ = row.append_child(&text);
         let _ = row.append_child(&time);
         // Newest first.
-        let _ = list.insert_before(&row, list.first_child().as_ref());
-        while list.children().length() as usize > keep {
-            if let Some(last) = list.last_child() {
-                let _ = list.remove_child(&last);
+        let mut before = list.first_child();
+        if by_day {
+            // The full list is under one heading a day.
+            let day = fmt::day(event.time);
+            let heading = list.first_element_child();
+            if heading.as_ref().and_then(|h| h.text_content()).as_deref() != Some(&day) {
+                let heading = dom::el("h2", "event-day");
+                dom::text(&heading, &day);
+                let _ = list.insert_before(&heading, before.as_ref());
+            }
+            before = list.first_child().and_then(|h| h.next_sibling());
+        }
+        let _ = list.insert_before(&row, before.as_ref());
+        let rows = |list: &HtmlElement| {
+            list.query_selector_all(".event")
+                .map_or(0, |found| found.length() as usize)
+        };
+        while rows(&list) > keep {
+            let Some(last) = list.last_element_child() else {
+                break;
+            };
+            last.remove();
+        }
+        // A day whose last row went takes its heading along.
+        if let Some(last) = list.last_element_child() {
+            if last.class_list().contains("event-day") {
+                last.remove();
             }
         }
         dom::id(&format!("{list_id}-empty")).set_hidden(true);

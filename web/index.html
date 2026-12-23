@@ -42,22 +42,28 @@
   <a class="nav" href="#apps"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="layout-grid"></span></span>Apps</a>
   <a class="nav" href="#store"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="store"></span></span>Store</a>
   <a class="nav" href="#storage"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="hard-drive"></span></span>Storage</a>
-  <a class="nav" href="#activity"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="activity"></span></span>Activity</a>
-  <a class="nav" href="#agent" id="nav-agent" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="bot"></span></span>Agent</a>
-  <a class="nav" href="#files" id="nav-files" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="folder"></span></span>Files</a>
-  <a class="nav" href="#terminal" id="nav-terminal" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="square-terminal"></span></span>Terminal</a>
-  <a class="nav" href="#settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
-  <a class="nav nav-beacon" id="nav-beacon" href="https://beacon.max-server" target="_blank" rel="noopener noreferrer" title="Open Beacon router"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="wifi"></span></span>Beacon</a>
-  <div class="themes" role="group" aria-label="Colour theme">
-    <button class="theme" data-theme="th-op" aria-label="OP theme" aria-pressed="true"><span style="background:#FF5A1F;border-radius:10px"></span></button>
-    <button class="theme" data-theme="th-op-night" aria-label="OP Night theme" aria-pressed="false"><span style="background:#1A1A18;box-shadow:inset 0 0 0 2px #FF7847;border-radius:10px"></span></button>
-    <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span></button>
-    <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="false"><span style="background:#6a3fc4;border-radius:30%"></span></button>
-    <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span></button>
-    <button class="theme" data-theme="th-night" aria-label="Night theme" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span></button>
+  <!-- On a phone these are the More menu; on a wide screen they stay in the rail. -->
+  <div class="nav-more" id="nav-more" popover onclick="if(event.target.closest('a'))this.hidePopover()">
+    <a class="nav" href="#activity"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="activity"></span></span>Activity</a>
+    <a class="nav" href="#agent" id="nav-agent" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="bot"></span></span>Agent</a>
+    <a class="nav" href="#files" id="nav-files" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="folder"></span></span>Files</a>
+    <a class="nav" href="#terminal" id="nav-terminal" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="square-terminal"></span></span>Terminal</a>
+    <a class="nav" href="#settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
+    <a class="nav nav-beacon nav-foot" id="nav-beacon" href="https://beacon.max-server" target="_blank" rel="noopener noreferrer" title="Open Beacon router"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="wifi"></span></span>Beacon</a>
+    <button class="nav" type="button" popovertarget="themes"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="palette"></span></span>Theme</button>
+    <button class="nav" id="logout" type="button"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="log-out"></span></span>Log out</button>
   </div>
-  <button class="nav" id="logout" type="button"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="log-out"></span></span>Log out</button>
+  <button class="nav nav-morebtn" type="button" popovertarget="nav-more"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="ellipsis"></span></span>More</button>
 </nav>
+
+<div class="themes" id="themes" popover role="group" aria-label="Colour theme">
+  <button class="theme" data-theme="th-op" aria-label="OP theme" aria-pressed="true"><span style="background:#FF5A1F;border-radius:10px"></span>OP</button>
+  <button class="theme" data-theme="th-op-night" aria-label="OP Night theme" aria-pressed="false"><span style="background:#1A1A18;box-shadow:inset 0 0 0 2px #FF7847;border-radius:10px"></span>OP Night</button>
+  <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span>Lagoon</button>
+  <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="false"><span style="background:#6a3fc4;border-radius:30%"></span>Grape</button>
+  <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span>Tangerine</button>
+  <button class="theme" data-theme="th-night" aria-label="Night theme" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span>Night</button>
+</div>
 
 <main>
 
@@ -128,6 +134,7 @@
           </div>
         </div>
       </div>
+      <dl class="figures" id="hist-figures"></dl>
       <div class="chart" id="hist-chart" role="img" aria-label="History chart"></div>
       <p class="empty" id="hist-empty" hidden>History builds up while the server runs. Check back in a few minutes.</p>
     </section>
@@ -150,8 +157,9 @@
         <button class="more" id="agent-new" type="button">New chat</button>
       </header>
       <div class="agent-start" id="agent-start">
+        <h2>What do you want to know?</h2>
         <p>Ask about this server. The agent can look around on its own. Before it changes anything, it shows you the exact command and waits for your yes.</p>
-        <div class="chipsets"><button class="filter" type="button">How is the server doing?</button><button class="filter" type="button">What is filling up the disks?</button><button class="filter" type="button">Any errors in the last day?</button></div>
+        <div class="asks"><button class="ask" type="button"><span class="icon" data-icon="heart-pulse" aria-hidden="true"></span>How is the server doing?</button><button class="ask" type="button"><span class="icon" data-icon="hard-drive" aria-hidden="true"></span>What is filling up the disks?</button><button class="ask" type="button"><span class="icon" data-icon="triangle-alert" aria-hidden="true"></span>Any errors in the last day?</button><button class="ask" type="button"><span class="icon" data-icon="download" aria-hidden="true"></span>Which updates are safe to install?</button></div>
       </div>
       <div class="agent-log" id="agent-log" role="log" aria-label="Conversation" tabindex="0"></div>
       <form class="agent-form" id="agent-form">
@@ -165,7 +173,7 @@
   <div class="page" data-page="apps" hidden>
     <section class="apps" aria-label="Apps">
       <div class="apps-head" data-enter>
-        <h1>Apps</h1>
+        <div class="store-title"><h1>Apps</h1><p class="store-count" id="apps-count" hidden></p></div>
         <div class="filters" id="filters" role="group" aria-label="Filter apps"></div>
       </div>
       <div class="grid" id="grid"></div>
@@ -188,17 +196,19 @@
     </section>
     <div class="actions" id="app-actions" data-enter></div>
     <section class="stats" aria-label="Use" data-enter>
-      <div class="stat s1"><div class="stat-label">CPU</div><div class="stat-num"><span id="app-cpu">0</span><small>% of a core</small></div></div>
-      <div class="stat s2"><div class="stat-label">Memory</div><div class="stat-num"><span id="app-mem">0</span><small id="app-mem-unit">MB</small></div></div>
+      <div class="stat s1"><div class="stat-label">CPU</div><div class="stat-num"><span id="app-cpu">0</span><small>% of a core</small></div><div class="leds" id="app-cpu-bar" aria-hidden="true"></div></div>
+      <div class="stat s2"><div class="stat-label">Memory</div><div class="stat-num"><span id="app-mem">0</span><small id="app-mem-unit">MB</small></div><div class="leds" id="app-mem-bar" aria-hidden="true"></div></div>
     </section>
-    <section class="panel" aria-label="Containers" data-enter>
-      <h2 id="app-containers-title">Containers</h2>
-      <div class="containers" id="app-containers"></div>
-    </section>
-    <section class="panel" aria-label="Backups" id="app-backups-panel" data-enter hidden>
-      <div class="panel-head"><h2>Backups</h2><label class="field inline">On its own<select id="app-backup-every" aria-label="Back up on its own"><option value="off">Never</option><option value="daily">Every day</option><option value="weekly">Every week</option></select></label></div>
-      <div class="sources" id="app-backups"></div>
-    </section>
+    <div class="row">
+      <section class="panel app-wide" aria-label="Containers" data-enter>
+        <h2 id="app-containers-title">Containers</h2>
+        <div class="containers" id="app-containers"></div>
+      </section>
+      <section class="panel app-side" aria-label="Backups" id="app-backups-panel" data-enter hidden>
+        <div class="panel-head"><h2>Backups</h2><label class="field inline">On its own<select id="app-backup-every" aria-label="Back up on its own"><option value="off">Never</option><option value="daily">Every day</option><option value="weekly">Every week</option></select></label></div>
+        <div class="sources" id="app-backups"></div>
+      </section>
+    </div>
     <section class="panel" aria-label="Logs" data-enter>
       <div class="panel-head"><h2>Logs</h2><button class="more" id="app-logs-clear" type="button">Clear</button></div>
       <pre class="logs" id="app-logs" tabindex="0" aria-live="off"></pre>
@@ -327,7 +337,7 @@
   <div class="page" data-page="settings" hidden>
     <h1 data-enter>Settings</h1>
     <section class="panel" data-enter>
-      <h2>Notifications</h2>
+      <h2 class="with-icon"><span class="icon" data-icon="bell" aria-hidden="true"></span>Notifications</h2>
       <p>Hearth can push alerts to your phone through <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a> or any webhook: a full disk, an app that keeps restarting, a server running hot.</p>
       <form class="form" id="notify-form">
         <label class="field">Address<input id="notify-url" type="url" placeholder="https://ntfy.sh/your-topic" autocomplete="off"></label>
@@ -335,12 +345,12 @@
       </form>
     </section>
     <section class="panel" data-enter>
-      <h2>Updates</h2>
+      <h2 class="with-icon"><span class="icon" data-icon="download" aria-hidden="true"></span>Updates</h2>
       <p>Hearth compares each app's image with its registry every six hours. Nothing is downloaded until you update an app.</p>
       <div class="actions"><button class="more" id="check-updates" type="button">Check now</button></div>
     </section>
     <section class="panel" data-enter>
-      <h2>Hearth</h2>
+      <h2 class="with-icon"><span class="icon" data-icon="house" aria-hidden="true"></span>Hearth</h2>
       <p id="hearth-release-text"></p>
       <div class="actions"><button class="more" id="check-hearth" type="button">Look for a new Hearth</button><button class="primary small" id="update-hearth" type="button" hidden>Update Hearth</button></div>
     </section>
@@ -356,12 +366,12 @@
       </div>
     </section>
     <section class="panel" data-enter>
-      <div class="panel-head"><h2>People</h2><button class="more" id="account-add" type="button">Add a person</button></div>
+      <div class="panel-head"><h2 class="with-icon"><span class="icon" data-icon="users" aria-hidden="true"></span>People</h2><button class="more" id="account-add" type="button">Add a person</button></div>
       <p id="accounts-text"></p>
       <div class="devices" id="accounts"></div>
     </section>
     <section class="panel" data-enter>
-      <h2>Your password</h2>
+      <h2 class="with-icon"><span class="icon" data-icon="lock" aria-hidden="true"></span>Your password</h2>
       <form class="form" id="password-form">
         <label class="field">Current password<input id="password-current" type="password" autocomplete="current-password"></label>
         <label class="field">New password<input id="password-new" type="password" autocomplete="new-password"></label>
@@ -370,12 +380,12 @@
       </form>
     </section>
     <section class="panel" data-enter>
-      <h2>Power</h2>
+      <h2 class="with-icon"><span class="icon" data-icon="power" aria-hidden="true"></span>Power</h2>
       <p id="power-text"></p>
       <div class="actions" id="power-actions"><button class="more" data-power="restart" type="button">Restart the server</button><button class="more danger" data-power="shut_down" type="button">Shut down</button></div>
     </section>
     <section class="panel" data-enter>
-      <h2>About</h2>
+      <h2 class="with-icon"><span class="icon" data-icon="info" aria-hidden="true"></span>About</h2>
       <p id="about-text"></p>
     </section>
   </div>

@@ -10,7 +10,7 @@ use web_sys::{Element, HtmlElement, PointerEvent};
 
 use crate::anim::Anim;
 use crate::shapes::{self, Morph};
-use crate::{dom, with};
+use crate::{dom, fmt, with};
 
 /// The address the Open link points at, for an app with a port: its own
 /// name under `domain` (`--app-domain`) when it has one, else its port on
@@ -25,6 +25,15 @@ pub(crate) fn open_href(app: &App, domain: &str) -> Option<String> {
         return None;
     }
     Some(hearth_proto::open_url(&app.scheme, &host, port, &app.index))
+}
+
+/// What an app is using right now: "2.4% · 911 MB". Empty while it is off.
+pub(crate) fn usage(app: &App) -> String {
+    if !app.running() {
+        return String::new();
+    }
+    let digits = if app.cpu < 10.0 { 1 } else { 0 };
+    format!("{:.digits$}% · {}", app.cpu, fmt::size(app.mem))
 }
 
 /// What the avatar's springs write to. Hover and sleep both move the same
@@ -68,6 +77,7 @@ pub(crate) struct Tile {
     pub pending: Option<(bool, f64)>,
     switch: HtmlElement,
     sub: HtmlElement,
+    using: HtmlElement,
     open: HtmlElement,
     badge: HtmlElement,
     category: String,
@@ -115,6 +125,8 @@ impl Tile {
         let sub = dom::el("div", "tile-sub");
         let _ = labels.append_child(&name);
         let _ = labels.append_child(&sub);
+        let using = dom::el("div", "tile-use");
+        let _ = labels.append_child(&using);
 
         let foot = dom::el("div", "tile-foot");
         let open = dom::el("a", "tile-open");
@@ -183,6 +195,7 @@ impl Tile {
             pending: None,
             switch,
             sub,
+            using,
             open,
             badge,
             category: String::new(),
@@ -207,6 +220,7 @@ impl Tile {
             _ => app.category.clone(),
         };
         self.badge.set_hidden(!app.update);
+        dom::text(&self.using, &usage(app));
         match Some(app)
             .filter(|app| app.running())
             .and_then(|app| open_href(app, domain))
