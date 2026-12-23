@@ -652,6 +652,7 @@ def install_checks(hearthd):
                 handle.write(text)
         env = os.environ.copy()
         env["FAKE_DOCKER_ENGINE"] = "kiri"
+        env["HEARTH_BACKUP_CHECK_SECS"] = "1"
         with demo_hearthd(hearthd, tmp, env, "Docker API", catalog=True) as (port, data, _):
             status, ws = login(port)
             stacks = os.path.join(data, "demo", "stacks")
@@ -676,6 +677,7 @@ def install_checks(hearthd):
             ws.send({"type": "install", "id": "sickapp", "compose": files["SickApp"]})
             state, _ = ws.job("Installing Sick App")
             check("a container that stays unhealthy fails the install", state == "failed", state)
+            data_backups(ws, data, data_root)
             root_only_folders(ws, data, data_root)
             ws.send({"type": "remove", "id": "dataapp", "delete_data": True})
             state, _ = ws.job("Removing Data App")
@@ -683,6 +685,111 @@ def install_checks(hearthd):
                   state == "done" and not os.path.exists(os.path.join(data_root, "AppData", "dataapp"))
                   and os.path.isdir(os.path.join(data_root, "Media")) and os.path.isdir(data_root), state)
             ws.sock.close()
+
+
+def data_backups(ws, data, data_root):
+    """dataapp keeps its data in <data root>/AppData/dataapp. A backup holds
+    that folder too, a restore brings it back or leaves both folders as they
+    were, and a scheduled backup that fails is an alert until one works."""
+    import sqlite3
+    folder = os.path.join(data, "backups")
+    stacks = os.path.join(data, "demo", "stacks")
+    compose_path = os.path.join(stacks, "dataapp", "compose.yaml")
+    app_data = os.path.join(data_root, "AppData")
+    notes = os.path.join(app_data, "dataapp", "config", "notes.db")
+
+    def write(text):
+        with open(notes, "w") as handle:
+            handle.write(text)
+
+    def left_over():
+        return [os.path.join(base, n) for base in (stacks, app_data) for n in os.listdir(base) if "restore" in n]
+
+    def alerts(want):
+        snap = ws.wait(lambda m: m["type"] == "snapshot" and want([a for a in m["alerts"] if a["key"] == "backup:dataapp"]))
+        return snap and snap["alerts"]
+
+    write("before")
+    ws.send({"type": "backup", "id": "dataapp"})
+    notice = ws.wait(lambda m: m["type"] in ("notice", "error") and "ack" in m["text"])
+    state, lines = ws.job("Backing up Data App")
+    names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    check("a backup also holds the app's folder under the data root", state == "done" and len(names) == 2
+          and names[0].endswith(".data.tar.gz") and names[1].endswith(".tar.gz")
+          and all(os.stat(os.path.join(folder, n)).st_mode & 0o777 == 0o600 for n in names), (state, lines, names))
+    check("a backup says which folders it does not hold", notice and "Not in the backup: /srv/dataapp-web-1." in notice["text"], notice)
+    if len(names) != 2:
+        return
+    archive = names[1]
+
+    write("after")
+    ws.send({"type": "restore", "id": "dataapp", "file": archive})
+    state, lines = ws.job("Restoring Data App")
+    check("a restore brings that folder back too", state == "done" and open(notes).read() == "before" and not left_over(), (state, lines[-1:], left_over()))
+
+    # A backup whose app does not start: both folders stay as they were.
+    write("after")
+    original = open(compose_path).read()
+    with tempfile.TemporaryDirectory() as work:
+        os.makedirs(os.path.join(work, "dataapp"))
+        with open(os.path.join(work, "dataapp", "compose.yaml"), "w") as handle:
+            handle.write(original.replace("example/data", "example/will-fail"))
+        subprocess.run(["tar", "-czf", os.path.join(folder, "dataapp-20200101-000001.tar.gz"), "-C", work, "dataapp"], check=True)
+    shutil.copy(os.path.join(folder, names[0]), os.path.join(folder, "dataapp-20200101-000001.data.tar.gz"))
+    ws.send({"type": "restore", "id": "dataapp", "file": "dataapp-20200101-000001.tar.gz"})
+    state, lines = ws.job("Restoring Data App")
+    running = ws.apps(lambda a: a["dataapp"]["state"] == "running")
+    check("a restore that does not start puts both folders back", state == "failed" and open(notes).read() == "after"
+          and open(compose_path).read() == original and running is not None and not left_over(), (state, lines[-1:], left_over()))
+
+    # A data archive that is not whole: nothing is swapped.
+    with open(os.path.join(folder, "dataapp-20200101-000001.data.tar.gz"), "w") as handle:
+        handle.write("not an archive")
+    ws.send({"type": "restore", "id": "dataapp", "file": "dataapp-20200101-000001.tar.gz"})
+    state, lines = ws.job("Restoring Data App")
+    check("a broken data archive leaves both folders as they were", state == "failed" and open(notes).read() == "after"
+          and open(compose_path).read() == original and not left_over(), (state, lines[-1:], left_over()))
+    os.unlink(os.path.join(folder, "dataapp-20200101-000001.data.tar.gz"))
+    os.unlink(os.path.join(folder, "dataapp-20200101-000001.tar.gz"))
+
+    # A backup from before data was included leaves the data alone, and says so.
+    shutil.copy(os.path.join(folder, archive), os.path.join(folder, "dataapp-20200101-000002.tar.gz"))
+    ws.pending = [m for m in ws.pending if m["type"] != "notice"]
+    ws.send({"type": "restore", "id": "dataapp", "file": "dataapp-20200101-000002.tar.gz"})
+    notice = ws.wait(lambda m: m["type"] == "notice" and "Restoring" in m["text"])
+    state, _ = ws.job("Restoring Data App")
+    check("a backup without that folder leaves it alone and says so", state == "done" and open(notes).read() == "after"
+          and notice and "does not hold" in notice["text"], notice)
+
+    def due():
+        time.sleep(1.1)
+        db = sqlite3.connect(os.path.join(data, "hearth.db"))
+        db.execute("UPDATE backup_schedules SET last = last - 2 * 86400")
+        db.commit()
+        db.close()
+
+    # Unreadable even for the root container, whose image is not there.
+    no_image = os.path.join(data, "demo", "docker", "no-image")
+    had = sorted(os.listdir(folder))
+    ws.send({"type": "set_backup_schedule", "id": "dataapp", "every": "daily"})
+    ws.wait(lambda m: m["type"] == "backups" and m["every"] == "daily")
+    os.chmod(notes, 0)
+    open(no_image, "w").close()
+    due()
+    state, _ = ws.job("Backing up Data App")
+    raised = alerts(lambda found: found)
+    check("a scheduled backup that fails is an alert, and leaves no half archive", state == "failed" and raised
+          and "Data App" in str(raised) and sorted(os.listdir(folder)) == had, (state, raised, sorted(os.listdir(folder))))
+    running = ws.apps(lambda a: a["dataapp"]["state"] == "running")
+    check("the app runs again after a failed backup", running is not None)
+    os.unlink(no_image)
+    os.chmod(notes, 0o644)
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
+    due()
+    state, lines = ws.job("Backing up Data App")
+    check("the next one that works resolves it", state == "done" and alerts(lambda found: not found) is not None, (state, lines))
+    ws.send({"type": "set_backup_schedule", "id": "dataapp", "every": "off"})
+    ws.wait(lambda m: m["type"] == "backups" and m["every"] == "off")
 
 
 def root_only_folders(ws, data, data_root):
@@ -2057,10 +2164,20 @@ def run(port, tmp, files):
           and all(l.startswith(("immich-server-1 | ", "immich-database-1 | ")) for l in first["lines"]), first and first["lines"][:1])
     more = ws.of("log", 6)
     check("new log lines keep streaming", more is not None and len(more["lines"]) >= 1)
+    # `docker logs` ends with the container, which keeps its id over a restart.
+    ws.send({"type": "set_app", "id": "immich", "running": False})
+    ws.apps(lambda a: a["immich"]["state"] == "stopped")
+    ws.wait(lambda m: False, 1.0)
+    ws.pending = [m for m in ws.pending if m["type"] != "log"]
+    ws.send({"type": "set_app", "id": "immich", "running": True})
+    ws.apps(lambda a: a["immich"]["state"] == "running")
+    # The first lines after the start, then ones printed later.
+    again = [ws.of("log", 6), ws.of("log", 6), ws.of("log", 6)]
+    check("logs go on after the app was stopped and started", all(again), again)
     ws.send({"type": "watch", "id": None})
     # Read what was already on its way before the server heard that.
     ws.wait(lambda m: False, 1.0)
-    ws.pending = [m for m in ws.pending if m["type"] != "log"]
+    ws.pending = [m for m in ws.pending if m["type"] not in ("log", "app_detail")]
     check("logs stop when the page closes", ws.of("log", 4.5) is None)
 
     # ---- Updates ------------------------------------------------------------

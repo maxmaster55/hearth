@@ -22,6 +22,8 @@ struct Known {
     /// Counters as last observed, to turn totals into rates.
     down_total: u64,
     up_total: u64,
+    /// The address they were counted for.
+    counted_ip: String,
     /// False until the counters have been read once in this run.
     primed: bool,
     down: f64,
@@ -196,6 +198,7 @@ impl Registry {
                     signal: None,
                     down_total: 0,
                     up_total: 0,
+                    counted_ip: String::new(),
                     primed: false,
                     down: 0.0,
                     up: 0.0,
@@ -238,6 +241,11 @@ impl Registry {
         }
         for host in hosts {
             let fresh = !self.known.contains_key(&host.mac);
+            // A lease outlives a visit. Someone who has not been here since
+            // Beacon looks, or who was just forgotten, has not joined.
+            if fresh && !host.online && !settling {
+                continue;
+            }
             let known = self.known.entry(host.mac.clone()).or_insert_with(|| Known {
                 stored: Stored {
                     mac: host.mac.clone(),
@@ -253,6 +261,7 @@ impl Registry {
                 // does not arrive as one burst.
                 down_total: host.down_total,
                 up_total: host.up_total,
+                counted_ip: host.ip.clone(),
                 primed: true,
                 down: 0.0,
                 up: 0.0,
@@ -280,6 +289,12 @@ impl Registry {
             }
             known.signal = host.signal;
             known.online = host.online;
+            // Another address has another counter: what it had reached, maybe
+            // for a device that had the address before, is not news.
+            if known.counted_ip != host.ip {
+                known.counted_ip = host.ip.clone();
+                known.primed = false;
+            }
             // A counter that went backwards was reset with the rules.
             let delta = |new: u64, old: u64| match (known.primed, new >= old) {
                 // The first reading only sets the starting point.
@@ -430,6 +445,33 @@ mod tests {
         // A new day starts the sum again.
         registry.update(&[host(TV, "tv", 500)], 106, 2.0, 2, true);
         assert_eq!(registry.list()[0].today, 0);
+    }
+
+    #[test]
+    fn a_new_address_does_not_bring_its_old_traffic() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(TV, "tv", 1_000)], 100, 2.0, 1, true);
+        let mut moved = host(TV, "tv", 5_000_000);
+        moved.ip = "192.168.1.60".into();
+        registry.update(&[moved.clone()], 102, 2.0, 1, true);
+        assert_eq!(registry.list()[0].today, 0);
+        moved.down_total += 700;
+        registry.update(&[moved], 104, 2.0, 1, true);
+        assert_eq!(registry.list()[0].today, 700);
+    }
+
+    #[test]
+    fn a_forgotten_device_does_not_join_again_from_its_lease() {
+        let mut registry = Registry::new(Vec::new(), Vendors::default());
+        registry.update(&[host(TV, "tv", 0)], 100, 2.0, 1, true);
+        let mut away = host(TV, "tv", 0);
+        away.online = false;
+        registry.update(&[away.clone()], 200, 2.0, 1, false);
+        assert!(registry.forget(TV));
+        let update = registry.update(&[away], 202, 2.0, 1, false);
+        assert!(update.joined.is_empty() && registry.list().is_empty());
+        let update = registry.update(&[host(TV, "tv", 0)], 300, 2.0, 1, false);
+        assert_eq!(update.joined, ["tv"]);
     }
 
     #[test]

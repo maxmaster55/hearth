@@ -399,7 +399,7 @@ fn main() {
             }
         }
         Some("logs") => {
-            let reference = positional(rest, &["--tail"])
+            let reference = positional(rest, &["--tail", "--since"])
                 .first()
                 .copied()
                 .unwrap_or_else(|| fail("\"docker logs\" requires exactly 1 argument."));

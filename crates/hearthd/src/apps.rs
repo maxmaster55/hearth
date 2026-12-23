@@ -445,7 +445,7 @@ pub fn assemble(
                     .collect(),
                 stack: stack.is_some() || members.iter().any(|c| c.label(PROJECT).is_some()),
                 managed: stack.is_some(),
-                update: images.iter().any(|image| updatable.contains(*image)),
+                update: members.iter().any(|c| updatable.contains(c.update_key())),
                 cpu: total.cpu,
                 mem: total.mem,
                 pinned: pins.contains(&id),
@@ -474,6 +474,52 @@ pub fn compose_path(id: &str, containers: &[Inspected], stacks_dir: &Path) -> Op
         .label(WORKING_DIR)
         .and_then(|dir| compose_file(Path::new(dir)));
     listed.filter(|path| path.is_file()).or(from_dir)
+}
+
+/// Every compose file an app is made of. An app started elsewhere can have
+/// several (`-f compose.yml -f compose.prod.yml`, or an override file):
+/// Compose recorded them all, and recreating the app from the first alone
+/// would drop the ports, folders and settings the others add.
+pub fn compose_files(
+    id: &str,
+    containers: &[Inspected],
+    stacks_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let first = compose_path(id, containers, stacks_dir).ok_or("no compose file")?;
+    if first.starts_with(stacks_dir) {
+        return Ok(vec![first]);
+    }
+    let listed: Vec<PathBuf> = containers
+        .iter()
+        .find(|c| c.label(PROJECT) == Some(id))
+        .and_then(|c| c.label(CONFIG_FILES))
+        .into_iter()
+        .flat_map(|files| files.split(','))
+        .map(PathBuf::from)
+        .collect();
+    if listed.len() < 2 {
+        return Ok(vec![first]);
+    }
+    match listed.iter().find(|file| !file.is_file()) {
+        Some(missing) => Err(format!(
+            "it was started from several compose files, and {} is not there any more",
+            missing.display()
+        )),
+        None => Ok(listed),
+    }
+}
+
+/// Which of `names` the `.env` file beside a compose file sets. Compose
+/// lets the environment win over that file, so Hearth's own value for one
+/// of these must not be passed.
+pub fn set_in_env_file<'a>(dir: &Path, names: &[&'a str]) -> Vec<&'a str> {
+    let text = std::fs::read_to_string(dir.join(".env")).unwrap_or_default();
+    let set: HashSet<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, _)| key.trim().trim_start_matches("export ").trim())
+        .collect();
+    names.iter().copied().filter(|n| set.contains(n)).collect()
 }
 
 pub fn detail(id: &str, containers: &[Inspected], stacks_dir: &Path) -> AppDetail {
@@ -598,6 +644,55 @@ mod tests {
         for bad in ["", "-x", "Jellyfin", "a/b", "..", "a b", "a;rm"] {
             assert!(!valid_id(bad), "{bad:?} must be refused");
         }
+    }
+
+    #[test]
+    fn an_app_made_of_several_files_keeps_them_all() {
+        let dir = std::env::temp_dir().join(format!("hearth-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("stacks")).unwrap();
+        let (base, over) = (dir.join("compose.yml"), dir.join("prod.yml"));
+        std::fs::write(&base, "").unwrap();
+        std::fs::write(&over, "").unwrap();
+        let mut c = container("web", "nginx", "running", Some("site"));
+        c.labels.insert(
+            CONFIG_FILES.into(),
+            format!("{},{}", base.display(), over.display()),
+        );
+        let list = [c];
+        let stacks = dir.join("stacks");
+        assert_eq!(
+            compose_files("site", &list, &stacks),
+            Ok(vec![base.clone(), over.clone()])
+        );
+        std::fs::remove_file(&over).unwrap();
+        let missing = compose_files("site", &list, &stacks).unwrap_err();
+        assert!(missing.contains("prod.yml"), "{missing}");
+        // One Hearth manages is its one file, whatever the label says.
+        std::fs::create_dir_all(stacks.join("site")).unwrap();
+        let own = stacks.join("site/compose.yaml");
+        std::fs::write(&own, "").unwrap();
+        assert_eq!(compose_files("site", &list, &stacks), Ok(vec![own]));
+
+        std::fs::write(dir.join(".env"), "# PGID=1\nPUID=1000\nexport TZ = UTC\n").unwrap();
+        assert_eq!(set_in_env_file(&dir, &["PUID", "PGID", "TZ"]), ["PUID", "TZ"]);
+        assert!(set_in_env_file(&stacks, &["PUID"]).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_is_marked_by_the_image_a_container_runs() {
+        // Two apps on one name; the first was updated and runs the new image.
+        let mut new = container("a", "redis:7", "running", Some("a"));
+        new.image_id = "sha256:new".into();
+        let mut old = container("b", "redis:7", "running", Some("b"));
+        old.image_id = "sha256:old".into();
+        let updatable = HashSet::from(["sha256:old".to_owned()]);
+        let apps = assemble(&[new, old], &[], &HashMap::new(), &HashSet::new(), &updatable);
+        assert_eq!(
+            apps.iter().map(|a| a.update).collect::<Vec<_>>(),
+            [false, true]
+        );
     }
 
     #[test]

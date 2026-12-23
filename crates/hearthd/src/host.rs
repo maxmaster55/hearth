@@ -52,8 +52,9 @@ pub async fn sample_loop(shared: Arc<Shared>) {
         let elapsed = last.elapsed().as_secs_f64().max(0.001);
         last = Instant::now();
         let (mut down, mut up) = (0u64, 0u64);
+        let real = networks.keys().any(|name| has_device(name));
         for (name, data) in &networks {
-            if is_physical(name) {
+            if if real { has_device(name) } else { is_physical(name) } {
                 down += data.received();
                 up += data.transmitted();
             }
@@ -138,8 +139,18 @@ pub async fn sample_loop(shared: Arc<Shared>) {
     }
 }
 
+/// Whether an interface is hardware, or a virtual machine's stand-in for it.
+/// A bridge, bond or VLAN on top of one carries the same traffic again.
+fn has_device(name: &str) -> bool {
+    std::path::Path::new("/sys/class/net")
+        .join(name)
+        .join("device")
+        .exists()
+}
+
 /// Skips loopback and the virtual interfaces Docker and VPNs create, whose
-/// traffic would otherwise be counted twice.
+/// traffic would otherwise be counted twice. Only for a machine that shows
+/// no hardware, such as an LXC container.
 fn is_physical(name: &str) -> bool {
     const VIRTUAL: &[&str] = &[
         "lo",

@@ -571,6 +571,70 @@ pub fn check(mut config: Config) -> Result<Config, String> {
     Ok(config)
 }
 
+/// Settings that are fine one by one and do not work together. Apart from
+/// [`check`], which also guards what is loaded at start: a router must come
+/// up with settings that an earlier version accepted.
+pub fn conflicts(config: &Config) -> Result<(), String> {
+    let lan = lan_net(config);
+    // The last address of a network reaches everyone on it.
+    let last = |net: Net| Ipv4Addr::from(u32::from(net.base()) | !net.mask_bits());
+    let own = |net: Net| net.addr != net.base() && net.addr != last(net);
+    if !own(lan) {
+        return Err("Home network: the router cannot take the network's last address.".into());
+    }
+    if config.dhcp.enabled {
+        let ends = [&config.dhcp.start, &config.dhcp.end];
+        let bad = |ip: Ipv4Addr| ip == lan.base() || ip == last(lan);
+        if ends.iter().any(|ip| ip.parse().is_ok_and(bad)) {
+            return Err(format!(
+                "The first and the last address of {} cannot be handed out.",
+                lan.cidr()
+            ));
+        }
+    }
+    for rule in &config.devices {
+        if rule.fixed_ip.parse() == Ok(last(lan)) {
+            return Err(format!(
+                "{} cannot be reserved: it is the network's last address.",
+                rule.fixed_ip
+            ));
+        }
+    }
+    let mut nets = vec![("home network", lan)];
+    if config.wifi.enabled && config.wifi.guest.enabled {
+        let guest = guest_net(config);
+        if !own(guest) || !guest.addr.is_private() {
+            return Err(
+                "Guest network: use a private address for the router, such as 192.168.9.1.".into(),
+            );
+        }
+        nets.push(("guest network", guest));
+    }
+    if config.vpn.enabled {
+        nets.push(("VPN", vpn_net(config)));
+        let taken = config.firewall.forwards.iter().find(|f| {
+            f.enabled && f.port == config.vpn.port && protos(f.proto).contains(&Proto::Udp)
+        });
+        if let Some(forward) = taken {
+            return Err(format!(
+                "{}: internet port {} is the VPN's own. Forward another one, or only TCP.",
+                forward.name, forward.port
+            ));
+        }
+    }
+    if config.wan.mode == WanMode::Static {
+        nets.extend(Net::parse(&config.wan.address).map(|net| ("internet side", net)));
+    }
+    for (i, (name, net)) in nets.iter().enumerate() {
+        if let Some((other, _)) = nets[..i].iter().find(|(_, o)| o.overlaps(*net)) {
+            return Err(format!(
+                "The {other} and the {name} use the same addresses. Give one of them a different range."
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_ssid(ssid: &str, what: &str) -> Result<(), String> {
     let ok = !ssid.is_empty()
         && ssid.len() <= 32
@@ -879,6 +943,10 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
             &limit(after),
         );
     }
+    if d.0.is_empty() && old != new {
+        // The page offers Apply only when there is something to name.
+        d.0.push("The order of the entries changed".into());
+    }
     d.0
 }
 
@@ -892,6 +960,59 @@ mod tests {
         config.wan.iface = "enp1s0".into();
         config.lan.ifaces = vec!["enp2s0".into()];
         config
+    }
+
+    #[test]
+    fn settings_that_do_not_work_together_are_refused() {
+        let refused = |change: &dyn Fn(&mut Config), word: &str| {
+            let mut config = sample();
+            conflicts(&config).unwrap();
+            change(&mut config);
+            // Still fine to start with.
+            let config = check(config).unwrap();
+            let message = conflicts(&config).unwrap_err();
+            assert!(message.contains(word), "{message}");
+        };
+        refused(&|c| c.lan.address = "192.168.1.255".into(), "last address");
+        refused(&|c| c.dhcp.end = "192.168.1.255".into(), "handed out");
+        let vpn = |c: &mut Config| {
+            c.vpn.enabled = true;
+            c.vpn.public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+        };
+        refused(
+            &|c| {
+                vpn(c);
+                c.firewall.forwards.push(Forward {
+                    id: 1,
+                    name: "Game".into(),
+                    proto: Proto::Both,
+                    port: c.vpn.port,
+                    to: "192.168.1.10".into(),
+                    to_port: 1,
+                    enabled: true,
+                });
+            },
+            "VPN's own",
+        );
+        refused(
+            &|c| {
+                c.wan.mode = WanMode::Static;
+                c.wan.address = "192.168.1.7/24".into();
+                c.wan.gateway = "192.168.1.254".into();
+            },
+            "same addresses",
+        );
+    }
+
+    #[test]
+    fn a_new_order_counts_as_a_change() {
+        let mut old = sample();
+        old.dns.deny = vec!["a.example".into(), "b.example".into()];
+        let mut new = old.clone();
+        new.dns.deny.reverse();
+        let name = |mac: &str| mac.to_owned();
+        assert_eq!(changes(&old, &new, &name).len(), 1);
+        assert!(changes(&old, &old, &name).is_empty());
     }
 
     #[test]

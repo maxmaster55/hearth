@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, Timelike};
 use hearth_proto::net::{
-    Config, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot, Tool,
+    Config, Ddns, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot, Tool,
     GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
 };
 use hearth_proto::{Alert, Level};
@@ -23,6 +23,8 @@ const PING_EVERY: Duration = Duration::from_secs(5);
 /// Pings remembered for the loss figure: an hour's worth.
 const PINGS_KEPT: usize = 720;
 const LISTS_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How soon to try again when no list could be reached.
+const LISTS_RETRY: Duration = Duration::from_secs(900);
 const DDNS_EVERY: Duration = Duration::from_secs(300);
 /// Devices that turn up this soon after the very first start are not news.
 const SETTLE_SECS: u64 = 120;
@@ -36,15 +38,45 @@ const DDNS_KEY: &str = "ddns_address";
 pub struct Line {
     pub latency_ms: Option<f32>,
     answered: VecDeque<bool>,
+    /// What is pinged. A server that never answers says nothing.
+    target: String,
+    answers: bool,
+    lost_in_a_row: usize,
 }
 
+/// Pings lost in a row that mean nothing gets through: about half a minute.
+const OUTAGE: usize = 6;
+
 impl Line {
-    fn note(&mut self, reply: Option<f32>) {
+    fn note(&mut self, target: &str, reply: Option<f32>) {
+        if self.target != target {
+            *self = Line {
+                target: target.to_owned(),
+                ..Line::default()
+            };
+        }
         self.latency_ms = reply;
+        if reply.is_some() {
+            if self.out() {
+                // An outage is over, not an hour of a bad connection.
+                let kept = self.answered.len() - self.lost_in_a_row.min(self.answered.len());
+                self.answered.truncate(kept);
+            }
+            self.answers = true;
+            self.lost_in_a_row = 0;
+        } else {
+            self.lost_in_a_row += 1;
+        }
         if self.answered.len() == PINGS_KEPT {
             self.answered.pop_front();
         }
         self.answered.push_back(reply.is_some());
+    }
+
+    /// Whether nothing gets through any more. The port can be up, with an
+    /// address, while the provider behind it is not there.
+    pub fn out(&self) -> bool {
+        self.answers && self.lost_in_a_row >= OUTAGE
     }
 
     /// Pings lost, 0 to 100.
@@ -122,6 +154,15 @@ pub fn asleep(config: &Config, minutes: u32) -> Vec<String> {
         .collect()
 }
 
+/// What Beacon itself has trouble with.
+#[derive(Default)]
+pub struct Trouble {
+    /// Why the settings are not on the machine.
+    pub apply: Option<String>,
+    /// Programs that stop again after every start.
+    pub failing: Vec<&'static str>,
+}
+
 /// The problems that are true now, worst first.
 pub fn evaluate(
     snapshot: &Snapshot,
@@ -129,6 +170,7 @@ pub fn evaluate(
     tools: &[Tool],
     demo: bool,
     root: bool,
+    trouble: &Trouble,
 ) -> Vec<Alert> {
     let mut found = Vec::new();
     let mut add = |key: String, level: Level, text: String| {
@@ -160,6 +202,20 @@ pub fn evaluate(
                 "The internet connection is losing {:.0}% of what is sent.",
                 snapshot.internet.loss
             ),
+        );
+    }
+    if let Some(message) = trouble.apply.as_ref().filter(|_| demo || root) {
+        add(
+            "apply".into(),
+            Level::Critical,
+            format!("Beacon's settings could not be put on this machine. {message}"),
+        );
+    }
+    for name in &trouble.failing {
+        add(
+            format!("failing:{name}"),
+            Level::Critical,
+            format!("{name} stops again each time it is started. The system log says why: journalctl -u beacond."),
         );
     }
     if !demo && !root {
@@ -201,6 +257,16 @@ pub fn evaluate(
     found
 }
 
+/// Seconds a problem stays after it was last seen. The loss is counted over
+/// an hour and can hover around its limit for minutes.
+fn hold(alert: &Alert) -> u64 {
+    if alert.key == "loss" {
+        600
+    } else {
+        0
+    }
+}
+
 fn megabits(bytes_per_second: f64) -> f32 {
     (bytes_per_second * 8.0 / 1_000_000.0) as f32
 }
@@ -224,6 +290,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     let mut last = Instant::now();
     let mut was_up: Option<bool> = None;
     let mut connected: Vec<u32> = Vec::new();
+    let mut counted = String::new();
     loop {
         let config = shared.stage.lock().unwrap().applied().clone();
         let mut seen: Observed = shared.system.observe(&config).await;
@@ -260,10 +327,15 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         }
 
         // The internet connection.
-        let primed = tick > 0;
+        // Another port has other totals.
+        let same = counted == render::wan_dev(&config);
+        if !same {
+            counted = render::wan_dev(&config).to_owned();
+        }
+        let primed = tick > 0 && same;
         let down = rx.take(seen.wan_rx, primed) as f64 / dt;
         let up = tx.take(seen.wan_tx, primed) as f64 / dt;
-        dropped.take(seen.dropped, primed);
+        dropped.take(seen.dropped, tick > 0);
         let wan = seen
             .links
             .iter()
@@ -271,12 +343,12 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         let address = wan
             .map(|link| link.address.split('/').next().unwrap_or("").to_owned())
             .unwrap_or_default();
-        let (latency_ms, loss) = {
+        let (latency_ms, loss, out) = {
             let line = shared.line.lock().unwrap();
-            (line.latency_ms, line.loss())
+            (line.latency_ms, line.loss(), line.out())
         };
         let internet = Internet {
-            up: wan.is_some_and(|link| link.up) && !address.is_empty(),
+            up: wan.is_some_and(|link| link.up) && !address.is_empty() && !out,
             address,
             gateway: String::new(),
             latency_ms,
@@ -395,8 +467,12 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             crate::system::System::Real(real) => real.is_root(),
             crate::system::System::Demo(_) => true,
         };
-        let found = evaluate(&snapshot, &config, &tools, shared.system.is_demo(), root);
-        let (current, change) = shared.alerts.apply(found, now);
+        let failing = shared.system.failing().await;
+        let apply = shared.stage.lock().unwrap().trouble.clone();
+        let trouble = Trouble { apply, failing };
+        let demo = shared.system.is_demo();
+        let found = evaluate(&snapshot, &config, &tools, demo, root, &trouble);
+        let (current, change) = shared.alerts.apply(found, now, hold);
         for alert in &change.raised {
             // A new device already made an event when it joined.
             if !alert.key.starts_with("new:") {
@@ -479,48 +555,64 @@ pub async fn latency_loop(shared: Arc<Shared>) {
         };
         if active {
             let reply = shared.system.ping(&target).await;
-            shared.line.lock().unwrap().note(reply);
+            shared.line.lock().unwrap().note(&target, reply);
         }
         tokio::time::sleep(PING_EVERY).await;
     }
 }
 
-/// Fetches the blocklists now. Says what happened as an event.
-pub async fn update_lists(shared: &Arc<Shared>) {
+/// Fetches the blocklists now. Says what happened as an event; when nothing
+/// did, only if somebody `asked`. Failures are not said when this is `again`
+/// after one. Returns whether any list was reached.
+pub async fn update_lists(shared: &Arc<Shared>, asked: bool, again: bool) -> bool {
     let config = shared.stage.lock().unwrap().applied().clone();
     let file = shared.run.join("blocklist.conf");
-    let wanted = !blocklist::sources(&config).is_empty();
+    let kept = shared.lists.clone();
+    let lists = blocklist::sources(&config).len();
+    let wanted = lists > 0;
     if shared.system.is_demo() {
         let names = if wanted { "214880" } else { "0" };
         shared.db.set(LISTED_KEY, names);
         shared
             .db
             .set(LISTS_UPDATED_KEY, &hearth_kit::now().to_string());
-        return;
+        return true;
     }
-    let built = tokio::task::spawn_blocking(move || blocklist::build(&config, &file)).await;
+    let built = tokio::task::spawn_blocking(move || blocklist::build(&config, &file, &kept)).await;
     match built {
-        Ok(Ok((count, changed, failed))) => {
-            shared.db.set(LISTED_KEY, &count.to_string());
-            shared
-                .db
-                .set(LISTS_UPDATED_KEY, &hearth_kit::now().to_string());
-            if !changed {
-                // Same names as before: leave the DNS server running.
-                return;
+        Ok(Ok(built)) => {
+            let reached = !wanted || built.failed.len() < lists;
+            shared.db.set(LISTED_KEY, &built.count.to_string());
+            if reached {
+                shared
+                    .db
+                    .set(LISTS_UPDATED_KEY, &hearth_kit::now().to_string());
             }
-            shared.system.reload_dns().await;
-            if wanted {
-                shared.emit(format!("Blocklists updated: {count} names."));
+            // With the same names as before the DNS server is left running.
+            if built.changed {
+                shared.system.reload_dns().await;
             }
-            for message in failed {
-                shared.emit(format!("A blocklist could not be fetched. {message}"));
+            if wanted && reached && (built.changed || asked) {
+                shared.emit(format!("Blocklists updated: {} names.", built.count));
             }
+            if reached || !again {
+                for message in built.failed {
+                    shared.emit(format!(
+                        "A blocklist could not be fetched. Its last copy is used, if there is one. {message}"
+                    ));
+                }
+            }
+            reached
         }
-        Ok(Err(message)) => shared.emit(format!(
-            "The blocklists could not be fetched, so the earlier ones stay. {message}"
-        )),
-        Err(_) => {}
+        Ok(Err(message)) => {
+            if !again {
+                shared.emit(format!(
+                    "The blocklists could not be fetched, so the earlier ones stay. {message}"
+                ));
+            }
+            false
+        }
+        Err(_) => false,
     }
 }
 
@@ -528,22 +620,37 @@ pub async fn update_lists(shared: &Arc<Shared>) {
 pub async fn lists_loop(shared: Arc<Shared>) {
     // Give the network a moment after start.
     tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut again = false;
     loop {
-        update_lists(&shared).await;
+        // No list reached at all is the connection, not the lists: a router
+        // that just started may take minutes to get online.
+        again = !update_lists(&shared, false, again).await;
+        let next = if again { LISTS_RETRY } else { LISTS_EVERY };
         tokio::select! {
-            () = tokio::time::sleep(LISTS_EVERY) => {}
+            () = tokio::time::sleep(next) => {}
             () = shared.lists_changed.notified() => {}
         }
     }
 }
 
+/// What was last told to the dynamic-name provider: the internet address, and
+/// where it was sent, so a new provider or name is told as well. Hashed,
+/// since the update address can hold a token.
+fn ddns_sent(ddns: &Ddns, address: &str) -> String {
+    let text = format!("{}\n{}\n{address}", ddns.hostname, ddns.url);
+    hearth_kit::auth::sha256_hex(text.as_bytes())
+}
+
 /// Tells the dynamic-name provider when the internet address changes.
 pub async fn ddns_loop(shared: Arc<Shared>) {
+    // What could not be sent, so that it is said once and not at every try.
+    let mut failed = None;
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let ddns = shared.stage.lock().unwrap().applied().ddns.clone();
         let address = shared.snapshot.borrow().internet.address.clone();
-        let stale = shared.db.get(DDNS_KEY).as_deref() != Some(address.as_str());
+        let key = ddns_sent(&ddns, &address);
+        let stale = shared.db.get(DDNS_KEY).as_deref() != Some(key.as_str());
         if ddns.enabled && !address.is_empty() && stale && !shared.system.is_demo() {
             let url = ddns.url.replace("{ip}", &address);
             let sent = tokio::task::spawn_blocking(move || {
@@ -551,23 +658,25 @@ pub async fn ddns_loop(shared: Arc<Shared>) {
                     .timeout_global(Some(Duration::from_secs(20)))
                     .build()
                     .into();
-                agent.get(&url).call().map(drop).map_err(|e| e.to_string())
+                agent.get(&url).call().is_ok()
             })
             .await;
             match sent {
-                Ok(Ok(())) => {
-                    shared.db.set(DDNS_KEY, &address);
+                Ok(true) => {
+                    failed = None;
+                    shared.db.set(DDNS_KEY, &key);
                     shared.emit(format!("{} now points at {address}.", ddns.hostname));
                 }
-                Ok(Err(message)) => {
-                    // The message may hold the update address with its token.
-                    let _ = message;
+                // The error may hold the update address with its token, so it
+                // is not shown.
+                Ok(false) if failed.as_ref() != Some(&key) => {
+                    failed = Some(key);
                     shared.emit(format!(
-                        "{} could not be updated. Check the update address.",
+                        "{} could not be updated. Check the update address. Beacon keeps trying.",
                         ddns.hostname
                     ));
                 }
-                Err(_) => {}
+                _ => {}
             }
         }
         tokio::time::sleep(DDNS_EVERY).await;
@@ -643,8 +752,9 @@ mod tests {
             needed_for: "Wi-Fi".into(),
             found: false,
         }];
+        let none = Trouble::default();
         // Not set up yet: one calm note, no alarm about the internet.
-        let found = evaluate(&Snapshot::default(), &Config::default(), &tools, true, true);
+        let found = evaluate(&Snapshot::default(), &Config::default(), &tools, true, true, &none);
         assert_eq!(found.len(), 1);
         assert_eq!(
             (found[0].key.as_str(), found[0].level),
@@ -653,6 +763,14 @@ mod tests {
 
         let mut config = router();
         config.wifi.enabled = true;
+        let trouble = Trouble {
+            apply: Some("no card".into()),
+            failing: vec!["dnsmasq"],
+        };
+        let found = evaluate(&Snapshot::default(), &config, &[], false, true, &trouble);
+        let keys: Vec<&str> = found.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, ["internet", "apply", "failing:dnsmasq"]);
+
         let mut snapshot = Snapshot::default();
         snapshot.devices.push(Device {
             mac: "24:6f:28:3f:a2:c8".into(),
@@ -660,7 +778,7 @@ mod tests {
             is_new: true,
             ..Device::default()
         });
-        let found = evaluate(&snapshot, &config, &tools, false, false);
+        let found = evaluate(&snapshot, &config, &tools, false, false, &none);
         let keys: Vec<&str> = found.iter().map(|a| a.key.as_str()).collect();
         // Worst first.
         assert_eq!(
@@ -670,7 +788,7 @@ mod tests {
 
         snapshot.internet.up = true;
         snapshot.internet.loss = 35.0;
-        let found = evaluate(&snapshot, &config, &[], true, true);
+        let found = evaluate(&snapshot, &config, &[], true, true, &none);
         assert!(found
             .iter()
             .any(|a| a.key == "loss" && a.text.contains("35%")));
@@ -692,9 +810,25 @@ mod tests {
         let mut line = Line::default();
         assert_eq!(line.loss(), 0.0);
         for reply in [Some(10.0), None, Some(12.0), Some(11.0)] {
-            line.note(reply);
+            line.note("1.1.1.1", reply);
         }
         assert_eq!(line.loss(), 25.0);
         assert_eq!(line.latency_ms, Some(11.0));
+        // Half a minute without an answer is an outage. Once it is over it
+        // does not count as a connection that loses things.
+        for _ in 0..OUTAGE - 1 {
+            line.note("1.1.1.1", None);
+        }
+        assert!(!line.out());
+        line.note("1.1.1.1", None);
+        assert!(line.out());
+        line.note("1.1.1.1", Some(9.0));
+        assert!(!line.out());
+        assert_eq!(line.loss(), 20.0);
+        // A server that never answers is not an outage.
+        for _ in 0..20 {
+            line.note("10.0.0.53", None);
+        }
+        assert!(!line.out());
     }
 }

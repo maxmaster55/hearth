@@ -109,13 +109,18 @@ pub struct Shared {
     /// Held for the length of [`Shared::refresh_apps`].
     refreshing: tokio::sync::Mutex<()>,
     pub usage: RwLock<HashMap<String, Usage>>,
-    /// Images for which the registry has something newer.
+    /// Images for which the registry has something newer, by
+    /// [`Inspected::update_key`].
     pub updatable: RwLock<HashSet<String>>,
     /// Managed apps whose store now offers a different compose file.
     pub store_updates: RwLock<HashSet<String>>,
     /// The missing buildx plugin was reported; it is said once.
     pub buildx_reported: std::sync::atomic::AtomicBool,
     pub health: RwLock<HashMap<String, DiskHealth>>,
+    /// When listing the containers began to fail, while it does.
+    pub engine_failing: RwLock<Option<std::time::Instant>>,
+    /// Apps whose last scheduled backup failed, and why.
+    pub backup_failures: RwLock<backups::Failures>,
     /// A mount, unmount, pool or share change waiting for Keep.
     pub mounts: disks::Staging,
     /// Hearth's own next release.
@@ -199,11 +204,36 @@ impl Shared {
     /// `docker compose` for one app on a chosen engine, for an install that
     /// has not recorded its engine yet.
     pub fn compose_on(&self, side: Side, id: &str, file: &Path, args: &[&str]) -> Command {
-        let file_arg = file.to_string_lossy();
-        let mut full = vec!["compose", "--project-name", id, "--file", &file_arg];
+        self.compose_files(side, id, &[file.to_owned()], args)
+    }
+
+    /// `docker compose` for an app made of several files, the first of which
+    /// says where the project is.
+    pub fn compose_files(
+        &self,
+        side: Side,
+        id: &str,
+        files: &[PathBuf],
+        args: &[&str],
+    ) -> Command {
+        let dir = files.first().and_then(|file| file.parent());
+        let names: Vec<_> = files.iter().map(|file| file.to_string_lossy()).collect();
+        let mut full = vec!["compose", "--project-name", id];
+        for name in &names {
+            full.extend(["--file", name.as_ref()]);
+        }
         full.extend(args);
-        let mut command = self.engines.get(side).command(&full, file.parent());
-        command.envs(self.compose_vars(id));
+        let mut command = self.engines.get(side).command(&full, dir);
+        let mut vars = self.compose_vars(id);
+        if let Some(dir) = dir {
+            let theirs = apps::set_in_env_file(dir, &["PUID", "PGID", "TZ"]);
+            vars.retain(|(name, _)| !theirs.contains(name));
+            for name in theirs {
+                // Nor hearthd's own, which would win over the file too.
+                command.env_remove(name);
+            }
+        }
+        command.envs(vars);
         command
     }
 
@@ -286,8 +316,15 @@ impl Shared {
     /// Re-evaluates the alert rules; new and cleared problems become events
     /// and, when an address is set, notifications.
     pub fn refresh_alerts(self: &Arc<Self>) {
-        let found = alerts::evaluate(&self.snapshot.borrow(), &self.containers.read().unwrap());
-        let (current, change) = self.alerts.apply(found, now());
+        let (found, hold) = {
+            let snapshot = self.snapshot.borrow();
+            let mut found = alerts::evaluate(&snapshot, &self.containers.read().unwrap());
+            found.extend(alerts::backups(&self.backup_failures.read().unwrap(), &snapshot));
+            found.extend(alerts::engine(*self.engine_failing.read().unwrap()));
+            found.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.key.cmp(&b.key)));
+            (found, alerts::hold(&snapshot))
+        };
+        let (current, change) = self.alerts.apply(found, now(), hold);
         for alert in &change.raised {
             self.emit(None, alert.text.clone());
             self.notify("Hearth alert", &alert.text, alert.level);
@@ -717,6 +754,7 @@ async fn main() {
 
     let (snapshot, _) = watch::channel(Snapshot::default());
     let (wire, _) = broadcast::channel(256);
+    let backup_failures = backups::load_failures(&db);
     let shared = Arc::new(Shared {
         snapshot,
         jobs: {
@@ -762,6 +800,8 @@ async fn main() {
         store_updates: RwLock::default(),
         buildx_reported: Default::default(),
         health: RwLock::default(),
+        engine_failing: RwLock::default(),
+        backup_failures: RwLock::new(backup_failures),
         mounts: disks::staging(),
         release: update::State::default(),
         cloud: cloud::State::default(),
@@ -846,8 +886,16 @@ fn import_legacy_password(auth: &auth::Auth) {
 async fn app_loop(shared: Arc<Shared>, mut failing: bool) {
     loop {
         match shared.refresh_apps().await {
-            Ok(()) => failing = false,
+            Ok(()) => {
+                failing = false;
+                *shared.engine_failing.write().unwrap() = None;
+            }
             Err(e) => {
+                shared
+                    .engine_failing
+                    .write()
+                    .unwrap()
+                    .get_or_insert_with(std::time::Instant::now);
                 // Say it once, not every three seconds.
                 if !failing {
                     eprintln!("hearthd: cannot list apps: {e}");
@@ -911,7 +959,8 @@ async fn backup_loop(shared: Arc<Shared>) {
 
 async fn smart_loop(shared: Arc<Shared>) {
     loop {
-        let health = smart::read_all().await;
+        let last = shared.health.read().unwrap().clone();
+        let health = smart::read_all(last).await;
         *shared.health.write().unwrap() = health;
         tokio::time::sleep(SMART_CHECK).await;
     }

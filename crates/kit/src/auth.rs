@@ -140,6 +140,10 @@ pub struct Auth {
     /// console. Not needed from the machine itself.
     setup_code: String,
     failures: Mutex<(u32, Instant)>,
+    /// Held while a password is checked. Guesses sent at the same moment
+    /// would otherwise all pass the lockout before the first one failed,
+    /// and each Argon2 check takes 19 MB.
+    checking: tokio::sync::Mutex<()>,
     /// Checked against for a name nobody has, so it takes as long as a
     /// wrong password.
     decoy: String,
@@ -180,6 +184,7 @@ impl Auth {
             cookie,
             setup_code: format!("{:06}", OsRng.next_u32() % 1_000_000),
             failures: Mutex::new((0, Instant::now())),
+            checking: tokio::sync::Mutex::new(()),
             decoy: hash_password("decoy").expect("Argon2 hashes with the default parameters"),
         }
     }
@@ -268,8 +273,20 @@ impl Auth {
     }
 
     /// Checks a password off the async threads (Argon2 is slow on purpose),
-    /// counting failures toward the lockout. Returns the account.
-    async fn check(self: &Arc<Self>, name: String, password: String) -> Option<String> {
+    /// one at a time, counting failures toward the lockout. Returns the
+    /// account, or the refusal while logins are locked.
+    async fn check(
+        self: &Arc<Self>,
+        name: String,
+        password: String,
+    ) -> Result<Option<String>, Response> {
+        let _turn = self.checking.lock().await;
+        if let Some(seconds) = self.locked_for() {
+            return Err(fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Too many wrong passwords. Try again in {seconds} seconds."),
+            ));
+        }
         let auth = self.clone();
         let account = tokio::task::spawn_blocking(move || auth.verify(&name, &password))
             .await
@@ -280,7 +297,7 @@ impl Auth {
         } else {
             self.note_failure();
         }
-        account
+        Ok(account)
     }
 
     /// The session token a request carries: an `Authorization: Bearer`
@@ -522,13 +539,11 @@ async fn login(
             "This request came from another site.",
         );
     }
-    if let Some(seconds) = auth.locked_for() {
-        return fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("Too many wrong passwords. Try again in {seconds} seconds."),
-        );
-    }
-    match auth.check(body.name.trim().to_owned(), body.password).await {
+    let account = match auth.check(body.name.trim().to_owned(), body.password).await {
+        Ok(account) => account,
+        Err(refusal) => return refusal,
+    };
+    match account {
         Some(account) => logged_in(&auth, &headers, &account, body.token),
         None if auth.accounts.named()
             && body.name.trim().is_empty()
@@ -579,11 +594,15 @@ async fn change_password(
     let Some((account, old)) = auth.accounts.find(&name) else {
         return fail(StatusCode::UNAUTHORIZED, "Log in first.");
     };
-    if auth.check(account.clone(), body.current).await.is_none() {
-        return fail(
-            StatusCode::UNAUTHORIZED,
-            "The current password is not right.",
-        );
+    match auth.check(account.clone(), body.current).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                "The current password is not right.",
+            )
+        }
+        Err(refusal) => return refusal,
     }
     let stored = hash_off_thread(body.new.clone())
         .await
@@ -755,6 +774,25 @@ mod tests {
         let token = with["token"].as_str().unwrap();
         assert_eq!(token.len(), 64);
         assert!(auth.db.session_is_live(&hash_token(token), now()));
+    }
+
+    #[tokio::test]
+    async fn guesses_sent_together_do_not_outrun_the_lockout() {
+        let auth = Arc::new(auth());
+        auth.accounts
+            .create("", &hash_password("the right one").unwrap())
+            .unwrap();
+        let guesses: Vec<_> = (0..12)
+            .map(|i| {
+                let auth = auth.clone();
+                tokio::spawn(async move { auth.check(String::new(), format!("guess {i}")).await.is_ok() })
+            })
+            .collect();
+        let mut checked = 0;
+        for guess in guesses {
+            checked += u32::from(guess.await.unwrap());
+        }
+        assert_eq!(checked, MAX_FAILURES, "the rest are refused unchecked");
     }
 
     #[test]

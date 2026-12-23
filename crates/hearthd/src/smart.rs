@@ -8,7 +8,9 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 /// Health per device name without `/dev/`, such as "sda" or "nvme0n1".
-pub async fn read_all() -> HashMap<String, DiskHealth> {
+/// A drive that is asleep is left asleep, and keeps what `last` says of it:
+/// asking it would spin it up at every check.
+pub async fn read_all(mut last: HashMap<String, DiskHealth>) -> HashMap<String, DiskHealth> {
     let mut health = HashMap::new();
     let Some(scan) = smartctl(&["--scan", "--json"]).await else {
         return health;
@@ -26,12 +28,22 @@ pub async fn read_all() -> HashMap<String, DiskHealth> {
         return health;
     };
     for device in scan.devices {
-        let Some(report) = smartctl(&["--health", "--attributes", "--json", &device.name]).await
-        else {
-            continue;
+        let report = smartctl(&[
+            "--nocheck=standby",
+            "--health",
+            "--attributes",
+            "--json",
+            &device.name,
+        ])
+        .await;
+        let name = device.name.trim_start_matches("/dev/").to_owned();
+        let known = match report {
+            Some(report) if asleep(&report) => last.remove(&name),
+            Some(report) => parse_report(&report),
+            None => None,
         };
-        if let Some(parsed) = parse_report(&report) {
-            health.insert(device.name.trim_start_matches("/dev/").to_owned(), parsed);
+        if let Some(known) = known {
+            health.insert(name, known);
         }
     }
     health
@@ -42,6 +54,16 @@ pub async fn read_all() -> HashMap<String, DiskHealth> {
 async fn smartctl(args: &[&str]) -> Option<String> {
     let out = Command::new("smartctl").args(args).output().await.ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned()).filter(|s| !s.trim().is_empty())
+}
+
+/// Whether smartctl may have left the drive alone because it sleeps. It then
+/// exits with status 2 and no verdict, just as when it cannot read a drive;
+/// either way it has learned nothing that replaces what was known.
+fn asleep(json: &str) -> bool {
+    let Ok(report) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    report["smart_status"].is_null() && report["smartctl"]["exit_status"] == 2
 }
 
 fn parse_report(json: &str) -> Option<DiskHealth> {
@@ -105,6 +127,15 @@ mod tests {
         // Permission denied: smartctl still prints JSON, without a verdict.
         assert_eq!(parse_report(r#"{"smartctl":{"exit_status":2}}"#), None);
         assert_eq!(parse_report("not json"), None);
+    }
+
+    #[test]
+    fn a_sleeping_drive_is_not_a_changed_one() {
+        assert!(asleep(r#"{"smartctl":{"exit_status":2}}"#));
+        assert!(!asleep(r#"{"smartctl":{"exit_status":0},"smart_status":{"passed":true}}"#));
+        // Status flags of a failing drive come with a verdict.
+        assert!(!asleep(r#"{"smartctl":{"exit_status":2},"smart_status":{"passed":false}}"#));
+        assert!(!asleep("not json"));
     }
 
     #[test]

@@ -61,6 +61,8 @@ pub struct Shared {
     pub lists_changed: tokio::sync::Notify,
     /// Generated files, leases and the DNS log.
     pub run: PathBuf,
+    /// The last copy of each blocklist, kept over a restart.
+    pub lists: PathBuf,
 }
 
 impl Shared {
@@ -161,6 +163,9 @@ fn render_to(
     ];
     if let Some(text) = rendered.hostapd {
         files.push(("hostapd.conf".to_owned(), text));
+    }
+    if let Some(text) = rendered.pppd {
+        files.push(("pppd.conf".to_owned(), text));
     }
     files.extend(rendered.networkd);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -265,6 +270,7 @@ async fn main() {
         asleep_sent: Mutex::new(None),
         lists_changed: tokio::sync::Notify::new(),
         run,
+        lists: data.join("lists"),
     });
 
     stage::start(&shared).await;

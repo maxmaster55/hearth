@@ -94,7 +94,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
         }]),
         ClientMsg::UpdateLists => {
             let shared = shared.clone();
-            tokio::spawn(async move { watch::update_lists(&shared).await });
+            tokio::spawn(async move { watch::update_lists(&shared, true, false).await });
             Ok(notice(
                 "Fetching the blocklists. Activity will say when it is done.",
             ))

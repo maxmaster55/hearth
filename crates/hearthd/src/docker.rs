@@ -39,6 +39,9 @@ pub struct Inspected {
     pub id: String,
     pub name: String,
     pub image: String,
+    /// The id of the image it was made from. The name can point at a newer
+    /// image since.
+    pub image_id: String,
     /// "running", "exited", "restarting", "created", "paused", "dead".
     pub state: String,
     pub exit_code: i32,
@@ -55,6 +58,17 @@ pub struct Inspected {
 }
 
 impl Inspected {
+    /// What says whether this container's image is out of date: the image
+    /// it was made from, not the name, which another app's update can have
+    /// moved to a newer one.
+    pub fn update_key(&self) -> &str {
+        if self.image_id.is_empty() {
+            &self.image
+        } else {
+            &self.image_id
+        }
+    }
+
     pub fn label(&self, key: &str) -> Option<&str> {
         self.labels
             .get(key)
@@ -210,6 +224,16 @@ impl Docker {
     /// Every container, running or not.
     pub async fn containers(&self) -> Result<Vec<Inspected>, String> {
         self.api_version().await.map_err(|err| err.to_string())?;
+        // A container removed between the two calls fails the whole inspect,
+        // so that is tried once more before it counts as a failure.
+        match self.list().await {
+            // "No such object", or "no such object" from Docker 29 on.
+            Err(e) if e.to_lowercase().contains("no such") => self.list().await,
+            done => done,
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<Inspected>, String> {
         let ids = self.run(&["ps", "--all", "--quiet", "--no-trunc"]).await?;
         let ids: Vec<&str> = ids.split_whitespace().collect();
         if ids.is_empty() {
@@ -217,16 +241,7 @@ impl Docker {
         }
         let mut args = vec!["inspect"];
         args.extend(&ids);
-        let json = match self.run(&args).await {
-            Ok(json) => json,
-            // A container removed between the two calls fails the whole
-            // inspect; the next poll will see a consistent list.
-            Err(e) if e.contains("No such") => {
-                return Err("the container list changed; retrying".into())
-            }
-            Err(e) => return Err(e),
-        };
-        parse_inspect(&json)
+        parse_inspect(&self.run(&args).await?)
     }
 
     pub async fn start(&self, ids: &[String]) -> Result<(), String> {
@@ -265,18 +280,20 @@ impl Docker {
     }
 
     /// `docker logs --follow`: stdout and stderr are both the app's output.
-    pub fn follow_logs(&self, id: &str, tail: usize) -> std::io::Result<Child> {
-        self.command(
-            &[
-                "logs",
-                "--follow",
-                "--timestamps",
-                "--tail",
-                &tail.to_string(),
-                id,
-            ],
-            None,
-        )
+    /// `since` leaves out what was printed before that time.
+    pub fn follow_logs(
+        &self,
+        id: &str,
+        tail: usize,
+        since: Option<&str>,
+    ) -> std::io::Result<Child> {
+        let tail = tail.to_string();
+        let mut args = vec!["logs", "--follow", "--timestamps", "--tail", &tail];
+        if let Some(since) = since {
+            args.extend(["--since", since]);
+        }
+        args.push(id);
+        self.command(&args, None)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -356,6 +373,8 @@ struct RawContainer {
     id: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    image: String,
     #[serde(default)]
     restart_count: u32,
     #[serde(default)]
@@ -487,6 +506,7 @@ fn convert(raw: RawContainer) -> Inspected {
         id: raw.id,
         name: raw.name.trim_start_matches('/').to_owned(),
         image: raw.config.image,
+        image_id: raw.image,
         state: raw.state.status,
         exit_code: raw.state.exit_code,
         started_at: raw.state.started_at,
@@ -606,7 +626,7 @@ mod tests {
     use super::*;
 
     const INSPECT: &str = r#"[{
-        "Id": "3f2a9c", "Name": "/jellyfin", "RestartCount": 2,
+        "Id": "3f2a9c", "Name": "/jellyfin", "Image": "sha256:77", "RestartCount": 2,
         "State": {"Status": "running", "ExitCode": 0, "StartedAt": "2026-11-14T20:00:00Z"},
         "Config": {
             "Image": "jellyfin/jellyfin:latest",
@@ -647,6 +667,7 @@ mod tests {
             ("jellyfin", "running", 2)
         );
         assert_eq!(c.label("com.docker.compose.project"), Some("media"));
+        assert_eq!((c.image.as_str(), c.update_key()), ("jellyfin/jellyfin:latest", "sha256:77"));
         assert_eq!(
             c.ports,
             [PortMap {
