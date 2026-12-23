@@ -214,9 +214,11 @@ impl Ui {
             } else {
                 String::new()
             };
+            // Which store it is from only says something when there are several.
             let from = app
                 .sources
                 .first()
+                .filter(|_| self.store.sources.len() > 1)
                 .map(|s| {
                     format!(
                         r#"<span class="badge from">{}</span>"#,

@@ -215,6 +215,8 @@ impl App {
                     .map(|job| job.id)
                     .collect();
                 jobs::adopt(running);
+                // The page may have been opened before there was a connection.
+                self.ask_for_lists();
             }
             ServerMsg::Snapshot(snapshot) => {
                 self.snap = snapshot;
@@ -396,18 +398,12 @@ impl App {
         if !moved {
             return;
         }
-        match (name, arg) {
-            ("settings", "backup") => self.request_quiet(ClientMsg::Revisions),
-            ("settings", "dns") => self.request_quiet(ClientMsg::Lookups),
-            ("device", mac) => {
-                // Opening a new device's page counts as having seen it.
-                if self.device(mac).is_some_and(|device| device.is_new) {
-                    self.request_quiet(ClientMsg::SeenDevice {
-                        mac: mac.to_owned(),
-                    });
-                }
-            }
-            _ => {}
+        self.ask_for_lists();
+        // Opening a new device's page counts as having seen it.
+        if name == "device" && self.device(arg).is_some_and(|device| device.is_new) {
+            self.request_quiet(ClientMsg::SeenDevice {
+                mac: arg.to_owned(),
+            });
         }
         self.forget_forms();
         self.render_live();
@@ -421,12 +417,24 @@ impl App {
         hearth_ui::frame::kick();
     }
 
+    /// Asks for the lists the page shows that are only sent on request.
+    fn ask_for_lists(&mut self) {
+        match (self.page.as_str(), self.arg.as_str()) {
+            ("settings", "backup") => self.request_quiet(ClientMsg::Revisions),
+            ("settings", "dns") => self.request_quiet(ClientMsg::Lookups),
+            _ => {}
+        }
+    }
+
     fn request_quiet(&mut self, msg: ClientMsg) {
         let _ = self.send(&msg);
     }
 
     /// Springs in everything on the page being shown, top to bottom.
     fn enter_page(&mut self) {
+        if self.page == "settings" {
+            settings::reveal_section();
+        }
         let selector = format!(".page[data-page=\"{}\"] [data-enter]", self.page);
         let nodes = dom::doc()
             .query_selector_all(&selector)
@@ -569,13 +577,13 @@ impl App {
     // ---- Activity --------------------------------------------------------
 
     fn render_events(&mut self) {
-        let row = |event: &LogEvent| {
+        let row = |event: &LogEvent, time: String| {
             let (mood, class) = event_mood(&event.text);
             format!(
                 r#"<div class="event"><span class="event-mark{class}">{}</span><span class="event-text">{}</span><span class="event-time">{}</span></div>"#,
                 mascot::still(mood),
                 dom::esc(&event.text),
-                fmt::clock(event.time)
+                time
             )
         };
         let recent: String = self
@@ -583,13 +591,23 @@ impl App {
             .iter()
             .rev()
             .take(RECENT_EVENTS)
-            .map(row)
+            .map(|event| row(event, fmt::when(event.time)))
             .collect();
         dom::id("events-recent-empty").set_hidden(!recent.is_empty());
         dom::set_html("events-recent", recent);
         mascot::paint_stills(&dom::id("events-recent"));
         if self.page == "activity" {
-            let all: String = self.events.iter().rev().map(row).collect();
+            // The full list is under one heading a day.
+            let mut all = String::new();
+            let mut last = String::new();
+            for event in self.events.iter().rev() {
+                let day = fmt::day(event.time);
+                if day != last {
+                    all.push_str(&format!(r#"<h2 class="event-day">{day}</h2>"#));
+                    last = day;
+                }
+                all.push_str(&row(event, fmt::clock(event.time)));
+            }
             dom::id("events-empty").set_hidden(!all.is_empty());
             dom::set_html("events", all);
             mascot::paint_stills(&dom::id("events"));

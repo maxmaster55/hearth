@@ -41,6 +41,38 @@ pub(crate) fn blob(index: usize, lively: bool) -> String {
     }
 }
 
+/// A device's own shape and colour: the same wherever it is listed.
+pub(crate) fn blob_of(mac: &str, lively: bool) -> String {
+    let sum = mac.bytes().fold(7usize, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(byte.into())
+    });
+    blob(sum >> 3, lively)
+}
+
+/// Its Wi-Fi signal as bars out of three, and in a word.
+fn signal(dbm: i32) -> (u8, &'static str) {
+    match dbm {
+        -60.. => (3, "Strong"),
+        -72..=-61 => (2, "Fair"),
+        _ => (1, "Weak"),
+    }
+}
+
+/// How a device is connected, as a tag. On Wi-Fi it carries signal bars.
+fn medium_tag(device: &Device) -> String {
+    let bars = device
+        .signal_dbm
+        .filter(|_| device.online && wireless(device))
+        .map(|dbm| {
+            let (bars, word) = signal(dbm);
+            format!(
+                r#"<span class="signal" data-bars="{bars}" title="{word} signal, {dbm} dBm" aria-hidden="true"><i></i><i></i><i></i></span>"#
+            )
+        })
+        .unwrap_or_default();
+    format!(r#"<span class="tag">{bars}{}</span>"#, medium_word(device))
+}
+
 pub(crate) fn medium_word(device: &Device) -> &'static str {
     if !device.online {
         return "Away";
@@ -97,6 +129,15 @@ impl App {
             })
             .collect();
         dom::set_html("dev-filters", chips);
+        let known = self.snap.devices.len();
+        let online = self.snap.devices.iter().filter(|d| d.online).count();
+        let mut count = vec![format!("{online} online")];
+        if online < known {
+            count.push(format!("{} away", known - online));
+        }
+        let line = dom::id("dev-count");
+        line.set_hidden(known == 0);
+        dom::text(&line, &count.join(" · "));
 
         let query = &self.dev_query;
         let found = |device: &&Device| {
@@ -112,13 +153,23 @@ impl App {
                 .any(|text| text.to_lowercase().contains(query.as_str()))
         };
         let mut rows = String::new();
-        let shown = self
+        let shown: Vec<&Device> = self
             .snap
             .devices
             .iter()
             .filter(|d| self.matches(d, &self.dev_filter))
-            .filter(found);
-        for (index, device) in shown.enumerate() {
+            .filter(found)
+            .collect();
+        // Those at home first, and a heading for each when there are both.
+        let (home, away): (Vec<&Device>, Vec<&Device>) =
+            shown.into_iter().partition(|device| device.online);
+        let both = !home.is_empty() && !away.is_empty();
+        for (index, device) in home.iter().chain(&away).enumerate() {
+            if both && index == 0 {
+                rows.push_str(r#"<h2 class="list-head">At home</h2>"#);
+            } else if both && index == home.len() {
+                rows.push_str(r#"<h2 class="list-head">Away</h2>"#);
+            }
             let blocked = self.blocked(&device.mac);
             let sub = if device.online {
                 [device.ip.as_str(), device.vendor.as_str()]
@@ -138,14 +189,22 @@ impl App {
                 tags.push_str(r#"<span class="tag bad">Blocked</span>"#);
             }
             rows.push_str(&format!(
-                r##"<div class="item"><span class="{blob}">{icon}</span><a class="grow" href="#device/{mac}"><b>{name}</b><span class="sub">{sub}</span></a>{tags}<span class="tag">{medium}</span><span class="rate">{rate}</span>{switch}</div>"##,
-                blob = blob(index, device.online && !blocked),
+                r##"<div class="item roomy"><span class="{blob}">{icon}</span><a class="grow" href="#device/{mac}"><b>{name}</b><span class="sub">{sub}</span></a><span class="meta">{tags}{medium}{rate}</span>{switch}</div>"##,
+                blob = blob_of(&device.mac, device.online && !blocked),
                 icon = dom::icon(icon_for(&device.kind)),
                 mac = dom::esc(&device.mac),
                 name = dom::esc(&device.name),
                 sub = dom::esc(&sub),
-                medium = medium_word(device),
-                rate = if device.online { fmt::rate(device.down) } else { String::new() },
+                medium = medium_tag(device),
+                rate = if device.online {
+                    format!(
+                        r#"<span class="rate">{}<small>{} today</small></span>"#,
+                        fmt::rate(device.down),
+                        fmt::size(device.today)
+                    )
+                } else {
+                    String::new()
+                },
                 switch = form::switch(
                     &format!("Internet access for {}", device.name),
                     !blocked,
@@ -185,10 +244,11 @@ impl App {
         dom::set_html(
             "device-hero",
             format!(
-                r#"<span class="blob">{}</span><div class="app-title"><h1>{}</h1><p>{}</p></div><div class="app-main"><button class="primary small" type="button" data-act="rename" data-mac="{mac}">Rename</button></div>"#,
+                r#"<span class="blob">{}</span><div class="app-title"><h1>{}</h1><p>{}</p></div><div class="app-main"><button class="primary small" type="button" data-act="rename" data-mac="{mac}">{}Rename</button></div>"#,
                 dom::icon(icon_for(&device.kind)),
                 dom::esc(&device.name),
-                dom::esc(&state)
+                dom::esc(&state),
+                dom::icon("pencil")
             ),
         );
         let split = |text: String| {
@@ -207,6 +267,17 @@ impl App {
             dom::text(&dom::id(id), &number);
             dom::text(&dom::id(&format!("{id}-unit")), &unit);
         }
+
+        let (link, about) = match (device.online, device.signal_dbm) {
+            (true, Some(dbm)) if wireless(&device) => (
+                signal(dbm).1,
+                format!("{dbm} dBm, {}", medium_word(&device)),
+            ),
+            (true, _) => (medium_word(&device), "Connected now".to_owned()),
+            (false, _) => ("Away", format!("Last seen {}", ago(device.last_seen))),
+        };
+        dom::text(&dom::id("device-link"), link);
+        dom::text(&dom::id("device-link-foot"), &about);
 
         let fixed = !rule.fixed_ip.is_empty();
         let act = |name: &str| format!(r#"data-act="{name}" data-mac="{mac}""#);
@@ -304,14 +375,17 @@ impl App {
         ));
         dom::set_html("device-facts", facts);
         let mut actions = format!(
-            r#"<button class="more" type="button" {}>Wake it up</button><button class="more" type="button" data-act="add-forward" data-to="{}">Forward a port</button>"#,
+            r#"<button class="more" type="button" {}>{}Wake it up</button><button class="more" type="button" data-act="add-forward" data-to="{}">{}Forward a port</button>"#,
             act("wake"),
-            dom::esc(&device.ip)
+            dom::icon("power"),
+            dom::esc(&device.ip),
+            dom::icon("arrow-right")
         );
         if !device.online {
             actions.push_str(&format!(
-                r#"<button class="more danger" type="button" {}>Forget</button>"#,
-                act("forget")
+                r#"<button class="more danger" type="button" {}>{}Forget</button>"#,
+                act("forget"),
+                dom::icon("trash-2")
             ));
         }
         dom::set_html("device-actions", actions);

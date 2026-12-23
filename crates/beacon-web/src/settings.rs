@@ -3,7 +3,8 @@
 
 use hearth_proto::net::{Band, ClientMsg, Probe, Record, Role, Route, WanMode};
 use hearth_ui::{dom, fmt, sheet};
-use web_sys::Element;
+use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlElement};
 
 use crate::firewall::field;
 use crate::{form, with, App};
@@ -13,16 +14,43 @@ pub(crate) const SECTIONS: [(&str, &str, &str); 12] = [
     ("home", "Home network", "network"),
     ("internet", "Internet", "globe"),
     ("wifi", "Wi-Fi", "wifi"),
+    ("sharing", "Fair sharing", "gauge"),
+    ("routes", "Routes", "cable"),
     ("dns", "DNS and blocking", "funnel"),
     ("vpn", "VPN", "lock"),
-    ("sharing", "Fair sharing", "gauge"),
     ("name", "Name on the internet", "pencil"),
-    ("routes", "Routes", "cable"),
     ("diagnostics", "Diagnostics", "activity"),
     ("alerts", "Alerts", "triangle-alert"),
     ("backup", "Backup and versions", "server"),
     ("system", "Password and system", "settings"),
 ];
+
+/// The section each group of the list starts at, and the group's name.
+const GROUPS: [(&str, &str); 3] = [
+    ("home", "Network"),
+    ("dns", "Names and access"),
+    ("diagnostics", "Beacon"),
+];
+
+/// The icon beside a panel's title.
+fn panel_icon(title: &str) -> &'static str {
+    match title {
+        "Addresses" | "Reserved addresses" => "monitor-smartphone",
+        "Guest Wi-Fi" => "users",
+        "Local names" => "house",
+        "Recent lookups" => "search",
+        "Programs Beacon uses" => "package",
+        "Backup" => "archive",
+        "What Beacon writes" => "file-code",
+        "Earlier versions" => "rotate-cw",
+        "Password" => "lock",
+        "About" => "info",
+        _ => SECTIONS
+            .iter()
+            .find(|(_, label, _)| *label == title)
+            .map_or("settings", |(.., icon)| icon),
+    }
+}
 
 fn panel(title: &str, tag: &str, body: &str) -> String {
     let tag = if tag.is_empty() {
@@ -31,8 +59,9 @@ fn panel(title: &str, tag: &str, body: &str) -> String {
         format!(r#"<span class="tag">{}</span>"#, dom::esc(tag))
     };
     format!(
-        r#"<section class="panel" aria-label="{0}"><div class="panel-head"><h2>{0}</h2>{tag}</div>{body}</section>"#,
-        dom::esc(title)
+        r#"<section class="panel" aria-label="{0}"><div class="panel-head"><h2 class="with-icon"><span class="icon" aria-hidden="true">{1}</span>{0}</h2>{tag}</div>{body}</section>"#,
+        dom::esc(title),
+        dom::icon(panel_icon(title))
     )
 }
 
@@ -53,6 +82,15 @@ fn button(label: &str, attrs: &str) -> String {
     )
 }
 
+/// On a phone the list of sections is one row: brings the open one into sight.
+pub(crate) fn reveal_section() {
+    let list = dom::id("subnav");
+    let open = list.query_selector("[aria-current]").ok().flatten();
+    if let Some(link) = open.and_then(|link| link.dyn_into::<HtmlElement>().ok()) {
+        list.set_scroll_left(link.offset_left() - 24);
+    }
+}
+
 impl App {
     pub(crate) fn render_settings_page(&mut self) {
         let current = if SECTIONS.iter().any(|(id, ..)| *id == self.arg) {
@@ -63,8 +101,13 @@ impl App {
         let nav: String = SECTIONS
             .iter()
             .map(|(id, label, icon)| {
+                let group = GROUPS
+                    .iter()
+                    .find(|(first, _)| first == id)
+                    .map(|(_, name)| format!(r#"<span class="sub-head">{name}</span>"#))
+                    .unwrap_or_default();
                 format!(
-                    r##"<a class="sub-link" href="#settings/{id}"{}>{}{label}</a>"##,
+                    r##"{group}<a class="sub-link" href="#settings/{id}"{}>{}{label}</a>"##,
                     if *id == current {
                         r#" aria-current="page""#
                     } else {
@@ -113,8 +156,7 @@ impl App {
                 if let (Some(typed), true) = (typed, element.tag_name() == "INPUT") {
                     let _ = js_sys::Reflect::set(&element, &"value".into(), &typed.into());
                 }
-                use wasm_bindgen::JsCast;
-                if let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() {
+                if let Ok(element) = element.dyn_into::<HtmlElement>() {
                     let _ = element.focus();
                 }
             }
@@ -488,11 +530,11 @@ impl App {
         let lists = if stats.listed == 0 {
             "The lists are fetched once this is applied.".to_owned()
         } else if stats.lists_updated == 0 {
-            format!("{} names on the lists.", stats.listed)
+            format!("{} names on the lists.", fmt::count(stats.listed))
         } else {
             format!(
                 "{} names on the lists, fetched {}.",
-                stats.listed,
+                fmt::count(stats.listed),
                 fmt::day_time(stats.lists_updated)
             )
         };
@@ -536,7 +578,7 @@ impl App {
         ));
         let mut out = panel(
             "DNS and blocking",
-            &format!("{} lookups today", stats.queries),
+            &format!("{} lookups today", fmt::count(stats.queries)),
             &body,
         );
 

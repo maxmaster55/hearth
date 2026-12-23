@@ -21,10 +21,13 @@ fn call(name: &str, args: &[JsValue]) {
 impl Ui {
     /// Lists the host and every running container as places to connect.
     fn fill_term_targets(&mut self) {
-        let mut options = format!(
-            r#"<option value="">This server ({})</option>"#,
-            dom::esc(&self.snap.host)
-        );
+        // The page can open before the first snapshot has named the host.
+        let host = if self.snap.host.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", dom::esc(&self.snap.host))
+        };
+        let mut options = format!(r#"<option value="">This server{host}</option>"#);
         for app in &self.snap.apps {
             for container in app.containers.iter().filter(|c| c.state == "running") {
                 options.push_str(&format!(

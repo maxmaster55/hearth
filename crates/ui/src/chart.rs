@@ -4,6 +4,24 @@ use weaver_charts::Theme;
 
 use crate::dom;
 
+/// The figures a chart is read for: where its line ends, its average and
+/// its peak, as the inside of a `<dl>`.
+pub fn figures(values: &[f64], unit: &str) -> String {
+    let Some(latest) = values.last() else {
+        return String::new();
+    };
+    let average = values.iter().sum::<f64>() / values.len() as f64;
+    let peak = values.iter().copied().fold(f64::MIN, f64::max);
+    [("Latest", *latest), ("Average", average), ("Peak", peak)]
+        .map(|(name, value)| {
+            format!(
+                "<div><dt>{name}</dt><dd>{value:.0}<small>{}</small></dd></div>",
+                dom::esc(unit.trim())
+            )
+        })
+        .concat()
+}
+
 /// A chart theme taken from the page's own colours, so it follows the theme.
 pub fn theme() -> Theme {
     let root = dom::doc().document_element().expect("has a root");

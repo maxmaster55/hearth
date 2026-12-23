@@ -2,10 +2,10 @@
 //! figures.
 
 use hearth_proto::net::{Action, Forward, Proto, Rule, Zone};
-use hearth_ui::{dom, sheet};
+use hearth_ui::{dom, fmt, sheet};
 use web_sys::Element;
 
-use crate::devices::blob;
+use crate::devices::{blob_of, icon_for};
 use crate::{form, with, App};
 
 const PROTOS: [(&str, &str); 3] = [("tcp", "TCP"), ("udp", "UDP"), ("both", "TCP and UDP")];
@@ -68,10 +68,10 @@ fn sheet_text(label: &str, id: &str, value: &str, extra: &str) -> String {
 impl App {
     pub(crate) fn render_firewall(&mut self) {
         let dropped = self.snap.firewall.dropped;
-        dom::text(&dom::id("fw-dropped"), &dropped.to_string());
+        dom::text(&dom::id("fw-dropped"), &fmt::count(dropped));
         dom::text(
             &dom::id("fw-conns"),
-            &self.snap.firewall.connections.to_string(),
+            &fmt::count(self.snap.firewall.connections),
         );
         let draft = &self.draft;
         let open = draft.firewall.forwards.iter().filter(|f| f.enabled).count()
@@ -92,11 +92,16 @@ impl App {
         };
         let mut rows = String::new();
         for (index, forward) in draft.firewall.forwards.iter().enumerate() {
+            let target = self.snap.devices.iter().find(|d| d.ip == forward.to);
             let pending = applied.forwards.iter().find(|f| f.id == forward.id) != Some(forward);
             rows.push_str(&format!(
-                r#"<div class="item"><span class="{blob}">{icon}</span><span class="grow"><b>{name}</b><span class="sub">Internet port {port} to {to}, port {to_port}</span></span>{pending}<span class="tag">{proto}</span><button class="more" type="button" data-act="edit-forward" data-id="{id}">Edit</button>{switch}</div>"#,
-                blob = blob(index, forward.enabled),
-                icon = dom::icon("arrow-right"),
+                r#"<div class="item roomy"><span class="{blob}">{icon}</span><span class="grow"><b>{name}</b><span class="sub">To {to}</span></span><span class="meta">{pending}<span class="route" aria-label="Internet port {port} to port {to_port}">{port}{arrow}{to_port}</span><span class="tag">{proto}</span></span><button class="more" type="button" data-act="edit-forward" data-id="{id}">Edit</button>{switch}</div>"#,
+                blob = blob_of(
+                    target.map_or(forward.to.as_str(), |d| d.mac.as_str()),
+                    forward.enabled
+                ),
+                icon = dom::icon(icon_for(target.map_or("", |d| d.kind.as_str()))),
+                arrow = dom::icon("arrow-right"),
                 name = dom::esc(&forward.name),
                 port = forward.port,
                 to = dom::esc(&who(&forward.to)),
@@ -117,7 +122,7 @@ impl App {
         // The built-in rules first, in words; then the person's own.
         let built_in = |action: &str, bad: bool, title: &str, about: &str| {
             format!(
-                r#"<div class="item"><span class="tag {}">{action}</span><span class="grow"><b>{title}</b><span class="sub">{about}</span></span><span class="sub">Built in</span></div>"#,
+                r#"<div class="item"><span class="tag verdict {}">{action}</span><span class="grow"><b>{title}</b><span class="sub">{about}</span></span><span class="sub">Built in</span></div>"#,
                 if bad { "bad" } else { "on" }
             )
         };
@@ -178,7 +183,7 @@ impl App {
                 (None, _) => {}
             }
             rules.push_str(&format!(
-                r#"<div class="item"><span class="tag {}">{word}</span><span class="grow"><b>{}</b><span class="sub">{}</span></span><button class="more" type="button" data-act="edit-rule" data-id="{}">Edit</button>{}</div>"#,
+                r#"<div class="item roomy"><span class="tag verdict {}">{word}</span><span class="grow"><b>{}</b><span class="sub">{}</span></span><button class="more" type="button" data-act="edit-rule" data-id="{}">Edit</button>{}</div>"#,
                 if bad { "bad" } else { "on" },
                 dom::esc(&rule.name),
                 dom::esc(&about),
