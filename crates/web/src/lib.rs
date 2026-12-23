@@ -143,6 +143,8 @@ pub(crate) struct Ui {
     pub(crate) app_domain: String,
     pub(crate) demo: bool,
     pub(crate) notify_url: String,
+    /// The second place for backups.
+    pub(crate) copies: hearth_proto::BackupCopies,
     /// Why a compose file was last asked for.
     pub(crate) compose_for: Option<store::Purpose>,
     pub(crate) hist: home::History,
@@ -249,6 +251,7 @@ impl Ui {
             app_domain: String::new(),
             demo: false,
             notify_url: String::new(),
+            copies: Default::default(),
             compose_for: None,
             hist: home::History::default(),
             app_page: app::Page::default(),
@@ -389,6 +392,7 @@ impl Ui {
             ServerMsg::Storage(storage) => self.on_storage(storage),
             ServerMsg::Cloud { rclone, drives } => self.on_cloud(rclone, drives),
             ServerMsg::Backups { id, every, files } => self.on_backups(&id, every, files),
+            ServerMsg::BackupCopies(copies) => self.on_copies(copies),
             ServerMsg::CloudAuthorize { url } => {
                 let _ = dom::window().location().assign(&url);
             }

@@ -158,6 +158,10 @@ light or dark setting.
 - **Backups.** An app's folder, compose file and data, and its folder in
   `/DATA/AppData`, by hand or every day or week, and restored from the app
   page in one click. A scheduled one that fails is an alert.
+- **Second copy of backups.** Every backup is also copied to another disk, a
+  network share or a cloud drive you choose in Settings, tried again every
+  hour while that fails, and alerted about. An app can be brought back from
+  a copy alone, also on a reinstalled server.
 - **Alerts.** A disk filling up, a failing drive, high temperature, an app
   that crashed. Shown on Home and, if you give an address, pushed through
   ntfy or a webhook.
@@ -290,6 +294,32 @@ with their owners, deleted with the app's data, or have folders created among
 them, as root in a throwaway `busybox:1.36` container on the app's engine.
 That happens only when the plain way is refused; the image is pulled the
 first time it is needed.
+
+### A second copy of backups
+
+Backups are in Hearth's data folder, so on their own they are lost with that
+disk. Settings, Second copy of backups, offers what is mounted under `/mnt`
+or `/media`, the data root when it is a disk of its own, and the connected
+cloud drives. A partition of the disk the backups are on is not offered.
+In that place, `hearth-backups/<host name>-<six digits>/` has the newest 7
+archives of each app. When you choose a place, and after every backup, the
+newest backup of each app is copied there if it is not there yet.
+
+- **The copies are not encrypted.** They hold the apps' data and passwords.
+- A disk must be mounted: Hearth never writes to the empty folder a missing
+  one leaves. A disk mounted on the Storage page is not mounted again after a
+  restart unless you add it to `/etc/fstab`; until it is, Hearth alerts you.
+- A cloud drive is written with `rclone` directly, so a copy only counts once
+  it is uploaded. The drive need not be mounted.
+- After reinstalling Hearth, choose the same place again. Apps with a copy
+  there that are not installed are listed with Bring back; an installed app's
+  own page lists its copies. On a network share, the old folder must be
+  readable by the `hearth` user; on a local disk Hearth takes it over.
+- If the `hearth` user has another id than before, the files of an app that
+  runs as `$PUID` keep the old one; `chown` its data folder to `hearth` if it
+  cannot write.
+- What a backup leaves out (Docker volumes, folders such as `/DATA/Media`) is
+  not in the copy either.
 
 ### A name for every app
 

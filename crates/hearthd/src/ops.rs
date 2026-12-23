@@ -11,7 +11,7 @@ use crate::docker::{self, Docker, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
 use crate::{
-    accounts, apps, asroot, backups, cloud, disks, notify, now, preflight, runline, shares, store,
+    accounts, apps, asroot, backups, cloud, copies, disks, notify, now, preflight, runline, shares, store,
     update, Shared,
 };
 
@@ -71,6 +71,8 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::RemoveCloud { .. }
         | ClientMsg::Backups { .. }
         | ClientMsg::SetBackupSchedule { .. }
+        | ClientMsg::BackupCopies
+        | ClientMsg::SetBackupCopies { .. }
         | ClientMsg::Format { .. } => None,
     }
 }
@@ -251,7 +253,9 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         }
         ClientMsg::Backups { id } => backups::page(shared, &id),
         ClientMsg::SetBackupSchedule { id, every } => backups::set_schedule(shared, &id, every),
-        ClientMsg::Restore { id, file } => backups::restore(shared, &id, &file),
+        ClientMsg::Restore { id, file, copy } => backups::restore(shared, &id, &file, &copy),
+        ClientMsg::BackupCopies => copies::page(shared).await,
+        ClientMsg::SetBackupCopies { to } => copies::set(shared, to).await,
         ClientMsg::Power { action } => power(shared, action).await,
         ClientMsg::Storage => disks::page(shared).await,
         ClientMsg::Mount { device, target } => disks::mount(shared, device, target).await,

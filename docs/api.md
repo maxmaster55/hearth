@@ -139,6 +139,7 @@ update, cpu, mem, pinned`.
 | `cloud`           | `rclone, drives[]`                              |
 | `cloud_authorize` | `url` to open for an OAuth login                |
 | `backups`         | `id, every, files[]`                            |
+| `backup_copies`   | `to, folder, places[], problem, lost[]`         |
 
 ### Client → server (`ClientMsg`)
 
@@ -153,7 +154,9 @@ Store/compose: `store`, `add_source {location}`, `remove_source {id}`,
 `install_custom {name, text}`.
 
 Backups: `backup {id}`, `backups {id}`, `set_backup_schedule {id, every}`,
-`restore {id, file}`.
+`restore {id, file, copy?}` (`copy` is the server folder of a backup that is
+only in the second place), `backup_copies`, `set_backup_copies {to}` (a
+place's `key`, or empty).
 
 System: `power {action}` (`restart` or `shut_down`, needs `caps.power`),
 `set_notify {url}`, `test_notify`, `hearth_release`, `check_hearth`,

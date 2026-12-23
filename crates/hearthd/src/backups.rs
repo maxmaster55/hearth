@@ -9,6 +9,9 @@
 //! also holding `<id>/`. The second is finished first, so an archive that
 //! is listed is always whole. Docker volumes and folders elsewhere are not
 //! in either; the event says which.
+//!
+//! `copies` keeps a second copy of the newest ones on another disk, a
+//! network share or a cloud drive, and Restore can take one from there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,12 +25,12 @@ use tokio::process::Command;
 use crate::db::Store;
 use crate::docker::Docker;
 use crate::ops::{find, managed_file, spawn_work};
-use crate::{apps, asroot, now, preflight, Shared};
+use crate::{apps, asroot, copies, now, preflight, Shared};
 
 type Reply = Result<Vec<ServerMsg>, String>;
 
 /// Backups kept per app; older ones are deleted.
-const KEEP: usize = 7;
+pub const KEEP: usize = 7;
 
 /// How often the schedule is looked at. `HEARTH_BACKUP_CHECK_SECS`
 /// shortens it, for tests.
@@ -68,6 +71,27 @@ fn stamp(unix: u64) -> String {
     )
 }
 
+/// The Unix time a [`stamp`] says, or `None` when it is not one.
+fn unstamp(stamp: &str) -> Option<u64> {
+    let part = |from: usize, to: usize| stamp.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (part(0, 4)?, part(4, 6)?, part(6, 8)?);
+    let (hour, minute, second) = (part(9, 11)?, part(11, 13)?, part(13, 15)?);
+    // A calendar date to days since 1970 (Howard Hinnant's days_from_civil).
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
+}
+
+/// The app an archive's name says it is of, and when it was taken.
+pub fn named(file: &str) -> Option<(&str, u64)> {
+    let stem = file.strip_suffix(".tar.gz")?;
+    let (id, stamp) = (stem.get(..stem.len().checked_sub(16)?)?, stem.get(stem.len() - 15..)?);
+    (apps::valid_id(id) && is_archive_of(id, file)).then_some((id, unstamp(stamp)?))
+}
+
 /// Whether `file` is the name of one of `id`'s archives. Only exactly
 /// `<id>-<stamp>.tar.gz` is: no other app's (`<id>-two-…`), and nothing
 /// with a slash or `..`.
@@ -87,7 +111,7 @@ fn is_archive_of(id: &str, file: &str) -> bool {
 }
 
 /// Where the data archive that goes with `archive` is.
-fn data_archive(archive: &Path) -> PathBuf {
+pub fn data_archive(archive: &Path) -> PathBuf {
     let name = archive.file_name().unwrap_or_default().to_string_lossy();
     let stem = name.strip_suffix(".tar.gz").unwrap_or(&name);
     archive.with_file_name(format!("{stem}.data.tar.gz"))
@@ -104,7 +128,7 @@ fn archive_name(file: &str) -> String {
 }
 
 /// `id`'s archives in `dir`, newest first.
-fn archives(dir: &Path, id: &str) -> Vec<BackupFile> {
+pub fn archives(dir: &Path, id: &str) -> Vec<BackupFile> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -122,6 +146,8 @@ fn archives(dir: &Path, id: &str) -> Vec<BackupFile> {
                 size: meta.len()
                     + std::fs::metadata(data_archive(&dir.join(&file))).map_or(0, |m| m.len()),
                 file,
+                here: true,
+                copy: String::new(),
             })
         })
         .collect();
@@ -272,12 +298,12 @@ fn state(shared: &Shared, id: &str) -> ServerMsg {
     ServerMsg::Backups {
         id: id.to_owned(),
         every: every_for(shared, id),
-        files: archives(&shared.config.backups, id),
+        files: shared.copies.merge(id, archives(&shared.config.backups, id)),
     }
 }
 
 /// Tells every open page what `id`'s backups are now.
-fn broadcast(shared: &Shared, id: &str) {
+pub fn broadcast(shared: &Shared, id: &str) {
     let _ = shared.wire.send(state(shared, id));
 }
 
@@ -363,6 +389,10 @@ pub fn backup(shared: &Arc<Shared>, id: &str, scheduled: bool) -> Result<String,
             note_failure(&shared, &app_id, problem);
         }
         broadcast(&shared, &app_id);
+        if written {
+            // On its own: a long upload does not hold the app.
+            tokio::spawn(async move { copies::sync(&shared).await });
+        }
     })?;
     let mut said = format!("Backing up {}. It is stopped while its files are copied.", app.name);
     let missing = not_held(shared, id);
@@ -456,18 +486,35 @@ pub fn take_due(shared: &Arc<Shared>) {
 /// Puts `file`, one of `id`'s backups, in place of its folder, and of its
 /// folder under the data root when the backup has that, and starts the app
 /// from it. What it replaces is kept aside until that works.
-pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
-    managed_file(shared, id)?;
+///
+/// A backup that is only in the second place, in the folder `copy` there, is
+/// fetched first. From there an app that is not installed comes back too.
+pub fn restore(shared: &Arc<Shared>, id: &str, file: &str, copy: &str) -> Reply {
+    let fresh = !copy.is_empty()
+        && apps::valid_id(id)
+        && std::fs::symlink_metadata(shared.config.stacks.join(id)).is_err();
+    if !fresh {
+        managed_file(shared, id)?;
+    }
     if !is_archive_of(id, file) {
         return Err("That is not one of this app's backups.".into());
     }
     let archive = shared.config.backups.join(file);
-    if !archive.is_file() {
-        return Err("That backup is no longer there.".into());
-    }
-    let mut parts = vec![(shared.config.stacks.clone(), archive.clone())];
     let data = data_archive(&archive);
-    if data.is_file() {
+    let fetch = if archive.is_file() {
+        shared.copies.same(copy, file, &archive)?;
+        None
+    } else {
+        Some(
+            shared
+                .copies
+                .find(copy, file)
+                .ok_or("That backup is no longer there.")?,
+        )
+    };
+    let has_data = fetch.as_ref().map_or_else(|| data.is_file(), |c| c.data.is_some());
+    let mut parts = vec![(shared.config.stacks.clone(), archive.clone())];
+    if has_data {
         parts.push((shared.config.data_root.join("AppData"), data));
     }
     for (base, _) in &parts {
@@ -479,11 +526,24 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
             ));
         }
     }
-    let app = find(shared, id)?;
-    let running = up(&app);
-    let (app_id, name) = (id.to_owned(), app.name);
-    let mut notice =
-        format!("Restoring {name} from {file}. It is stopped while its folder is replaced, then started from the backup.");
+    let (app_id, name, running) = match find(shared, id) {
+        Ok(_) if fresh => {
+            return Err(format!(
+                "Containers called {id} are running that Hearth does not manage. Remove them, then restore."
+            ))
+        }
+        Err(_) if fresh => (id.to_owned(), apps::display_name(id), Vec::new()),
+        app => {
+            let app = app?;
+            let running = up(&app);
+            (id.to_owned(), app.name, running)
+        }
+    };
+    let mut notice = if fresh {
+        format!("Bringing {name} back from {file}.")
+    } else {
+        format!("Restoring {name} from {file}. It is stopped while its folder is replaced, then started from the backup.")
+    };
     if let (1, Some(kept)) = (parts.len(), data_folder(shared, id)) {
         notice.push_str(&format!(
             " This backup does not hold {}, so that folder stays as it is.",
@@ -491,6 +551,13 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
         ));
     }
     spawn_work(shared, id, move |shared| async move {
+        if let Some(copy) = fetch {
+            let title = format!("Fetching the backup of {name}");
+            if !shared.jobs.run_future(title, copies::fetch(&shared, &copy)).await {
+                shared.emit(Some(&name), format!("Restoring {name} failed; its backup could not be fetched"));
+                return;
+            }
+        }
         let title = format!("Restoring {name}");
         let ok = shared
             .jobs
@@ -505,6 +572,9 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
             },
         );
         broadcast(&shared, &app_id);
+        if fresh {
+            copies::broadcast(&shared).await;
+        }
     })?;
     Ok(vec![ServerMsg::Notice { text: notice }])
 }
@@ -535,7 +605,7 @@ async fn set_aside(shared: &Shared, docker: &Docker, id: &str, base: &Path) {
 }
 
 /// Runs a command, failing with the end of what it printed to stderr.
-async fn run(mut command: Command) -> Result<(), String> {
+pub(crate) async fn run(mut command: Command) -> Result<(), String> {
     let out = command
         .output()
         .await
@@ -558,6 +628,7 @@ async fn put_back(
     running: &[String],
 ) -> Result<(), String> {
     let docker = shared.docker_for(id).clone();
+    let fresh = std::fs::symlink_metadata(shared.config.stacks.join(id)).is_err();
     docker.stop(running).await?;
     let mut swapped: Vec<&Path> = Vec::new();
     let mut failure = None;
@@ -573,6 +644,9 @@ async fn put_back(
     let dir = shared.config.stacks.join(id);
     let tried = failure.is_none();
     if tried {
+        failure = keep_editable(&docker, &dir).await.err();
+    }
+    if failure.is_none() {
         failure = match apps::compose_file(&dir) {
             Some(file) => run(shared.compose_up(id, &file))
                 .await
@@ -591,7 +665,9 @@ async fn put_back(
         // What the failed `up` did start is stopped before the old folders
         // come back.
         if let Some(file) = apps::compose_file(&dir) {
-            let _ = run(shared.compose(id, &file, &["stop"])).await;
+            // An app that was not here leaves no containers behind.
+            let undo = if fresh { "down" } else { "stop" };
+            let _ = run(shared.compose(id, &file, &[undo])).await;
         }
     }
     let mut lost = Vec::new();
@@ -615,6 +691,22 @@ async fn put_back(
         let _ = docker.start(running).await;
     }
     Err(reason)
+}
+
+/// A backup from before a reinstall can have the user id `hearth` had then.
+/// The app's files keep it, since a container may have the same id, but the
+/// folder and the compose file must be Hearth's to edit.
+async fn keep_editable(docker: &Docker, dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let own = asroot::own_ids().0;
+    let Some(file) = apps::compose_file(dir) else {
+        return Ok(());
+    };
+    let ours = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() == own);
+    if own == 0 || (ours(dir) && ours(&file)) {
+        return Ok(());
+    }
+    asroot::own_file(docker, dir, &file).await
 }
 
 /// Undoes [`swap_in`]: the restored folder goes, since the archive still has
@@ -738,6 +830,13 @@ mod tests {
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
         assert_eq!(stamp(1_794_701_412), "20261115-001012");
+        for time in [0, 951_782_399, 951_782_400, 1_794_701_412, 1_835_395_199] {
+            assert_eq!(unstamp(&stamp(time)), Some(time));
+        }
+        assert_eq!(named("my-app-19700102-000001.tar.gz"), Some(("my-app", 86_401)));
+        for bad in ["19700102-000001.tar.gz", "-19700102-000001.tar.gz", "a-19700102-000001.data.tar.gz", "é.tar.gz"] {
+            assert_eq!(named(bad), None, "{bad}");
+        }
     }
 
     #[test]

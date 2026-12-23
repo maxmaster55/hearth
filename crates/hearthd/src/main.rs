@@ -12,6 +12,7 @@ mod apps;
 mod asroot;
 mod backups;
 mod cloud;
+mod copies;
 mod db;
 mod disks;
 mod docker;
@@ -121,6 +122,8 @@ pub struct Shared {
     pub engine_failing: RwLock<Option<std::time::Instant>>,
     /// Apps whose last scheduled backup failed, and why.
     pub backup_failures: RwLock<backups::Failures>,
+    /// The second place backups are copied to.
+    pub copies: copies::State,
     /// A mount, unmount, pool or share change waiting for Keep.
     pub mounts: disks::Staging,
     /// Hearth's own next release.
@@ -320,6 +323,7 @@ impl Shared {
             let snapshot = self.snapshot.borrow();
             let mut found = alerts::evaluate(&snapshot, &self.containers.read().unwrap());
             found.extend(alerts::backups(&self.backup_failures.read().unwrap(), &snapshot));
+            found.extend(alerts::copies(&self.copies.problem()));
             found.extend(alerts::engine(*self.engine_failing.read().unwrap()));
             found.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.key.cmp(&b.key)));
             (found, alerts::hold(&snapshot))
@@ -755,6 +759,7 @@ async fn main() {
     let (snapshot, _) = watch::channel(Snapshot::default());
     let (wire, _) = broadcast::channel(256);
     let backup_failures = backups::load_failures(&db);
+    let copies = copies::State::load(&db);
     let shared = Arc::new(Shared {
         snapshot,
         jobs: {
@@ -802,6 +807,7 @@ async fn main() {
         health: RwLock::default(),
         engine_failing: RwLock::default(),
         backup_failures: RwLock::new(backup_failures),
+        copies,
         mounts: disks::staging(),
         release: update::State::default(),
         cloud: cloud::State::default(),
@@ -816,6 +822,7 @@ async fn main() {
     tokio::spawn(source_loop(shared.clone()));
     tokio::spawn(update::check_loop(shared.clone()));
     tokio::spawn(backup_loop(shared.clone()));
+    tokio::spawn(copies::check_loop(shared.clone()));
 
     let router = Router::new()
         .route("/ws", get(ws::upgrade))

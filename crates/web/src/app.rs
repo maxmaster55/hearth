@@ -136,6 +136,7 @@ impl Ui {
             self.html("app-backups", String::new());
             dom::select("app-backup-every").set_value("off");
             if app.managed {
+                self.load(ClientMsg::BackupCopies);
                 self.load(ClientMsg::Backups { id: app.id.clone() });
             }
             let outline = shapes::Morph::new(&shapes::cookie(), &shapes::cookie()).points(0.0);
@@ -296,14 +297,28 @@ impl Ui {
             return;
         }
         dom::select("app-backup-every").set_value(every.name());
+        let place = self.copies.place_name();
+        let own = &self.copies.folder;
         let mut rows: String = files
             .iter()
             .map(|b| {
+                let whose = if b.copy == *own {
+                    String::new()
+                } else {
+                    format!(", from {}", b.copy)
+                };
+                let kept = match (b.here, b.copy.is_empty()) {
+                    (true, true) => "on this server".to_owned(),
+                    (true, false) => format!("on this server and {place}"),
+                    _ => format!("only on {place}{whose}"),
+                };
                 format!(
-                    r#"<div class="source"><div><div class="tile-name">{}</div><p>{}</p></div><button class="more" data-restore="{}" data-when="{}" type="button">Restore</button></div>"#,
+                    r#"<div class="source"><div><div class="tile-name">{}</div><p>{}, {}</p></div><button class="more" data-restore="{}" data-copy="{}" data-when="{}" type="button">Restore</button></div>"#,
                     dom::esc(&fmt::day_time(b.time)),
                     fmt::size(b.size),
+                    dom::esc(&kept),
                     dom::esc(&b.file),
+                    dom::esc(&b.copy),
                     dom::esc(&fmt::day_time(b.time)),
                 )
             })
@@ -412,6 +427,7 @@ pub(crate) fn wire() {
             return;
         };
         let file = button.get_attribute("data-restore").unwrap_or_default();
+        let copy = button.get_attribute("data-copy").unwrap_or_default();
         let when = button.get_attribute("data-when").unwrap_or_default();
         let mut shown = None;
         with(|ui| shown = ui.shown_app().map(|a| (a.id.clone(), a.name.clone())));
@@ -428,7 +444,7 @@ pub(crate) fn wire() {
             &body,
             "Restore",
             true,
-            move || with(|ui| ui.request(ClientMsg::Restore { id, file })),
+            move || with(|ui| ui.request(ClientMsg::Restore { id, file, copy })),
         );
     });
     dom::listen_forever(&dom::id("app-actions"), "click", |e: web_sys::Event| {

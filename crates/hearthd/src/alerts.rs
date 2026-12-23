@@ -125,6 +125,16 @@ pub fn backups(failures: &crate::backups::Failures, snapshot: &Snapshot) -> Vec<
         .collect()
 }
 
+/// Backups are not reaching the second place.
+pub fn copies(problem: &str) -> Option<Alert> {
+    (!problem.is_empty()).then(|| Alert {
+        key: "backup-copy".into(),
+        level: Level::Warn,
+        text: format!("Backups are not being copied to their second place: {problem}"),
+        since: 0,
+    })
+}
+
 /// Seconds a reading that hovers around its limit stays an alert after it
 /// was last over it. A container that keeps restarting runs for a moment in
 /// between. A disk, or an app, that is gone or was stopped is not held.

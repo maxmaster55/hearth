@@ -622,6 +622,8 @@ pub enum ServerMsg {
         every: BackupEvery,
         files: Vec<BackupFile>,
     },
+    /// Where second copies of backups go, and what is there.
+    BackupCopies(BackupCopies),
 }
 
 /// How often an app is backed up on its own.
@@ -660,6 +662,60 @@ pub struct BackupFile {
     /// Its name in the backups folder.
     pub file: String,
     /// When it was taken, Unix seconds.
+    pub time: u64,
+    pub size: u64,
+    /// It is in the backups folder, not only in the second place.
+    #[serde(default)]
+    pub here: bool,
+    /// The folder in the second place that has a copy, one per server;
+    /// empty when there is none.
+    #[serde(default)]
+    pub copy: String,
+}
+
+/// The second place backups are copied to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCopies {
+    /// The key of the chosen place; empty when backups are not copied.
+    pub to: String,
+    /// This server's own folder there.
+    pub folder: String,
+    pub places: Vec<CopyPlace>,
+    /// Why the last copy failed; empty when it did not.
+    pub problem: String,
+    /// The newest copy of each app that is not installed here.
+    pub lost: Vec<LostApp>,
+}
+
+impl BackupCopies {
+    /// What the chosen place is called.
+    pub fn place_name(&self) -> &str {
+        self.places
+            .iter()
+            .find(|p| p.key == self.to)
+            .map_or("the second place", |p| &p.name)
+    }
+}
+
+/// Somewhere backups can be copied to: a mounted disk or network share, or
+/// a cloud drive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyPlace {
+    /// `folder:<mount point>` or `cloud:<name>`.
+    pub key: String,
+    pub name: String,
+    /// It is there now.
+    pub ready: bool,
+}
+
+/// An app that has a backup in the second place and is not installed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostApp {
+    pub id: String,
+    pub name: String,
+    pub file: String,
+    /// The folder there that has it.
+    pub copy: String,
     pub time: u64,
     pub size: u64,
 }
@@ -792,6 +848,16 @@ pub enum ClientMsg {
     Restore {
         id: String,
         file: String,
+        /// The folder in the second place to take it from when it is not in
+        /// the backups folder; empty for a backup that is.
+        #[serde(default)]
+        copy: String,
+    },
+    /// Where second copies of backups go. Answered with `BackupCopies`.
+    BackupCopies,
+    /// Copy backups to this place from now on; empty for nowhere.
+    SetBackupCopies {
+        to: String,
     },
     Power {
         action: PowerAction,

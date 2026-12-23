@@ -1,13 +1,14 @@
 //! The settings page: notifications, updates, Hearth's own release,
-//! people, password, power.
+//! the second place for backups, people, password, power.
 
-use hearth_proto::{ClientMsg, HearthRelease, PowerAction};
+use hearth_proto::{BackupCopies, ClientMsg, HearthRelease, PowerAction};
 
-use crate::{dom, sheet, with, Ui};
+use crate::{dom, fmt, sheet, with, Ui};
 
 impl Ui {
     pub(crate) fn open_settings(&mut self) {
         self.load(ClientMsg::Accounts);
+        self.load(ClientMsg::BackupCopies);
         self.load(ClientMsg::HearthRelease);
         dom::input("notify-url").set_value(&self.notify_url);
         let power = self.caps.power;
@@ -53,6 +54,56 @@ impl Ui {
         };
         dom::text(&dom::id("hearth-release-text"), &text);
         dom::id("update-hearth").set_hidden(!(release.ready && release.can_apply));
+    }
+
+    /// The second place for backups: where it is, whether it works, and the
+    /// apps that can come back from it.
+    pub(crate) fn on_copies(&mut self, copies: BackupCopies) {
+        self.copies = copies;
+        let copies = &self.copies;
+        let mut options = r#"<option value="">Nowhere</option>"#.to_owned();
+        for place in &copies.places {
+            options.push_str(&format!(
+                r#"<option value="{}">{}{}</option>"#,
+                dom::esc(&place.key),
+                dom::esc(&place.name),
+                if place.ready { "" } else { " (not there now)" },
+            ));
+        }
+        let text = if !copies.problem.is_empty() {
+            format!("The last copy failed: {} Hearth tries again every hour.", copies.problem)
+        } else if !copies.to.is_empty() {
+            format!(
+                "Every backup is also copied to {}, in hearth-backups/{}. The newest 7 of each app are kept.",
+                copies.place_name(),
+                copies.folder
+            )
+        } else if copies.places.is_empty() {
+            "There is no other disk, network share or cloud drive yet. Add one on the Storage page.".to_owned()
+        } else {
+            "Backups are only on this server's own disk. If it fails, they are lost with it.".to_owned()
+        };
+        let rows: String = copies
+            .lost
+            .iter()
+            .map(|app| {
+                format!(
+                    r#"<div class="source"><div><div class="tile-name">{0}</div><p>{1}, {2}</p></div><button class="more" data-bring="{3}" data-file="{4}" data-copy="{5}" data-name="{0}" data-when="{1}" type="button">Bring back</button></div>"#,
+                    dom::esc(&app.name),
+                    dom::esc(&fmt::day_time(app.time)),
+                    fmt::size(app.size),
+                    dom::esc(&app.id),
+                    dom::esc(&app.file),
+                    dom::esc(&app.copy),
+                )
+            })
+            .collect();
+        let to = copies.to.clone();
+        dom::id("copies-lost").set_hidden(rows.is_empty());
+        dom::text(&dom::id("copies-text"), &text);
+        self.html("copies-to", options);
+        dom::select("copies-to").set_value(&to);
+        self.html("copies-apps", rows);
     }
 
     pub(crate) fn on_accounts(&mut self, names: Vec<String>, samba: bool) {
@@ -104,6 +155,26 @@ pub(crate) fn wire() {
     });
     dom::listen_forever(&dom::id("notify-test"), "click", |_: web_sys::Event| {
         with(|ui| ui.request(ClientMsg::TestNotify));
+    });
+    dom::listen_forever(&dom::id("copies-to"), "change", |_: web_sys::Event| {
+        let to = dom::select("copies-to").value();
+        with(|ui| ui.request(ClientMsg::SetBackupCopies { to }));
+    });
+    dom::listen_forever(&dom::id("copies-apps"), "click", |e: web_sys::Event| {
+        let Some(button) = dom::hit(&e, "[data-bring]") else {
+            return;
+        };
+        let read = |name: &str| button.get_attribute(name).unwrap_or_default();
+        let (id, file, copy) = (read("data-bring"), read("data-file"), read("data-copy"));
+        let (name, when) = (read("data-name"), read("data-when"));
+        let body = format!(
+            "<p>{} is installed again as it was in the backup from {}, with its data, and started. If its AppData folder is still on this server, the backup's takes its place.</p>",
+            dom::esc(&name),
+            dom::esc(&when),
+        );
+        sheet::ask(&format!("Bring {name} back?"), &body, "Bring back", false, move || {
+            with(|ui| ui.request(ClientMsg::Restore { id, file, copy }))
+        });
     });
     dom::listen_forever(&dom::id("check-updates"), "click", |_: web_sys::Event| {
         with(|ui| ui.request(ClientMsg::CheckUpdates));
