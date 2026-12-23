@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, Timelike};
 use hearth_proto::net::{
-    Config, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot, Tool,
+    Config, Ddns, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot, Tool,
     GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
 };
 use hearth_proto::{Alert, Level};
@@ -23,6 +23,8 @@ const PING_EVERY: Duration = Duration::from_secs(5);
 /// Pings remembered for the loss figure: an hour's worth.
 const PINGS_KEPT: usize = 720;
 const LISTS_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How soon to try again when no list could be reached.
+const LISTS_RETRY: Duration = Duration::from_secs(900);
 const DDNS_EVERY: Duration = Duration::from_secs(300);
 /// Devices that turn up this soon after the very first start are not news.
 const SETTLE_SECS: u64 = 120;
@@ -199,6 +201,16 @@ pub fn evaluate(
     }
     found.sort_by(|a, b| b.level.cmp(&a.level));
     found
+}
+
+/// Seconds a problem stays after it was last seen. The loss is counted over
+/// an hour and can hover around its limit for minutes.
+fn hold(alert: &Alert) -> u64 {
+    if alert.key == "loss" {
+        600
+    } else {
+        0
+    }
 }
 
 fn megabits(bytes_per_second: f64) -> f32 {
@@ -396,7 +408,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             crate::system::System::Demo(_) => true,
         };
         let found = evaluate(&snapshot, &config, &tools, shared.system.is_demo(), root);
-        let (current, change) = shared.alerts.apply(found, now);
+        let (current, change) = shared.alerts.apply(found, now, hold);
         for alert in &change.raised {
             // A new device already made an event when it joined.
             if !alert.key.starts_with("new:") {
@@ -485,42 +497,58 @@ pub async fn latency_loop(shared: Arc<Shared>) {
     }
 }
 
-/// Fetches the blocklists now. Says what happened as an event.
-pub async fn update_lists(shared: &Arc<Shared>) {
+/// Fetches the blocklists now. Says what happened as an event; when nothing
+/// did, only if somebody `asked`. Failures are not said when this is `again`
+/// after one. Returns whether any list was reached.
+pub async fn update_lists(shared: &Arc<Shared>, asked: bool, again: bool) -> bool {
     let config = shared.stage.lock().unwrap().applied().clone();
     let file = shared.run.join("blocklist.conf");
-    let wanted = !blocklist::sources(&config).is_empty();
+    let kept = shared.lists.clone();
+    let lists = blocklist::sources(&config).len();
+    let wanted = lists > 0;
     if shared.system.is_demo() {
         let names = if wanted { "214880" } else { "0" };
         shared.db.set(LISTED_KEY, names);
         shared
             .db
             .set(LISTS_UPDATED_KEY, &hearth_kit::now().to_string());
-        return;
+        return true;
     }
-    let built = tokio::task::spawn_blocking(move || blocklist::build(&config, &file)).await;
+    let built = tokio::task::spawn_blocking(move || blocklist::build(&config, &file, &kept)).await;
     match built {
-        Ok(Ok((count, changed, failed))) => {
-            shared.db.set(LISTED_KEY, &count.to_string());
-            shared
-                .db
-                .set(LISTS_UPDATED_KEY, &hearth_kit::now().to_string());
-            if !changed {
-                // Same names as before: leave the DNS server running.
-                return;
+        Ok(Ok(built)) => {
+            let reached = !wanted || built.failed.len() < lists;
+            shared.db.set(LISTED_KEY, &built.count.to_string());
+            if reached {
+                shared
+                    .db
+                    .set(LISTS_UPDATED_KEY, &hearth_kit::now().to_string());
             }
-            shared.system.reload_dns().await;
-            if wanted {
-                shared.emit(format!("Blocklists updated: {count} names."));
+            // With the same names as before the DNS server is left running.
+            if built.changed {
+                shared.system.reload_dns().await;
             }
-            for message in failed {
-                shared.emit(format!("A blocklist could not be fetched. {message}"));
+            if wanted && reached && (built.changed || asked) {
+                shared.emit(format!("Blocklists updated: {} names.", built.count));
             }
+            if reached || !again {
+                for message in built.failed {
+                    shared.emit(format!(
+                        "A blocklist could not be fetched. Its last copy is used, if there is one. {message}"
+                    ));
+                }
+            }
+            reached
         }
-        Ok(Err(message)) => shared.emit(format!(
-            "The blocklists could not be fetched, so the earlier ones stay. {message}"
-        )),
-        Err(_) => {}
+        Ok(Err(message)) => {
+            if !again {
+                shared.emit(format!(
+                    "The blocklists could not be fetched, so the earlier ones stay. {message}"
+                ));
+            }
+            false
+        }
+        Err(_) => false,
     }
 }
 
@@ -528,22 +556,37 @@ pub async fn update_lists(shared: &Arc<Shared>) {
 pub async fn lists_loop(shared: Arc<Shared>) {
     // Give the network a moment after start.
     tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut again = false;
     loop {
-        update_lists(&shared).await;
+        // No list reached at all is the connection, not the lists: a router
+        // that just started may take minutes to get online.
+        again = !update_lists(&shared, false, again).await;
+        let next = if again { LISTS_RETRY } else { LISTS_EVERY };
         tokio::select! {
-            () = tokio::time::sleep(LISTS_EVERY) => {}
+            () = tokio::time::sleep(next) => {}
             () = shared.lists_changed.notified() => {}
         }
     }
 }
 
+/// What was last told to the dynamic-name provider: the internet address, and
+/// where it was sent, so a new provider or name is told as well. Hashed,
+/// since the update address can hold a token.
+fn ddns_sent(ddns: &Ddns, address: &str) -> String {
+    let text = format!("{}\n{}\n{address}", ddns.hostname, ddns.url);
+    hearth_kit::auth::sha256_hex(text.as_bytes())
+}
+
 /// Tells the dynamic-name provider when the internet address changes.
 pub async fn ddns_loop(shared: Arc<Shared>) {
+    // What could not be sent, so that it is said once and not at every try.
+    let mut failed = None;
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let ddns = shared.stage.lock().unwrap().applied().ddns.clone();
         let address = shared.snapshot.borrow().internet.address.clone();
-        let stale = shared.db.get(DDNS_KEY).as_deref() != Some(address.as_str());
+        let key = ddns_sent(&ddns, &address);
+        let stale = shared.db.get(DDNS_KEY).as_deref() != Some(key.as_str());
         if ddns.enabled && !address.is_empty() && stale && !shared.system.is_demo() {
             let url = ddns.url.replace("{ip}", &address);
             let sent = tokio::task::spawn_blocking(move || {
@@ -551,23 +594,25 @@ pub async fn ddns_loop(shared: Arc<Shared>) {
                     .timeout_global(Some(Duration::from_secs(20)))
                     .build()
                     .into();
-                agent.get(&url).call().map(drop).map_err(|e| e.to_string())
+                agent.get(&url).call().is_ok()
             })
             .await;
             match sent {
-                Ok(Ok(())) => {
-                    shared.db.set(DDNS_KEY, &address);
+                Ok(true) => {
+                    failed = None;
+                    shared.db.set(DDNS_KEY, &key);
                     shared.emit(format!("{} now points at {address}.", ddns.hostname));
                 }
-                Ok(Err(message)) => {
-                    // The message may hold the update address with its token.
-                    let _ = message;
+                // The error may hold the update address with its token, so it
+                // is not shown.
+                Ok(false) if failed.as_ref() != Some(&key) => {
+                    failed = Some(key);
                     shared.emit(format!(
-                        "{} could not be updated. Check the update address.",
+                        "{} could not be updated. Check the update address. Beacon keeps trying.",
                         ddns.hostname
                     ));
                 }
-                Err(_) => {}
+                _ => {}
             }
         }
         tokio::time::sleep(DDNS_EVERY).await;

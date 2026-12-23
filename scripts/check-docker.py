@@ -430,7 +430,7 @@ def drive(args, docker, env, port, published, catalog, data, files, log, log_pat
         base.check("hearthd starts", False, f"exit {server.poll()}")
         return
     logged = open(log_path).read()
-    base.check("hearthd logged the API version", f"Docker API {api}." in logged, logged[-400:])
+    base.check("hearthd logged the API version", f"Docker API {api} (" in logged, logged[-400:])
 
     status, _, set_cookie = base.request(port, "POST", "/api/setup", {"password": base.PASSWORD})
     cookie = (set_cookie or "").split(";")[0]

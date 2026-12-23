@@ -61,6 +61,8 @@ pub struct Shared {
     pub lists_changed: tokio::sync::Notify,
     /// Generated files, leases and the DNS log.
     pub run: PathBuf,
+    /// The last copy of each blocklist, kept over a restart.
+    pub lists: PathBuf,
 }
 
 impl Shared {
@@ -265,6 +267,7 @@ async fn main() {
         asleep_sent: Mutex::new(None),
         lists_changed: tokio::sync::Notify::new(),
         run,
+        lists: data.join("lists"),
     });
 
     stage::start(&shared).await;

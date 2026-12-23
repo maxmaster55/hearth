@@ -90,6 +90,63 @@ pub fn evaluate(snapshot: &Snapshot, containers: &[Inspected]) -> Vec<Alert> {
     alerts
 }
 
+/// How long the engine may be away before it is worth an alert: an upgrade
+/// or a restart of Docker takes a few seconds.
+const ENGINE_AWAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The engine stopped answering, so the app list is as it last was.
+pub fn engine(failing: Option<std::time::Instant>) -> Option<Alert> {
+    failing.filter(|since| since.elapsed() >= ENGINE_AWAY)?;
+    Some(Alert {
+        key: "engine".into(),
+        level: Level::Critical,
+        text: "Docker is not answering, so the apps shown may be out of date.".into(),
+        since: 0,
+    })
+}
+
+/// Scheduled backups that failed: nobody is watching those.
+pub fn backups(failures: &crate::backups::Failures, snapshot: &Snapshot) -> Vec<Alert> {
+    failures
+        .iter()
+        .map(|(id, reason)| {
+            let name = snapshot
+                .apps
+                .iter()
+                .find(|app| app.id == *id)
+                .map_or_else(|| crate::apps::display_name(id), |app| app.name.clone());
+            Alert {
+                key: format!("backup:{id}"),
+                level: Level::Warn,
+                text: format!("The scheduled backup of {name} failed: {reason}"),
+                since: 0,
+            }
+        })
+        .collect()
+}
+
+/// Seconds a reading that hovers around its limit stays an alert after it
+/// was last over it. A container that keeps restarting runs for a moment in
+/// between. A disk, or an app, that is gone or was stopped is not held.
+pub fn hold(snapshot: &Snapshot) -> impl Fn(&Alert) -> u64 {
+    let held: std::collections::HashSet<String> = snapshot
+        .disks
+        .iter()
+        .map(|disk| format!("disk:{}", disk.mount))
+        .chain(
+            snapshot
+                .apps
+                .iter()
+                .filter(|app| app.running())
+                .map(|app| format!("loop:{}", app.id)),
+        )
+        .chain(["temp".to_owned(), "memory".to_owned()])
+        .collect();
+    move |alert| if held.contains(&alert.key) { HOLD } else { 0 }
+}
+
+const HOLD: u64 = 90;
+
 fn crash_code(app: &App, containers: &[Inspected]) -> Option<i32> {
     app.containers
         .iter()
@@ -191,6 +248,7 @@ mod tests {
     #[test]
     fn each_problem_is_raised_once_and_resolved_once() {
         let alerts = Alerts::default();
+        let none = |_: &Alert| 0;
         let warn = |level| {
             vec![Alert {
                 key: "disk:/".into(),
@@ -199,18 +257,18 @@ mod tests {
                 since: 0,
             }]
         };
-        let (current, change) = alerts.apply(warn(Level::Warn), 10);
+        let (current, change) = alerts.apply(warn(Level::Warn), 10, none);
         assert_eq!(
             (current[0].since, change.raised.len(), change.resolved.len()),
             (10, 1, 0)
         );
         // Still true later: nothing new, and the start time is kept.
-        let (current, change) = alerts.apply(warn(Level::Warn), 20);
+        let (current, change) = alerts.apply(warn(Level::Warn), 20, none);
         assert_eq!((current[0].since, change), (10, Change::default()));
         // Getting worse is announced again.
-        let (_, change) = alerts.apply(warn(Level::Critical), 30);
+        let (_, change) = alerts.apply(warn(Level::Critical), 30, none);
         assert_eq!(change.raised.len(), 1);
-        let (current, change) = alerts.apply(Vec::new(), 40);
+        let (current, change) = alerts.apply(Vec::new(), 40, none);
         assert!(current.is_empty());
         assert_eq!((change.raised.len(), change.resolved.len()), (0, 1));
     }

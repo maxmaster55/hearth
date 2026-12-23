@@ -155,8 +155,9 @@ light or dark setting.
 - **Updates.** Compares each image with its registry without pulling, and
   offers a store's new compose file for an app installed from it (never
   over a file you edited).
-- **Backups.** An app's folder, compose file and data, by hand or every
-  day or week, and restored from the app page in one click.
+- **Backups.** An app's folder, compose file and data, and its folder in
+  `/DATA/AppData`, by hand or every day or week, and restored from the app
+  page in one click. A scheduled one that fails is an alert.
 - **Alerts.** A disk filling up, a failing drive, high temperature, an app
   that crashed. Shown on Home and, if you give an address, pushed through
   ntfy or a webhook.
@@ -277,10 +278,13 @@ elsewhere controls those folders.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's
-whole folder, taken while it is stopped. The app page takes one by hand or
-every day or week (the newest 7 are kept), and restores one in a click: the
-app's folder is set aside, the backup's is put in its place and started, and
-if it does not start the old folder comes back. Files an app's containers
+whole folder, and its own folder under the data root (`/DATA/AppData/<id>`)
+when its file uses that, taken while it is stopped. Docker volumes and folders
+elsewhere, such as `/DATA/Media`, are not in it; Hearth names them when it
+takes one. The app page takes one by hand or
+every day or week (the newest 7 are kept), and restores one in a click: each
+folder in it is set aside, the backup's is put in its place, the app is
+started, and if it does not start the old folders come back. Files an app's containers
 wrote as another user (root, a database's own user) are backed up, restored
 with their owners, deleted with the app's data, or have folders created among
 them, as root in a throwaway `busybox:1.36` container on the app's engine.
