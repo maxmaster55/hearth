@@ -92,6 +92,50 @@ pub fn day_time(unix_seconds: u64) -> String {
     format!("{} {month} {}", date.get_date(), clock(unix_seconds))
 }
 
+/// When something happened: the time if that was today, else the day too.
+pub fn when(unix_seconds: u64) -> String {
+    let now = js_sys::Date::now() as u64 / 1000;
+    if day(now) == day(unix_seconds) {
+        clock(unix_seconds)
+    } else {
+        day_time(unix_seconds)
+    }
+}
+
+/// A Unix time as its local day: "Wednesday 23 December".
+pub fn day(unix_seconds: u64) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let date = date(unix_seconds);
+    format!(
+        "{} {} {}",
+        DAYS[(date.get_day() as usize).min(6)],
+        date.get_date(),
+        MONTHS[(date.get_month() as usize).min(11)]
+    )
+}
+
 /// A Unix time as a short local weekday: "Sat".
 pub fn weekday(unix_seconds: u64) -> &'static str {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

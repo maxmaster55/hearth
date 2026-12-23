@@ -393,6 +393,7 @@ impl App {
         let too_few = points.len() < 2;
         dom::id("hist-empty").set_hidden(!too_few);
         dom::id("hist-chart").set_hidden(too_few);
+        dom::id("hist-figures").set_hidden(too_few);
         if too_few {
             self.hist.chart = None;
             return;
@@ -409,6 +410,10 @@ impl App {
                 " Mb/s",
             ),
         };
+        dom::set_html(
+            "hist-figures",
+            hearth_ui::chart::figures(&series[0].1, unit),
+        );
         let count = points.len();
         // Drawn at the width it has, so the labels stay readable on a phone.
         let width = dom::id("hist-chart").client_width().clamp(280, 1440);

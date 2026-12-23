@@ -3,7 +3,9 @@
 
 use hearth_proto::{ClientMsg, HistoryPoint, Level, Range};
 use hearth_ui::chart::theme as chart_theme;
+use wasm_bindgen::JsCast;
 use weaver_charts::{AnimatedChart, Chart};
+use web_sys::Element;
 
 use crate::{dom, fmt, tiles, Ui};
 
@@ -38,6 +40,20 @@ impl Default for History {
     }
 }
 
+/// Where to go about an alert, for the kinds that have a page.
+fn alert_link(key: &str) -> String {
+    let (kind, about) = key.split_once(':').unwrap_or((key, ""));
+    let (page, label) = match kind {
+        "disk" | "smart" => ("storage".to_owned(), "See storage"),
+        "loop" | "crash" => (format!("app/{about}"), "Open its page"),
+        _ => return String::new(),
+    };
+    format!(
+        r##"<a class="more" href="#{}">{label}</a>"##,
+        dom::esc(&page)
+    )
+}
+
 impl Ui {
     pub(crate) fn render_alerts(&mut self) {
         let mut markup = String::new();
@@ -47,9 +63,10 @@ impl Ui {
                 _ => ("alert", "triangle-alert"),
             };
             markup.push_str(&format!(
-                r#"<div class="{class}" role="alert"><span class="icon">{}</span><span>{}</span></div>"#,
+                r#"<div class="{class}" role="alert"><span class="icon">{}</span><span class="alert-text">{}</span>{}</div>"#,
                 dom::icon(icon),
-                dom::esc(&alert.text)
+                dom::esc(&alert.text),
+                alert_link(&alert.key)
             ));
         }
         dom::id("alerts").set_hidden(markup.is_empty());
@@ -60,16 +77,31 @@ impl Ui {
         let mut markup = String::new();
         for app in self.snap.apps.iter().filter(|a| a.pinned) {
             markup.push_str(&format!(
-                r##"<a class="pin{}" href="#app/{}"><span class="mini" aria-hidden="true">{}</span>{}<span class="dot" aria-hidden="true"></span><span class="sr">{}</span></a>"##,
+                r##"<a class="pin{}" href="#app/{}"><span class="mini" aria-hidden="true">{}</span><span class="pin-text"><span class="pin-name">{}</span><span class="pin-use" data-use="{}" aria-hidden="true"></span></span><span class="dot" aria-hidden="true"></span><span class="sr">{}</span></a>"##,
                 if app.running() { "" } else { " off" },
                 dom::esc(&app.id),
                 tiles::mark(&app.name, app.icon.as_deref()),
                 dom::esc(&app.name),
+                dom::esc(&app.id),
                 if app.running() { "running" } else { "stopped" },
             ));
         }
         dom::id("pinned").set_hidden(markup.is_empty());
         self.html("pinned", markup);
+        // Filled in afterwards: these move all the time, and markup that
+        // changed would load every icon again.
+        let uses = dom::id("pinned").query_selector_all("[data-use]");
+        for app in self.snap.apps.iter().filter(|a| a.pinned) {
+            let Ok(uses) = &uses else { break };
+            for i in 0..uses.length() {
+                let Some(slot) = uses.item(i).and_then(|n| n.dyn_into::<Element>().ok()) else {
+                    continue;
+                };
+                if slot.get_attribute("data-use").as_deref() == Some(&app.id) {
+                    dom::text(&slot, &tiles::usage(app));
+                }
+            }
+        }
     }
 
     pub(crate) fn render_update_all(&mut self) {
@@ -138,6 +170,7 @@ impl Ui {
         let empty = dom::id("hist-empty");
         empty.set_hidden(!(too_few || no_sensor));
         dom::id("hist-chart").set_hidden(too_few || no_sensor);
+        dom::id("hist-figures").set_hidden(too_few || no_sensor);
         if no_sensor && !too_few {
             dom::text(&empty, "This machine reports no temperature sensor.");
         } else {
@@ -152,6 +185,10 @@ impl Ui {
         }
 
         let (series, unit, y_range) = self.history_series();
+        dom::set_html(
+            "hist-figures",
+            hearth_ui::chart::figures(&series[0].1, unit),
+        );
         let count = self.hist.points.len();
         // Drawn at the width it has, so the labels stay readable on a phone.
         let width = dom::id("hist-chart").client_width().clamp(280, 1440);

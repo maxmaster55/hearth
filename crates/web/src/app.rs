@@ -71,6 +71,13 @@ fn container_markup(c: &ContainerDetail) -> String {
         ""
     };
     let mut extra = String::new();
+    let started = js_sys::Date::parse(&c.started_at);
+    if c.state == "running" && started.is_finite() && started > 0.0 {
+        extra.push_str(&format!(
+            "<dt>Running since</dt><dd>{}</dd>",
+            fmt::when((started / 1000.0) as u64)
+        ));
+    }
     if c.restart_count > 0 {
         extra.push_str(&format!("<dt>Restarts</dt><dd>{}</dd>", c.restart_count));
     }
@@ -270,8 +277,25 @@ impl Ui {
         // Only what applies to this app right now is offered.
         let mut actions = String::new();
         let mut action = |name: &str, label: &str, class: &str| {
+            let icon = dom::icon(match name {
+                "update" => "download",
+                "restart" => "rotate-cw",
+                "pin" => "pin",
+                "terminal" => "square-terminal",
+                "edit" => "file-code",
+                "clone" => "copy",
+                "backup" => "archive",
+                "remove" => "trash-2",
+                _ => "",
+            });
+            // An update is the one thing here that waits for the person.
+            let class = if name == "update" {
+                "primary small".to_owned()
+            } else {
+                format!("more {class}")
+            };
             actions.push_str(&format!(
-                r#"<button class="more {class}" data-act="{name}" type="button">{label}</button>"#
+                r#"<button class="{class}" data-act="{name}" type="button"><span class="icon" aria-hidden="true">{icon}</span>{label}</button>"#
             ));
         };
         if app.update {
