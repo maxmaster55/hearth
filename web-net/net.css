@@ -123,21 +123,26 @@ body:has(.toast.on) .jobs{bottom:calc(170px + var(--bar))}
   .sub-link:not([aria-current="page"]):hover{background:var(--s2)}
   a.item:hover .grow b,.item a.grow:hover b{text-decoration:underline}
 }
-@media (max-width:700px){
-  .subnav{flex:1 1 100%;flex-direction:row;overflow-x:auto;scrollbar-width:none;padding:6px}
-  .sub-link{flex:none}
-  .sub-head{display:none}
-  .item .rate{flex-basis:auto}
+/* Three figures fit side by side where four would not. */
+@media (min-width:701px){.stats:has(>.stat:last-child:nth-child(3)){grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:1000px){
   /* Icon, name and switch in one line; what is known about it below. */
   .item.roomy{padding:14px 0;gap:10px 12px}
   .item.roomy .grow{flex:1 1 0}
   .item.roomy .meta{order:1;flex:1 1 100%;justify-content:flex-start;padding-left:56px}
   .item.roomy .rate{margin-left:auto}
   .item.roomy .rate small{display:none}
+}
+@media (max-width:700px){
+  .subnav{flex:1 1 100%;flex-direction:row;overflow-x:auto;scrollbar-width:none;padding:6px}
+  .sub-link{flex:none}
+  .sub-head{display:none}
+  .item .rate{flex-basis:auto}
   .setrow:has(.times){flex-wrap:wrap}
   .setrow:has(.times)>div:first-child{flex:1 1 100%}
-  .setrow .times{flex:1 1 100%;flex-wrap:wrap}
-  .setrow .times .switch{margin-left:auto}
+  .setrow .times{flex:1 1 100%}
+  .setrow .times{gap:6px}
+  .setrow .times input{flex:1 1 0;min-width:0;padding:0 8px;font-size:14px}
   .stats>.stat:last-child:nth-child(odd){grid-column:1/-1}
 }
 @media (prefers-reduced-motion:reduce){
