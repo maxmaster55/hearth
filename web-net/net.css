@@ -2,7 +2,7 @@
    (pkg/hearth.css). Same tokens, shapes and motion rules. */
 
 /* OP theme: Beacon keeps the shared OP chassis but leads with Cobalt (#2952E8 / #7C9CFF). */
-.th-op{--p:#2952E8;--onp:#F5F7FF;--pc:#14161D;--onpc:#7FA0FF;--a1:#FF5A1F;--ona1:#121212}
+.th-op{--link:#2952E8;--p:#2952E8;--onp:#F5F7FF;--pc:#14161D;--onpc:#7FA0FF;--a1:#FF5A1F;--ona1:#121212}
 .th-op-night{--p:#7C9CFF;--onp:#0B1226;--pc:#1F2330;--onpc:#8DA9FF;--a1:#FF6B35;--ona1:#121212}
 
 /* A beacon for a logo: a drop with a light in it. */
@@ -19,7 +19,7 @@
 .grow3{flex:3 1 420px;min-width:0}
 .grow2{flex:2 1 320px;min-width:0}
 .panel.tight{padding-top:10px;padding-bottom:10px}
-.stat.short{min-height:118px}
+.stat.short{min-height:104px}
 .stat{text-decoration:none}
 
 /* Lists of things with a state: devices, forwards, rules, links. */
@@ -52,19 +52,20 @@ a.item .grow b{text-decoration:none}
 .alert .more{background:color-mix(in srgb,currentColor 14%,transparent)}
 
 /* Devices */
-.search{flex:1 1 220px;max-width:340px;height:44px;border-radius:22px;border:2px solid var(--mut);background:var(--bg);color:var(--ink);padding:0 18px;font:inherit}
+.search{flex:1 1 220px;max-width:340px;height:44px;border-radius:22px;border:0;box-shadow:inset 0 0 0 1.5px var(--s3);background:var(--card);color:var(--ink);padding:0 18px;font:inherit}
 .app-hero .blob{width:84px;height:84px;background:var(--onpc);color:var(--pc)}
 .app-hero .blob svg{width:36px;height:36px}
 
 /* Settings */
-.subnav{flex:0 0 268px;border-radius:32px;background:var(--s1);padding:12px;display:flex;flex-direction:column;gap:2px}
-.sub-link{min-height:48px;padding:0 16px;border-radius:16px;display:flex;align-items:center;gap:12px;font-weight:600;text-decoration:none;transition:border-radius .2s cubic-bezier(.3,1.4,.4,1),background-color .15s ease,color .15s ease}
+.subnav{flex:0 0 260px;border-radius:var(--r-l);background:var(--card);box-shadow:0 0 0 1px var(--edge);padding:12px;display:flex;flex-direction:column;gap:2px}
+.sub-link{min-height:44px;font-size:var(--t-m);padding:0 16px;border-radius:16px;display:flex;align-items:center;gap:12px;font-weight:600;text-decoration:none;transition:border-radius .2s cubic-bezier(.3,1.4,.4,1),background-color .15s ease,color .15s ease}
 .sub-link[aria-current="page"]{background:var(--p);color:var(--onp);border-radius:24px}
 .sub-link:active{transform:scale(.98)}
 .stack{flex:999 1 480px;min-width:0;display:flex;flex-direction:column;gap:20px}
 .form.wide{max-width:none;flex-direction:row;flex-wrap:wrap}
 .form.wide .field{flex:1 1 200px;min-width:0}
-.panel .field input,.sheet .field input,.field select,.field textarea{height:52px;width:100%;border-radius:16px;border:2px solid var(--mut);background:var(--bg);color:var(--ink);padding:0 16px;font:inherit;font-size:16px;font-variant-numeric:tabular-nums}
+.panel .field input,.sheet .field input,.field select,.field textarea{height:44px;width:100%;border-radius:14px;border:0;box-shadow:inset 0 0 0 1.5px var(--s3);background:var(--card);color:var(--ink);padding:0 16px;font:inherit;font-size:15px;font-variant-numeric:tabular-nums}
+.panel .field input:focus,.sheet .field input:focus,.field select:focus,.field textarea:focus{outline:none;box-shadow:inset 0 0 0 2px var(--p)}
 .field textarea{height:auto;min-height:120px;padding:12px 16px;resize:vertical}
 .field small{margin:0;font-size:13px;font-weight:500;color:var(--mut)}
 .setrow{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:60px;padding:6px 0}
@@ -72,19 +73,18 @@ a.item .grow b{text-decoration:none}
 .setrow>div:first-child{min-width:0}
 .setrow p{font-size:14px;color:var(--mut);max-width:none}
 .setrow .times{display:flex;align-items:center;gap:8px;font-weight:600}
-.setrow .times input{height:44px;border-radius:14px;border:2px solid var(--mut);background:var(--bg);color:var(--ink);padding:0 10px;font:inherit}
+.setrow .times input{height:44px;border-radius:14px;border:0;box-shadow:inset 0 0 0 1.5px var(--s3);background:var(--card);color:var(--ink);padding:0 10px;font:inherit}
 .switch{background:none}
 .knob{transition:transform .25s cubic-bezier(.3,1.6,.4,1),background-color .2s ease}
 .switch[aria-checked="true"] .knob{transform:translateX(20px)}
 .sheet .form{max-width:none}
-.sheet .field select{height:52px}
 .sheet pre.file{margin:0;max-height:60vh;overflow:auto;overscroll-behavior:contain;border-radius:18px;background:#0f1416;color:#dee3e5;color-scheme:dark;padding:16px 18px;font:13px/1.5 ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;white-space:pre;tab-size:4}
 .qr{align-self:center;width:min(280px,100%);border-radius:24px;background:#fff;padding:14px}
 .qr svg{display:block;width:100%;height:auto}
 .changes{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;line-height:1.45}
 
 /* Safe apply: waiting changes, then the countdown to keep them. */
-.apply-anchor{position:fixed;left:0;right:0;bottom:20px;z-index:4;height:0;display:flex;justify-content:center;align-items:flex-end;pointer-events:none;padding:0 16px}
+.apply-anchor{position:fixed;left:0;right:0;bottom:calc(20px + var(--bar));z-index:4;height:0;display:flex;justify-content:center;align-items:flex-end;pointer-events:none;padding:0 16px}
 .apply{pointer-events:auto;max-width:100%;border-radius:28px;background:var(--ink);color:var(--bg);padding:10px 10px 10px 24px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.14),0 10px 28px rgba(0,0,0,.2)}
 .apply .count{font-variant-numeric:tabular-nums;font-weight:800}
 .apply .more{background:rgba(127,127,127,.3);color:inherit}
@@ -92,10 +92,10 @@ a.item .grow b{text-decoration:none}
 .ring{flex:none;width:36px;height:36px;border-radius:50%;background:conic-gradient(var(--pc) var(--left,100%),rgba(127,127,127,.3) 0);display:flex;align-items:center;justify-content:center}
 .ring::after{content:"";width:24px;height:24px;border-radius:50%;background:var(--ink)}
 /* Room for the bar under the last panel. */
-main{padding-bottom:110px}
-.toast-anchor{bottom:96px}
+main{padding-bottom:calc(110px + var(--bar))}
+.toast-anchor{bottom:calc(96px + var(--bar))}
 /* The jobs panel steps over the toast, which sits higher here. */
-body:has(.toast.on) .jobs{bottom:170px}
+body:has(.toast.on) .jobs{bottom:calc(170px + var(--bar))}
 
 @media (hover:hover) and (pointer:fine){
   .item:hover .blob{border-radius:50%}
@@ -103,11 +103,9 @@ body:has(.toast.on) .jobs{bottom:170px}
   a.item:hover .grow b,.item a.grow:hover b{text-decoration:underline}
 }
 @media (max-width:700px){
-  .subnav{flex:1 1 100%;flex-direction:row;flex-wrap:wrap}
-  .sub-link{flex:1 1 140px}
+  .subnav{flex:1 1 100%;flex-direction:row;overflow-x:auto;scrollbar-width:none;padding:6px}
+  .sub-link{flex:none}
   .item .rate{flex-basis:auto}
-  .mascot{width:170px;height:170px}
-  .jobs{bottom:170px}
 }
 @media (prefers-reduced-motion:reduce){
   .item .bar i{transition:none}

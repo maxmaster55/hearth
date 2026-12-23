@@ -35,7 +35,9 @@ pub fn bytes(amount: u64, unit: &str) -> String {
 /// A size on its own, in whichever unit reads best: "812 KB", "1.4 GB".
 pub fn size(amount: u64) -> String {
     let amount = amount as f64;
-    if amount >= GB {
+    if amount >= 1024.0 * GB {
+        format!("{:.1} TB", amount / (1024.0 * GB))
+    } else if amount >= GB {
         format!("{:.1} GB", amount / GB)
     } else if amount >= MB {
         format!("{:.0} MB", amount / MB)

@@ -42,22 +42,28 @@
   <a class="nav" href="#apps"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="layout-grid"></span></span>Apps</a>
   <a class="nav" href="#store"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="store"></span></span>Store</a>
   <a class="nav" href="#storage"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="hard-drive"></span></span>Storage</a>
-  <a class="nav" href="#activity"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="activity"></span></span>Activity</a>
-  <a class="nav" href="#agent" id="nav-agent" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="bot"></span></span>Agent</a>
-  <a class="nav" href="#files" id="nav-files" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="folder"></span></span>Files</a>
-  <a class="nav" href="#terminal" id="nav-terminal" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="square-terminal"></span></span>Terminal</a>
-  <a class="nav" href="#settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
-  <a class="nav nav-beacon" id="nav-beacon" href="https://beacon.max-server" target="_blank" rel="noopener noreferrer" title="Open Beacon router"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="wifi"></span></span>Beacon</a>
-  <div class="themes" role="group" aria-label="Colour theme">
-    <button class="theme" data-theme="th-op" aria-label="OP theme" aria-pressed="true"><span style="background:#FF5A1F;border-radius:10px"></span></button>
-    <button class="theme" data-theme="th-op-night" aria-label="OP Night theme" aria-pressed="false"><span style="background:#1A1A18;box-shadow:inset 0 0 0 2px #FF7847;border-radius:10px"></span></button>
-    <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span></button>
-    <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="false"><span style="background:#6a3fc4;border-radius:30%"></span></button>
-    <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span></button>
-    <button class="theme" data-theme="th-night" aria-label="Night theme" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span></button>
+  <!-- On a phone these are the More menu; on a wide screen they stay in the rail. -->
+  <div class="nav-more" id="nav-more" popover onclick="if(event.target.closest('a'))this.hidePopover()">
+    <a class="nav" href="#activity"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="activity"></span></span>Activity</a>
+    <a class="nav" href="#agent" id="nav-agent" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="bot"></span></span>Agent</a>
+    <a class="nav" href="#files" id="nav-files" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="folder"></span></span>Files</a>
+    <a class="nav" href="#terminal" id="nav-terminal" hidden><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="square-terminal"></span></span>Terminal</a>
+    <a class="nav" href="#settings"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="settings"></span></span>Settings</a>
+    <a class="nav nav-beacon nav-foot" id="nav-beacon" href="https://beacon.max-server" target="_blank" rel="noopener noreferrer" title="Open Beacon router"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="wifi"></span></span>Beacon</a>
+    <button class="nav" type="button" popovertarget="themes"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="palette"></span></span>Theme</button>
+    <button class="nav" id="logout" type="button"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="log-out"></span></span>Log out</button>
   </div>
-  <button class="nav" id="logout" type="button"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="log-out"></span></span>Log out</button>
+  <button class="nav nav-morebtn" type="button" popovertarget="nav-more"><span class="nav-pill"><span class="nav-ind"></span><span class="icon" data-icon="ellipsis"></span></span>More</button>
 </nav>
+
+<div class="themes" id="themes" popover role="group" aria-label="Colour theme">
+  <button class="theme" data-theme="th-op" aria-label="OP theme" aria-pressed="true"><span style="background:#FF5A1F;border-radius:10px"></span>OP</button>
+  <button class="theme" data-theme="th-op-night" aria-label="OP Night theme" aria-pressed="false"><span style="background:#1A1A18;box-shadow:inset 0 0 0 2px #FF7847;border-radius:10px"></span>OP Night</button>
+  <button class="theme" data-theme="th-lagoon" aria-label="Lagoon theme" aria-pressed="false"><span style="background:#006879;border-radius:50%"></span>Lagoon</button>
+  <button class="theme" data-theme="th-grape" aria-label="Grape theme" aria-pressed="false"><span style="background:#6a3fc4;border-radius:30%"></span>Grape</button>
+  <button class="theme" data-theme="th-tangerine" aria-label="Tangerine theme" aria-pressed="false"><span style="background:#d2691e;border-radius:50% 50% 4px 50%"></span>Tangerine</button>
+  <button class="theme" data-theme="th-night" aria-label="Night theme" aria-pressed="false"><span style="background:#3b4a50;border-radius:4px 50% 50% 50%"></span>Night</button>
+</div>
 
 <main>
 
@@ -188,8 +194,8 @@
     </section>
     <div class="actions" id="app-actions" data-enter></div>
     <section class="stats" aria-label="Use" data-enter>
-      <div class="stat s1"><div class="stat-label">CPU</div><div class="stat-num"><span id="app-cpu">0</span><small>% of a core</small></div></div>
-      <div class="stat s2"><div class="stat-label">Memory</div><div class="stat-num"><span id="app-mem">0</span><small id="app-mem-unit">MB</small></div></div>
+      <div class="stat s1"><div class="stat-label">CPU</div><div class="stat-num"><span id="app-cpu">0</span><small>% of a core</small></div><div class="leds" id="app-cpu-bar" aria-hidden="true"></div></div>
+      <div class="stat s2"><div class="stat-label">Memory</div><div class="stat-num"><span id="app-mem">0</span><small id="app-mem-unit">MB</small></div><div class="leds" id="app-mem-bar" aria-hidden="true"></div></div>
     </section>
     <section class="panel" aria-label="Containers" data-enter>
       <h2 id="app-containers-title">Containers</h2>

@@ -92,7 +92,7 @@ pub(crate) struct History {
     points: Vec<HistoryPoint>,
     chart: Option<AnimatedChart>,
     /// What the chart was built for; a change means building it again.
-    built_for: (String, Range, usize),
+    built_for: (String, Range, usize, i32),
     pub(crate) live: bool,
     asked_at: f64,
 }
@@ -104,7 +104,7 @@ impl Default for History {
             range: Range::Hour,
             points: Vec::new(),
             chart: None,
-            built_for: (String::new(), Range::Hour, 0),
+            built_for: (String::new(), Range::Hour, 0, 0),
             live: false,
             asked_at: 0.0,
         }
@@ -410,10 +410,13 @@ impl App {
             ),
         };
         let count = points.len();
-        let key = (self.hist.metric.clone(), self.hist.range, count);
+        // Drawn at the width it has, so the labels stay readable on a phone.
+        let width = dom::id("hist-chart").client_width().clamp(280, 1440);
+        let key = (self.hist.metric.clone(), self.hist.range, count, width);
         if self.hist.chart.is_none() || self.hist.built_for != key {
             // A few time labels along the bottom; the rest stay blank.
-            let step = (count / X_LABELS).max(1);
+            let shown = if width < 600 { X_LABELS / 2 } else { X_LABELS };
+            let step = (count / shown).max(1);
             let labels: Vec<String> = points
                 .iter()
                 .enumerate()
@@ -424,7 +427,7 @@ impl App {
                 })
                 .collect();
             let mut chart = Chart::area()
-                .size(960.0, 240.0)
+                .size(f64::from(width), if width < 600 { 200.0 } else { 240.0 })
                 .smooth(true)
                 .legend(series.len() > 1)
                 .unit(unit)
