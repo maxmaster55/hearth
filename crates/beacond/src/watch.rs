@@ -38,15 +38,45 @@ const DDNS_KEY: &str = "ddns_address";
 pub struct Line {
     pub latency_ms: Option<f32>,
     answered: VecDeque<bool>,
+    /// What is pinged. A server that never answers says nothing.
+    target: String,
+    answers: bool,
+    lost_in_a_row: usize,
 }
 
+/// Pings lost in a row that mean nothing gets through: about half a minute.
+const OUTAGE: usize = 6;
+
 impl Line {
-    fn note(&mut self, reply: Option<f32>) {
+    fn note(&mut self, target: &str, reply: Option<f32>) {
+        if self.target != target {
+            *self = Line {
+                target: target.to_owned(),
+                ..Line::default()
+            };
+        }
         self.latency_ms = reply;
+        if reply.is_some() {
+            if self.out() {
+                // An outage is over, not an hour of a bad connection.
+                let kept = self.answered.len() - self.lost_in_a_row.min(self.answered.len());
+                self.answered.truncate(kept);
+            }
+            self.answers = true;
+            self.lost_in_a_row = 0;
+        } else {
+            self.lost_in_a_row += 1;
+        }
         if self.answered.len() == PINGS_KEPT {
             self.answered.pop_front();
         }
         self.answered.push_back(reply.is_some());
+    }
+
+    /// Whether nothing gets through any more. The port can be up, with an
+    /// address, while the provider behind it is not there.
+    pub fn out(&self) -> bool {
+        self.answers && self.lost_in_a_row >= OUTAGE
     }
 
     /// Pings lost, 0 to 100.
@@ -124,6 +154,15 @@ pub fn asleep(config: &Config, minutes: u32) -> Vec<String> {
         .collect()
 }
 
+/// What Beacon itself has trouble with.
+#[derive(Default)]
+pub struct Trouble {
+    /// Why the settings are not on the machine.
+    pub apply: Option<String>,
+    /// Programs that stop again after every start.
+    pub failing: Vec<&'static str>,
+}
+
 /// The problems that are true now, worst first.
 pub fn evaluate(
     snapshot: &Snapshot,
@@ -131,6 +170,7 @@ pub fn evaluate(
     tools: &[Tool],
     demo: bool,
     root: bool,
+    trouble: &Trouble,
 ) -> Vec<Alert> {
     let mut found = Vec::new();
     let mut add = |key: String, level: Level, text: String| {
@@ -162,6 +202,20 @@ pub fn evaluate(
                 "The internet connection is losing {:.0}% of what is sent.",
                 snapshot.internet.loss
             ),
+        );
+    }
+    if let Some(message) = trouble.apply.as_ref().filter(|_| demo || root) {
+        add(
+            "apply".into(),
+            Level::Critical,
+            format!("Beacon's settings could not be put on this machine. {message}"),
+        );
+    }
+    for name in &trouble.failing {
+        add(
+            format!("failing:{name}"),
+            Level::Critical,
+            format!("{name} stops again each time it is started. The system log says why: journalctl -u beacond."),
         );
     }
     if !demo && !root {
@@ -236,6 +290,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
     let mut last = Instant::now();
     let mut was_up: Option<bool> = None;
     let mut connected: Vec<u32> = Vec::new();
+    let mut counted = String::new();
     loop {
         let config = shared.stage.lock().unwrap().applied().clone();
         let mut seen: Observed = shared.system.observe(&config).await;
@@ -272,10 +327,15 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         }
 
         // The internet connection.
-        let primed = tick > 0;
+        // Another port has other totals.
+        let same = counted == render::wan_dev(&config);
+        if !same {
+            counted = render::wan_dev(&config).to_owned();
+        }
+        let primed = tick > 0 && same;
         let down = rx.take(seen.wan_rx, primed) as f64 / dt;
         let up = tx.take(seen.wan_tx, primed) as f64 / dt;
-        dropped.take(seen.dropped, primed);
+        dropped.take(seen.dropped, tick > 0);
         let wan = seen
             .links
             .iter()
@@ -283,12 +343,12 @@ pub async fn observe_loop(shared: Arc<Shared>) {
         let address = wan
             .map(|link| link.address.split('/').next().unwrap_or("").to_owned())
             .unwrap_or_default();
-        let (latency_ms, loss) = {
+        let (latency_ms, loss, out) = {
             let line = shared.line.lock().unwrap();
-            (line.latency_ms, line.loss())
+            (line.latency_ms, line.loss(), line.out())
         };
         let internet = Internet {
-            up: wan.is_some_and(|link| link.up) && !address.is_empty(),
+            up: wan.is_some_and(|link| link.up) && !address.is_empty() && !out,
             address,
             gateway: String::new(),
             latency_ms,
@@ -407,7 +467,11 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             crate::system::System::Real(real) => real.is_root(),
             crate::system::System::Demo(_) => true,
         };
-        let found = evaluate(&snapshot, &config, &tools, shared.system.is_demo(), root);
+        let failing = shared.system.failing().await;
+        let apply = shared.stage.lock().unwrap().trouble.clone();
+        let trouble = Trouble { apply, failing };
+        let demo = shared.system.is_demo();
+        let found = evaluate(&snapshot, &config, &tools, demo, root, &trouble);
         let (current, change) = shared.alerts.apply(found, now, hold);
         for alert in &change.raised {
             // A new device already made an event when it joined.
@@ -491,7 +555,7 @@ pub async fn latency_loop(shared: Arc<Shared>) {
         };
         if active {
             let reply = shared.system.ping(&target).await;
-            shared.line.lock().unwrap().note(reply);
+            shared.line.lock().unwrap().note(&target, reply);
         }
         tokio::time::sleep(PING_EVERY).await;
     }
@@ -688,8 +752,9 @@ mod tests {
             needed_for: "Wi-Fi".into(),
             found: false,
         }];
+        let none = Trouble::default();
         // Not set up yet: one calm note, no alarm about the internet.
-        let found = evaluate(&Snapshot::default(), &Config::default(), &tools, true, true);
+        let found = evaluate(&Snapshot::default(), &Config::default(), &tools, true, true, &none);
         assert_eq!(found.len(), 1);
         assert_eq!(
             (found[0].key.as_str(), found[0].level),
@@ -698,6 +763,14 @@ mod tests {
 
         let mut config = router();
         config.wifi.enabled = true;
+        let trouble = Trouble {
+            apply: Some("no card".into()),
+            failing: vec!["dnsmasq"],
+        };
+        let found = evaluate(&Snapshot::default(), &config, &[], false, true, &trouble);
+        let keys: Vec<&str> = found.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, ["internet", "apply", "failing:dnsmasq"]);
+
         let mut snapshot = Snapshot::default();
         snapshot.devices.push(Device {
             mac: "24:6f:28:3f:a2:c8".into(),
@@ -705,7 +778,7 @@ mod tests {
             is_new: true,
             ..Device::default()
         });
-        let found = evaluate(&snapshot, &config, &tools, false, false);
+        let found = evaluate(&snapshot, &config, &tools, false, false, &none);
         let keys: Vec<&str> = found.iter().map(|a| a.key.as_str()).collect();
         // Worst first.
         assert_eq!(
@@ -715,7 +788,7 @@ mod tests {
 
         snapshot.internet.up = true;
         snapshot.internet.loss = 35.0;
-        let found = evaluate(&snapshot, &config, &[], true, true);
+        let found = evaluate(&snapshot, &config, &[], true, true, &none);
         assert!(found
             .iter()
             .any(|a| a.key == "loss" && a.text.contains("35%")));
@@ -737,9 +810,25 @@ mod tests {
         let mut line = Line::default();
         assert_eq!(line.loss(), 0.0);
         for reply in [Some(10.0), None, Some(12.0), Some(11.0)] {
-            line.note(reply);
+            line.note("1.1.1.1", reply);
         }
         assert_eq!(line.loss(), 25.0);
         assert_eq!(line.latency_ms, Some(11.0));
+        // Half a minute without an answer is an outage. Once it is over it
+        // does not count as a connection that loses things.
+        for _ in 0..OUTAGE - 1 {
+            line.note("1.1.1.1", None);
+        }
+        assert!(!line.out());
+        line.note("1.1.1.1", None);
+        assert!(line.out());
+        line.note("1.1.1.1", Some(9.0));
+        assert!(!line.out());
+        assert_eq!(line.loss(), 20.0);
+        // A server that never answers is not an outage.
+        for _ in 0..20 {
+            line.note("10.0.0.53", None);
+        }
+        assert!(!line.out());
     }
 }

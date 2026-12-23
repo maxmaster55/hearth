@@ -408,7 +408,8 @@ it as a system service.
 On a machine with Docker, Docker sets the kernel's forwarding policy to
 drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
 passes; its own table still decides what is allowed. Ports that Docker
-publishes stay reachable from the internet, as on any Docker host.
+publishes stay reachable from the internet, as on any Docker host, but not
+from the guest network.
 
 `beacond --render DIR` writes the files your settings turn into without
 applying anything; add `--config FILE` to render a settings export.
@@ -432,8 +433,9 @@ Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
 - Make sure nothing else manages the ports you give it. On a machine with
   NetworkManager, mark them unmanaged first.
 - Do the first apply with a screen and keyboard on the machine, or over a
-  port you are not handing to Beacon. The undo depends on systemd-networkd
-  taking the earlier settings back, and that is untested.
+  port you are not handing to Beacon. `check-net-apply.py` tests applying and
+  undoing with the real systemd-networkd (255), but between pretend ports,
+  not on real network cards or Wi-Fi.
 - If you reach the machine from the internet side (SSH, or this page), add
   a firewall rule that allows it before you apply: the internet side is
   closed by default.
@@ -477,6 +479,7 @@ python3 scripts/check-web.py          # Hearth's page in headless Firefox
 python3 scripts/check-net-server.py   # beacond end to end, in demo mode
 python3 scripts/check-net-web.py      # Beacon's page in headless Firefox
 python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
+sudo python3 scripts/check-net-apply.py  # beacond for real, in namespaces: apply, undo, restart
 sh scripts/check-install.sh           # the installer's unit and checks, changing nothing
 sudo python3 scripts/check-samba.py --yes  # shares and accounts on real Samba
 ```

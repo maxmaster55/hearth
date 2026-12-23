@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 pub use hearth_kit::host::is_root;
 use hearth_kit::host::{find, output, write};
@@ -14,7 +15,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::demo::Demo;
-use crate::observe::{self, Host, Observed};
+use crate::observe::{self, Observed};
 use crate::render::{self, Rendered, TABLE};
 
 /// Where systemd-networkd reads units that last until the next boot. Using
@@ -79,8 +80,27 @@ impl System {
     /// Restarts any program of ours that has died. Returns their names.
     pub async fn supervise(&self) -> Vec<&'static str> {
         match self {
-            System::Real(real) => real.supervise().await,
+            System::Real(real) => {
+                real.shape().await;
+                real.supervise().await
+            }
             System::Demo(_) => Vec::new(),
+        }
+    }
+
+    /// Programs of ours that stop again soon after each start.
+    pub async fn failing(&self) -> Vec<&'static str> {
+        match self {
+            System::Real(real) => real.failing().await,
+            System::Demo(_) => Vec::new(),
+        }
+    }
+
+    /// Whether it may change the network at all.
+    pub fn can_apply(&self) -> bool {
+        match self {
+            System::Real(real) => real.root,
+            System::Demo(_) => true,
         }
     }
 
@@ -138,11 +158,38 @@ struct Service {
     wanted: Vec<String>,
     /// The settings file's text, to tell whether a restart is needed.
     settings: String,
+    started: Option<Instant>,
+    /// How many times in a row it stopped soon after it was started.
+    quick_stops: usize,
+    /// Not to be started again before this.
+    not_before: Option<Instant>,
 }
 
+/// A program that stops sooner than this did not really start.
+const SOON: Duration = Duration::from_secs(30);
+/// Seconds to wait before starting a program again that keeps stopping.
+const WAITS: [u64; 5] = [0, 5, 15, 60, 300];
+/// Quick stops in a row that make it a problem to show.
+const FAILING_AFTER: usize = 3;
+
 impl Service {
+    /// Asks it to stop, and makes it after a few seconds. pppd in particular
+    /// has to say goodbye: a provider that still sees the old session can
+    /// refuse a new one for minutes.
     async fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        self.not_before = None;
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Some(pid) = child.id() {
+            // SAFETY: plain system call. The child has not been waited for,
+            // so the number is still its own.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
             let _ = child.kill().await;
         }
     }
@@ -154,9 +201,31 @@ impl Service {
         }
     }
 
+    /// Takes note that it stopped by itself after running for `lived`.
+    fn stopped(&mut self, lived: Duration, now: Instant) {
+        self.child = None;
+        self.quick_stops = if lived < SOON { self.quick_stops + 1 } else { 0 };
+        let wait = WAITS[self.quick_stops.min(WAITS.len() - 1)];
+        self.not_before = Some(now + Duration::from_secs(wait));
+    }
+
     /// Starts it if it should run and does not. True when it was started.
     fn ensure(&mut self) -> Result<bool, String> {
-        if self.wanted.is_empty() || self.running() {
+        if self.wanted.is_empty() {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        let lived = self.started.map_or(SOON, |at| now - at);
+        if self.running() {
+            if lived >= SOON {
+                self.quick_stops = 0;
+            }
+            return Ok(false);
+        }
+        if self.child.is_some() {
+            self.stopped(lived, now);
+        }
+        if self.not_before.is_some_and(|at| at > now) {
             return Ok(false);
         }
         let program = find(&self.wanted[0]).ok_or_else(|| {
@@ -172,6 +241,8 @@ impl Service {
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.wanted[0]))?;
         self.child = Some(child);
+        self.started = Some(now);
+        self.not_before = None;
         Ok(true)
     }
 
@@ -181,6 +252,7 @@ impl Service {
             self.stop().await;
             self.wanted = wanted;
             self.settings = settings;
+            self.quick_stops = 0;
         }
         self.ensure()
     }
@@ -191,6 +263,69 @@ struct Children {
     dnsmasq: Service,
     hostapd: Service,
     pppd: Service,
+    /// The queues to have on the ports, and the number of the interface each
+    /// was last put on: ppp0 is a new one after every reconnect.
+    tc: Vec<Vec<String>>,
+    shaped: HashMap<String, u32>,
+    /// Whether programs an earlier beacond left running were looked for.
+    cleared: bool,
+}
+
+/// The device a `tc` line is about.
+fn tc_dev(line: &[String]) -> &str {
+    let at = line.iter().position(|word| word == "dev");
+    at.and_then(|i| line.get(i + 1)).map_or("", String::as_str)
+}
+
+/// The kernel's number for an interface, if it exists.
+fn ifindex(dev: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether a command line is one of the programs Beacon runs, using a file
+/// in its own folder `run`.
+fn is_ours(cmdline: &[u8], run: &str) -> bool {
+    let words: Vec<_> = cmdline
+        .split(|b| *b == 0)
+        .map(String::from_utf8_lossy)
+        .collect();
+    let program = words[0].rsplit('/').next().unwrap_or_default();
+    matches!(program, "dnsmasq" | "hostapd" | "pppd")
+        && words[1..].iter().any(|word| {
+            let file = word.rsplit('=').next().unwrap_or_default();
+            file.strip_prefix(run).is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+/// Stops programs an earlier beacond started and did not live to stop. They
+/// hold the ports and the card, so new ones could not run.
+async fn clear_leftovers(run: &Path) {
+    let run = run.to_string_lossy();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        if std::fs::read(entry.path().join("cmdline")).is_ok_and(|line| is_ours(&line, &run)) {
+            // SAFETY: plain system call.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            found.push(entry.path());
+        }
+    }
+    for _ in 0..50 {
+        if !found.iter().any(|path| path.exists()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 pub struct Real {
@@ -290,47 +425,23 @@ impl Real {
         let neighbours = output("ip", &["-j", "-4", "neigh"])
             .await
             .unwrap_or_default();
-        let mut hosts: HashMap<String, Host> = HashMap::new();
-        for n in observe::parse_neigh(&neighbours) {
-            if n.dev != LAN_BRIDGE && n.dev != GUEST_BRIDGE {
-                continue;
-            }
-            let station = stations.get(&n.mac);
-            hosts.insert(
-                n.mac.clone(),
-                Host {
-                    down_total: down.get(&n.ip).copied().unwrap_or(0),
-                    up_total: up.get(&n.ip).copied().unwrap_or(0),
-                    medium: if station.is_some() {
-                        wifi
-                    } else {
-                        Medium::Cable
-                    },
-                    signal: station.copied().flatten(),
-                    online: n.present,
-                    mac: n.mac,
-                    ip: n.ip,
-                    ..Host::default()
-                },
-            );
-        }
-        for (mac, ip, name) in leases {
-            let host = hosts.entry(mac.clone()).or_insert_with(|| Host {
-                mac,
-                ip: ip.clone(),
-                ..Host::default()
-            });
-            host.hostname = name;
+        let mut neighbours = observe::parse_neigh(&neighbours);
+        neighbours.retain(|n| n.dev == LAN_BRIDGE || n.dev == GUEST_BRIDGE);
+        seen.hosts = observe::hosts(&neighbours, &leases, &stations, wifi);
+        for host in &mut seen.hosts {
+            host.down_total = down.get(&host.ip).copied().unwrap_or(0);
+            host.up_total = up.get(&host.ip).copied().unwrap_or(0);
         }
         // Speaking to each known address keeps the kernel's view fresh, so a
-        // device that has left is noticed. Port 9 discards what it gets.
+        // device that has left, or an address it no longer uses, is noticed.
+        // Port 9 discards what it gets.
         if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
             let _ = socket.set_nonblocking(true);
-            for host in hosts.values() {
-                let _ = socket.send_to(&[0], (host.ip.as_str(), 9));
+            let known = neighbours.iter().map(|n| n.ip.as_str());
+            for ip in known.chain(leases.iter().map(|(_, ip, _)| ip.as_str())) {
+                let _ = socket.send_to(&[0], (ip, 9));
             }
         }
-        seen.hosts = hosts.into_values().collect();
         seen
     }
 
@@ -341,7 +452,26 @@ impl Real {
         let mut log = Vec::new();
         let rendered = render::all(config, &self.run);
         let active = render::active(config);
+        {
+            let mut children = self.children.lock().await;
+            if !children.cleared {
+                clear_leftovers(&self.run).await;
+                children.cleared = true;
+            }
+        }
 
+        if active {
+            // The firewall goes first, before the machine passes anything on.
+            // It names ports, which need not exist yet, and rules that do not
+            // load leave everything else untouched.
+            let rules = self.run.join("beacon.nft");
+            write(&rules, &rendered.nftables, false)?;
+            let rules = rules.to_string_lossy();
+            output("nft", &["-c", "-f", &rules]).await?;
+            output("nft", &["-f", &rules]).await?;
+            log.push(format!("nft -f {rules}"));
+        }
+        self.drop_changed_vpn(&rendered, &mut log).await;
         self.sync_units(&rendered, &mut log)?;
         if active {
             for knob in ["net/ipv4/ip_forward", "net/ipv6/conf/all/forwarding"] {
@@ -360,30 +490,41 @@ impl Real {
                 dnsmasq,
                 hostapd,
                 pppd,
+                ..
             } = &mut *children;
             for service in [dnsmasq, hostapd, pppd] {
                 service.stop().await;
                 service.wanted.clear();
+                service.quick_stops = 0;
             }
+            children.tc.clear();
+            children.shaped.clear();
             log.push("Nothing to run until an internet port and a home port are chosen.".into());
             return Ok(log);
         }
 
-        // The bridge must exist before anything binds to it.
-        for _ in 0..50 {
-            if Path::new("/sys/class/net").join(LAN_BRIDGE).exists() {
+        // What is ours must exist before anything binds to it.
+        let mut ours = vec![LAN_BRIDGE];
+        if render::guest_on(config) {
+            ours.push(GUEST_BRIDGE);
+        }
+        if config.vpn.enabled {
+            ours.push(VPN_IFACE);
+        }
+        for step in 1..=50 {
+            if ours.iter().all(|dev| ifindex(dev).is_some()) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // A port that was just deleted may have been so after networkd
+            // read the units.
+            if step % 15 == 0 {
+                let _ = output("networkctl", &["reload"]).await;
+            }
         }
-
-        let rules = self.run.join("beacon.nft");
-        write(&rules, &rendered.nftables, false)?;
-        let rules = rules.to_string_lossy();
-        // Check first: a file that does not parse must not half-load.
-        output("nft", &["-c", "-f", &rules]).await?;
-        output("nft", &["-f", &rules]).await?;
-        log.push(format!("nft -f {rules}"));
+        if ifindex(LAN_BRIDGE).is_none() {
+            return Err(format!("systemd-networkd did not make {LAN_BRIDGE}. Check that it is running: systemctl status systemd-networkd."));
+        }
         if output("nft", &["list", "chain", "ip", "filter", "DOCKER-USER"])
             .await
             .is_ok()
@@ -444,10 +585,16 @@ impl Real {
             }
         }
         match &rendered.pppd {
-            Some(args) => {
-                let mut wanted = vec!["pppd".to_owned()];
-                wanted.extend(args.iter().cloned());
-                if children.pppd.want(wanted, String::new()).await? {
+            Some(text) => {
+                // In a file, since every user can read a command line.
+                let conf = self.run.join("pppd.conf");
+                write(&conf, text, true)?;
+                let wanted = vec![
+                    "pppd".to_owned(),
+                    "file".to_owned(),
+                    conf.to_string_lossy().into_owned(),
+                ];
+                if children.pppd.want(wanted, text.clone()).await? {
                     log.push("Started pppd.".into());
                 }
             }
@@ -455,18 +602,63 @@ impl Real {
                 children.pppd.want(Vec::new(), String::new()).await?;
             }
         }
-        drop(children);
-
-        for args in &rendered.tc {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        children.tc.clone_from(&rendered.tc);
+        children.shaped.clear();
+        for line in &rendered.tc {
+            // ppp0 is not there until the provider has answered. `shape` does
+            // it then.
+            let dev = tc_dev(line);
+            let Some(index) = ifindex(dev) else {
+                continue;
+            };
+            let args: Vec<&str> = line.iter().map(String::as_str).collect();
             match output("tc", &args).await {
-                Ok(_) => log.push(format!("tc {}", args.join(" "))),
+                Ok(_) => {
+                    children.shaped.insert(dev.to_owned(), index);
+                    log.push(format!("tc {}", args.join(" ")));
+                }
                 // Removing a queue that is not there is fine.
                 Err(_) if args.get(1) == Some(&"del") => {}
                 Err(e) => return Err(e),
             }
         }
         Ok(log)
+    }
+
+    /// Puts the queues on a port that came, or came back, since they were
+    /// last set: ppp0 when the provider reconnects, a USB network card.
+    async fn shape(&self) {
+        let mut children = self.children.lock().await;
+        for line in children.tc.clone() {
+            let dev = tc_dev(&line);
+            let index = ifindex(dev);
+            if index.is_none() || index == children.shaped.get(dev).copied() {
+                continue;
+            }
+            let args: Vec<&str> = line.iter().map(String::as_str).collect();
+            if let Err(e) = output("tc", &args).await {
+                if args.get(1) != Some(&"del") {
+                    hearth_kit::log!("{e}");
+                }
+            }
+            // Also after a failure, or it would be tried every two seconds.
+            children.shaped.insert(dev.to_owned(), index.unwrap_or(0));
+        }
+    }
+
+    /// Removes the VPN's port when its settings changed, so networkd makes
+    /// it again with the new ones. A reload does not touch a port of this
+    /// kind that exists, so a device added to the VPN could never connect.
+    async fn drop_changed_vpn(&self, rendered: &Rendered, log: &mut Vec<String>) {
+        let differs = rendered.networkd.iter().any(|(name, text)| {
+            render::secret_file(name)
+                && std::fs::read_to_string(Path::new(NETWORKD_DIR).join(name))
+                    .is_ok_and(|old| old != *text)
+        });
+        if differs && ifindex(VPN_IFACE).is_some() {
+            let _ = output("ip", &["link", "delete", VPN_IFACE]).await;
+            log.push(format!("Removed {VPN_IFACE}, to make it again."));
+        }
     }
 
     /// Makes every port this or the last configuration used take up its
@@ -553,12 +745,72 @@ impl Real {
             dnsmasq,
             hostapd,
             pppd,
+            ..
         } = &mut *children;
         for (name, service) in [("dnsmasq", dnsmasq), ("hostapd", hostapd), ("pppd", pppd)] {
-            if matches!(service.ensure(), Ok(true)) {
+            // One that keeps stopping is an alert, not news every time.
+            if matches!(service.ensure(), Ok(true)) && service.quick_stops < FAILING_AFTER {
                 restarted.push(name);
             }
         }
         restarted
+    }
+
+    async fn failing(&self) -> Vec<&'static str> {
+        let children = self.children.lock().await;
+        [
+            ("dnsmasq", &children.dnsmasq),
+            ("hostapd", &children.hostapd),
+            ("pppd", &children.pppd),
+        ]
+        .into_iter()
+        .filter(|(_, service)| service.quick_stops >= FAILING_AFTER)
+        .map(|(name, _)| name)
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_keeps_stopping_is_started_less_and_less_often() {
+        let mut service = Service::default();
+        let now = Instant::now();
+        let mut wait = |lived: u64| {
+            service.stopped(Duration::from_secs(lived), now);
+            (service.not_before.unwrap() - now).as_secs()
+        };
+        assert_eq!([wait(1), wait(1), wait(1), wait(1), wait(1)], [5, 15, 60, 300, 300]);
+        // One that ran for a while is started again at once.
+        assert_eq!(wait(3600), 0);
+        assert_eq!(service.quick_stops, 0);
+    }
+
+    #[test]
+    fn only_programs_on_our_own_files_are_ours() {
+        let run = "/var/lib/beacon/run";
+        let line = |words: &[&str]| words.join("\0").into_bytes();
+        assert!(is_ours(
+            &line(&["/usr/sbin/dnsmasq", "-k", "--conf-file=/var/lib/beacon/run/dnsmasq.conf"]),
+            run
+        ));
+        assert!(is_ours(&line(&["hostapd", "/var/lib/beacon/run/hostapd.conf"]), run));
+        for other in [
+            line(&["dnsmasq", "--conf-file=/var/lib/libvirt/dnsmasq/default.conf"]),
+            line(&["hostapd", "/var/lib/beacon/runner/hostapd.conf"]),
+            line(&["cat", "/var/lib/beacon/run/dnsmasq.conf"]),
+            Vec::new(),
+        ] {
+            assert!(!is_ours(&other, run));
+        }
+    }
+
+    #[test]
+    fn a_queue_knows_its_port() {
+        let line = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(tc_dev(&line("qdisc replace dev ppp0 root cake")), "ppp0");
+        assert_eq!(tc_dev(&line("qdisc show")), "");
     }
 }

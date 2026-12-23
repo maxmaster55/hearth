@@ -164,6 +164,9 @@ fn render_to(
     if let Some(text) = rendered.hostapd {
         files.push(("hostapd.conf".to_owned(), text));
     }
+    if let Some(text) = rendered.pppd {
+        files.push(("pppd.conf".to_owned(), text));
+    }
     files.extend(rendered.networkd);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     for (name, text) in &files {
