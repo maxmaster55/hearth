@@ -23,14 +23,20 @@ pub struct Stage {
     /// What the system is running now, and the change waiting for Keep.
     staged: Staged<Config>,
     pub draft: Config,
+    /// Why what is applied is not on the system, when it could not be put
+    /// there.
+    pub trouble: Option<String>,
 }
 
 impl Stage {
     pub fn load(db: &crate::db::Db, demo: bool) -> Stage {
         let read = |key: &str| {
-            db.get(key)
-                .and_then(|json| serde_json::from_str::<Config>(&json).ok())
-                .and_then(|config| validate::check(config).ok())
+            let json = db.get(key)?;
+            serde_json::from_str::<Config>(&json)
+                .map_err(|e| e.to_string())
+                .and_then(validate::check)
+                .map_err(|e| hearth_kit::log!("the saved settings ({key}) cannot be used: {e}"))
+                .ok()
         };
         let applied = read(APPLIED_KEY).unwrap_or_else(|| {
             if demo {
@@ -50,6 +56,7 @@ impl Stage {
         Stage {
             staged: Staged::new(applied),
             draft,
+            trouble: None,
         }
     }
 
@@ -104,6 +111,7 @@ pub fn set_draft(shared: &Shared, mut config: Config) -> Result<(), String> {
         }
         config.vpn.public_key = keys::public_of(&config.vpn.private_key).unwrap_or_default();
         let config = validate::check(config)?;
+        validate::conflicts(&config)?;
         let json = serde_json::to_string(&config).expect("configurations serialise");
         if !shared.db.set(DRAFT_KEY, &json) {
             return Err("The change was not saved: the database could not be written.".into());
@@ -124,15 +132,62 @@ pub fn discard(shared: &Shared) {
     broadcast(shared);
 }
 
+/// Puts `config` on the system. The caller holds `applying`.
+async fn put_on(shared: &Shared, config: &Config) -> Result<(), String> {
+    let result = shared.system.apply(config).await.map(drop);
+    // The rules were loaded anew, also when a later step failed: nobody is
+    // in their bedtime until the clock is looked at again.
+    *shared.asleep_sent.lock().unwrap() = None;
+    result
+}
+
+/// Seconds between further tries at putting on what should be on already. A
+/// try makes the ports take up their settings again, so there is no end to
+/// how much good it does, but one to how often.
+const TRIES: [u64; 4] = [5, 15, 60, 300];
+
+/// Records whether what is applied is on the system. If it is not, that is
+/// an alert, and it is tried a few more times: at boot, a network card or
+/// systemd-networkd can come up after Beacon.
+fn settle(shared: &Arc<Shared>, result: Result<(), String>) {
+    let failed = result.is_err();
+    shared.stage.lock().unwrap().trouble = result.err();
+    if !failed || !shared.system.can_apply() {
+        return;
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        for wait in TRIES {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            let _guard = shared.applying.lock().await;
+            let config = {
+                let stage = shared.stage.lock().unwrap();
+                if stage.trouble.is_none() {
+                    return;
+                }
+                stage.applied().clone()
+            };
+            let result = put_on(&shared, &config).await;
+            let done = result.is_ok();
+            shared.stage.lock().unwrap().trouble = result.err();
+            if done {
+                shared.emit("The settings are on the router now.");
+                return;
+            }
+        }
+    });
+}
+
 /// Puts the saved configuration on the system when the server starts, so
 /// the router routes after a reboot without anyone opening the page.
 pub async fn start(shared: &Arc<Shared>) {
     let config = shared.stage.lock().unwrap().applied().clone();
     let _guard = shared.applying.lock().await;
-    match shared.system.apply(&config).await {
-        Ok(_) => {}
-        Err(message) => hearth_kit::log!("the saved settings were not applied: {message}"),
+    let result = put_on(shared, &config).await;
+    if let Err(message) = &result {
+        hearth_kit::log!("the saved settings were not applied: {message}");
     }
+    settle(shared, result);
 }
 
 /// Puts the draft on the system and starts the countdown.
@@ -156,15 +211,20 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
         )
     };
     // Whatever half-happened on a failure, the earlier settings go back.
-    if let Err(message) = apply_or_restore(shared.system.apply(&draft), || {
-        shared.system.apply(&previous)
+    let mut restored = Ok(());
+    let attempt = apply_or_restore(put_on(shared, &draft), async || {
+        restored = put_on(shared, &previous).await;
     })
-    .await
-    {
-        return Err(format!(
-            "That could not be applied, so the earlier settings are still in place. {message}"
-        ));
+    .await;
+    if let Err(message) = attempt {
+        let but = match &restored {
+            Ok(()) => "That could not be applied, so the earlier settings are still in place.",
+            Err(_) => "That could not be applied, and neither could the earlier settings. Beacon tries those again.",
+        };
+        settle(shared, restored);
+        return Err(format!("{but} {message}"));
     }
+    settle(shared, Ok(()));
     let wait = confirm_time(CONFIRM_VAR);
     // Only this function applies, under `applying`, after checking nothing
     // waits, so the stage takes it.
@@ -175,7 +235,6 @@ pub async fn apply(shared: &Arc<Shared>) -> Result<(), String> {
         .staged
         .applied_now(draft, note, wait)
         .expect("nothing was waiting");
-    *shared.asleep_sent.lock().unwrap() = None;
     broadcast(shared);
     let shared = shared.clone();
     tokio::spawn(async move {
@@ -191,13 +250,15 @@ pub async fn keep(shared: &Arc<Shared>) -> Result<(), String> {
     let _guard = shared.applying.lock().await;
     let lists_changed = {
         let mut stage = shared.stage.lock().unwrap();
-        let (note, previous) = stage
-            .staged
-            .keep()
-            .ok_or("There is nothing waiting to be kept.")?;
+        if stage.staged.waiting().is_none() {
+            return Err("There is nothing waiting to be kept.".into());
+        }
+        let json = serde_json::to_string(stage.applied()).expect("configurations serialise");
+        if !shared.db.set(APPLIED_KEY, &json) {
+            return Err("The settings were not kept: the database could not be written. Check that the disk is not full.".into());
+        }
+        let (note, previous) = stage.staged.keep().expect("something was waiting");
         let applied = stage.applied();
-        let json = serde_json::to_string(applied).expect("configurations serialise");
-        shared.db.set(APPLIED_KEY, &json);
         shared.db.add_revision(hearth_kit::now(), &note, &json);
         blocklist::sources(applied) != blocklist::sources(&previous)
             || applied.dns.allow != previous.dns.allow
@@ -229,11 +290,13 @@ async fn go_back(shared: &Arc<Shared>, why: &str, only: Option<u64>) -> Result<(
         }
     }
     .ok_or("There is nothing to go back from.")?;
-    let result = shared.system.apply(&previous).await;
-    *shared.asleep_sent.lock().unwrap() = None;
-    shared.emit(why);
+    let result = put_on(shared, &previous).await;
+    settle(shared, result.clone());
+    let said = result.map_err(|message| {
+        format!("Going back to the earlier settings failed. Beacon tries again. {message}")
+    });
+    // Nobody may be there to read an answer, so it is an event either way.
+    shared.emit(said.as_ref().err().map_or(why, String::as_str));
     broadcast(shared);
-    result
-        .map(drop)
-        .map_err(|message| format!("Going back failed: {message}"))
+    said
 }
