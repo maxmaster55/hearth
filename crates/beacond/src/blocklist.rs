@@ -79,33 +79,85 @@ fn fetch(url: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Downloads the lists and writes `file`. Returns how many names it holds,
-/// whether the file changed, and the lists that could not be fetched. If none could, `file` is left
-/// as it was: an old list is better than none.
-pub fn build(config: &Config, file: &Path) -> Result<(u64, bool, Vec<String>), String> {
+/// What [`build`] made.
+#[derive(Debug)]
+pub struct Built {
+    pub count: u64,
+    pub changed: bool,
+    /// The lists that could not be fetched, and why.
+    pub failed: Vec<String>,
+}
+
+/// Downloads the lists and writes `file`. Each list is also kept in `kept`,
+/// so one that cannot be fetched today counts as it was: an old list is
+/// better than none. With no list at all, `file` is left as it was.
+pub fn build(config: &Config, file: &Path, kept: &Path) -> Result<Built, String> {
+    build_with(config, file, kept, fetch)
+}
+
+fn build_with(
+    config: &Config,
+    file: &Path,
+    kept: &Path,
+    fetch: impl Fn(&str) -> Result<String, String>,
+) -> Result<Built, String> {
     let urls = sources(config);
     let mut names = BTreeSet::new();
     let mut failed = Vec::new();
+    let mut copies = Vec::new();
+    let mut read = 0;
+    let _ = std::fs::create_dir_all(kept);
     for url in &urls {
-        match fetch(url) {
-            Ok(text) => parse(&text, &mut names),
-            Err(message) => failed.push(message),
+        let copy = kept.join(hearth_kit::auth::sha256_hex(url.as_bytes()));
+        let text = match fetch(url) {
+            Ok(text) => {
+                if let Err(e) = replace(&copy, &text) {
+                    hearth_kit::log!("cannot keep a copy of a blocklist: {e}");
+                }
+                Some(text)
+            }
+            Err(message) => {
+                failed.push(message);
+                std::fs::read_to_string(&copy).ok()
+            }
+        };
+        if let Some(text) = text {
+            parse(&text, &mut names);
+            read += 1;
+        }
+        copies.push(copy);
+    }
+    // Lists no longer asked for.
+    for entry in std::fs::read_dir(kept).into_iter().flatten().flatten() {
+        if !copies.contains(&entry.path()) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
-    if !urls.is_empty() && failed.len() == urls.len() {
+    if !urls.is_empty() && read == 0 {
         return Err(failed.join("; "));
     }
     let text = render(&names, &config.dns.allow);
     let count = text.lines().count() as u64;
     if std::fs::read_to_string(file).is_ok_and(|old| old == text) {
-        return Ok((count, false, failed));
+        return Ok(Built {
+            count,
+            changed: false,
+            failed,
+        });
     }
-    // Write beside and rename, so dnsmasq never reads half a file.
+    replace(file, &text).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    Ok(Built {
+        count,
+        changed: true,
+        failed,
+    })
+}
+
+/// Writes beside and renames, so dnsmasq never reads half a file.
+fn replace(file: &Path, text: &str) -> std::io::Result<()> {
     let temp = file.with_extension("new");
-    std::fs::write(&temp, text)
-        .and_then(|()| std::fs::rename(&temp, file))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-    Ok((count, true, failed))
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, file)
 }
 
 #[cfg(test)]
@@ -124,6 +176,32 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             ["ads.example.com", "plain.example.org"]
         );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_fetched_keeps_its_names() {
+        let dir = std::env::temp_dir().join(format!("beacon-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, kept) = (dir.join("blocklist.conf"), dir.join("lists"));
+        let mut config = Config::default();
+        config.dns.block_ads = false;
+        config.dns.block_adult = false;
+        config.dns.lists = vec!["https://a.example/l".into(), "https://b.example/l".into()];
+        let up = |url: &str| Ok(format!("bad.{}\n", url.split('/').nth(2).unwrap()));
+        let down = |url: &str| Err(format!("{url}: down"));
+        let b_down = |url: &str| if url.contains("//b.") { down(url) } else { up(url) };
+
+        assert!(build_with(&config, &file, &kept, down).is_err());
+        assert_eq!(build_with(&config, &file, &kept, up).unwrap().count, 2);
+        let built = build_with(&config, &file, &kept, b_down).unwrap();
+        assert_eq!((built.count, built.changed, built.failed.len()), (2, false, 1));
+
+        // A list that is no longer asked for is not kept.
+        config.dns.lists.pop();
+        assert_eq!(build_with(&config, &file, &kept, up).unwrap().count, 1);
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

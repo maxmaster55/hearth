@@ -80,10 +80,19 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                     }
                 }
                 // A slow tab missed some messages. The draft is the one that
-                // must not be stale, so send it again.
+                // must not be stale, so send it again, and say where each job
+                // stands, since the end of one may be among them.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if !send_live(&mut socket, &shared, &headers, &stage::message(&shared)).await {
-                        return;
+                    let jobs = shared.jobs.snapshot().into_iter().map(|job| ServerMsg::Job {
+                        id: job.id,
+                        title: job.title,
+                        state: job.state,
+                        line: None,
+                    });
+                    for msg in jobs.chain([stage::message(&shared)]) {
+                        if !send_live(&mut socket, &shared, &headers, &msg).await {
+                            return;
+                        }
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return,

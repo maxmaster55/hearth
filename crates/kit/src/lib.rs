@@ -80,6 +80,31 @@ pub fn data_dir(app: &str) -> PathBuf {
     base.join(app)
 }
 
+/// Headers every answer gets, unless its handler set them. The page and its
+/// WebAssembly must come from one version: without `no-cache` a browser
+/// keeps the old files for a while after an update. A cached file is still
+/// not downloaded again, only asked about. The other two stop another
+/// server's page, such as an app's on this machine, from showing this one
+/// in a frame and catching its clicks.
+async fn page_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::header::{CACHE_CONTROL, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS};
+    let mut response = next.run(request).await;
+    for (name, value) in [
+        (CACHE_CONTROL, "no-cache"),
+        (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (X_FRAME_OPTIONS, "SAMEORIGIN"),
+    ] {
+        response
+            .headers_mut()
+            .entry(name)
+            .or_insert(axum::http::HeaderValue::from_static(value));
+    }
+    response
+}
+
 /// Serves `router` on `bind` until Ctrl+C.
 pub async fn serve(router: axum::Router, bind: SocketAddr) {
     let listener = match tokio::net::TcpListener::bind(bind).await {
@@ -87,6 +112,7 @@ pub async fn serve(router: axum::Router, bind: SocketAddr) {
         Err(e) => die(format!("cannot listen on {bind}: {e}")),
     };
     log!("open http://{bind}");
+    let router = router.layer(axum::middleware::from_fn(page_headers));
     let service = router.into_make_service_with_connect_info::<SocketAddr>();
     let served = axum::serve(listener, service)
         .with_graceful_shutdown(async {

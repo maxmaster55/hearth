@@ -1,7 +1,7 @@
 //! What the network is doing, read from the kernel and the programs Beacon
 //! runs. The parsers are pure; `Real::observe` in `system` feeds them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use hearth_proto::net::{Link, Medium};
 use serde_json::Value;
@@ -121,6 +121,51 @@ pub fn parse_leases(text: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The devices, one per hardware address, from who the kernel has heard
+/// (`neighbours`, on the home side), the leases and the Wi-Fi `stations`.
+/// A device that changed its address has an entry for each for a while: the
+/// leased one counts, or else always the same one, since the address says
+/// which traffic is the device's.
+pub fn hosts(
+    neighbours: &[Neighbour],
+    leases: &[(String, String, String)],
+    stations: &HashMap<String, Option<i32>>,
+    wifi: Medium,
+) -> Vec<Host> {
+    let mut hosts: BTreeMap<&str, Host> = BTreeMap::new();
+    for (mac, ip, name) in leases {
+        // The lease that was given last is last in the file.
+        hosts.insert(
+            mac,
+            Host {
+                mac: mac.clone(),
+                ip: ip.clone(),
+                hostname: name.clone(),
+                ..Host::default()
+            },
+        );
+    }
+    let mut present: Vec<&Neighbour> = neighbours.iter().filter(|n| n.present).collect();
+    present.sort_by_key(|n| n.ip.parse::<std::net::Ipv4Addr>().ok());
+    for n in &present {
+        let station = stations.get(&n.mac);
+        let host = hosts.entry(&n.mac).or_default();
+        let leased = present.iter().any(|o| o.mac == n.mac && o.ip == host.ip);
+        if !host.online && !leased {
+            host.ip.clone_from(&n.ip);
+        }
+        host.mac.clone_from(&n.mac);
+        host.online = true;
+        host.signal = station.copied().flatten();
+        host.medium = if station.is_some() {
+            wifi
+        } else {
+            Medium::Cable
+        };
+    }
+    hosts.into_values().collect()
+}
+
 /// `iw dev <card> station dump`: hardware address and signal in dBm.
 pub fn parse_stations(text: &str) -> Vec<(String, Option<i32>)> {
     let mut stations: Vec<(String, Option<i32>)> = Vec::new();
@@ -204,6 +249,36 @@ pub fn parse_ping(text: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_one_host_whatever_addresses_it_had() {
+        let near = |mac: &str, ip: &str| Neighbour {
+            mac: mac.into(),
+            ip: ip.into(),
+            dev: "br-lan".into(),
+            present: true,
+        };
+        let lease = |mac: &str, ip: &str| (mac.to_owned(), ip.to_owned(), "name".to_owned());
+        let seen = |neighbours: &[Neighbour], leases: &[(String, String, String)]| {
+            hosts(neighbours, leases, &HashMap::new(), Medium::Wifi5)
+                .into_iter()
+                .map(|h| (h.mac, h.ip, h.online))
+                .collect::<Vec<_>>()
+        };
+        let one = |mac: &str, ip: &str, online| vec![(mac.to_owned(), ip.to_owned(), online)];
+        // The leased address wins over one it had before, in either order.
+        let (old, new) = (near("a", "192.168.1.9"), near("a", "192.168.1.100"));
+        let leases = [lease("a", "192.168.1.100")];
+        assert_eq!(seen(&[old, new], &leases), one("a", "192.168.1.100", true));
+        // A lease the device does not use says nothing about its address.
+        let fixed = [near("a", "192.168.1.9")];
+        assert_eq!(seen(&fixed, &leases), one("a", "192.168.1.9", true));
+        // Without a lease it is always the same one.
+        let (x, y) = (near("a", "192.168.1.9"), near("a", "192.168.1.100"));
+        assert_eq!(seen(&[y, x], &[]), one("a", "192.168.1.9", true));
+        // Away: known from its lease only.
+        assert_eq!(seen(&[], &leases), one("a", "192.168.1.100", false));
+    }
 
     #[test]
     fn links_come_from_ip_addr() {

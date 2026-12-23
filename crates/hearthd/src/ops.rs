@@ -100,6 +100,8 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::SetApp { id, running } => set_app(shared, &id, running).await,
         ClientMsg::Restart { id } => {
             let app = find(shared, &id)?;
+            // Not in the middle of a backup, a restore or an update.
+            let _busy = shared.jobs.claim(&id)?;
             shared
                 .docker_for(&app.id)
                 .restart(&container_ids(&app))
@@ -245,7 +247,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::SaveCompose { id, text } => save_compose(shared, id, text),
         ClientMsg::Remove { id, delete_data } => remove(shared, id, delete_data),
         ClientMsg::Backup { id } => {
-            backups::backup(shared, &id).map(|text| vec![ServerMsg::Notice { text }])
+            backups::backup(shared, &id, false).map(|text| vec![ServerMsg::Notice { text }])
         }
         ClientMsg::Backups { id } => backups::page(shared, &id),
         ClientMsg::SetBackupSchedule { id, every } => backups::set_schedule(shared, &id, every),
@@ -520,6 +522,9 @@ async fn set_app(shared: &Arc<Shared>, id: &str, running: bool) -> Reply {
         )?;
         return Ok(Vec::new());
     }
+    // Starting an app in the middle of its backup or restore would have it
+    // write files while they are copied.
+    let busy = shared.jobs.claim(id)?;
     let docker = shared.docker_for(id);
     let done = if running {
         docker.start(&ids).await
@@ -533,15 +538,23 @@ async fn set_app(shared: &Arc<Shared>, id: &str, running: bool) -> Reply {
             app.name
         )
     })?;
+    drop(busy);
     refreshed(shared).await
 }
 
 /// Pulls newer images for a Compose app and recreates what changed. An app
 /// whose store has a new file takes that file first.
 fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
-    let file = apps::compose_path(&app.id, &shared.containers.read().unwrap(), &shared.config.stacks).ok_or_else(|| {
-        format!("{} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.", app.name)
-    })?;
+    let files = {
+        let containers = shared.containers.read().unwrap();
+        let stacks = &shared.config.stacks;
+        if apps::compose_path(&app.id, &containers, stacks).is_none() {
+            return Err(format!("{} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.", app.name));
+        }
+        apps::compose_files(&app.id, &containers, stacks)
+            .map_err(|e| format!("{} was not updated: {e}.", app.name))?
+    };
+    let file = files[0].clone();
     let (taken, folders) = if shared.store_updates.read().unwrap().contains(&app.id) {
         // Held while the file changes, so no other job runs on the app.
         let _busy = shared.jobs.claim(&app.id)?;
@@ -550,12 +563,12 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
     } else {
         (None, Vec::new())
     };
-    let steps = vec![
-        shared.compose(&app.id, &file, &["pull"]),
-        shared.compose_up(&app.id, &file),
-    ];
+    let side = shared.side_for(&app.id);
+    let steps = [vec!["pull"], vec!["up", "--detach", "--remove-orphans"]]
+        .iter()
+        .map(|args| shared.compose_files(side, &app.id, &files, args))
+        .collect();
     let (name, id) = (app.name.clone(), app.id.clone());
-    let images: Vec<String> = app.containers.iter().map(|c| c.image.clone()).collect();
     spawn_job_with_folders(
         shared,
         &app.id,
@@ -569,10 +582,7 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
                 shared.emit(Some(&name), format!("Updating {name} failed"));
                 return;
             }
-            let mut updatable = shared.updatable.write().unwrap();
-            for image in &images {
-                updatable.remove(image);
-            }
+            forget_updates(shared, &id);
             let how = match taken {
                 Some(installed) => {
                     shared.db.set_installed_file(&id, Some(&installed));
@@ -584,6 +594,21 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
             shared.emit(Some(&name), format!("{name} updated{how}"));
         },
     )
+}
+
+/// Unmarks the images an app ran before its update, but not one that
+/// another app still runs: that app has not been updated.
+fn forget_updates(shared: &Shared, id: &str) {
+    let containers = shared.containers.read().unwrap();
+    let (own, others): (Vec<_>, Vec<_>) =
+        containers.iter().partition(|c| apps::app_id(c) == id);
+    let mut updatable = shared.updatable.write().unwrap();
+    for container in own {
+        let key = container.update_key();
+        if !others.iter().any(|c| c.update_key() == key) {
+            updatable.remove(key);
+        }
+    }
 }
 
 /// Writes the store's newer compose file over a managed app's, the way an
@@ -706,29 +731,41 @@ pub async fn check_updates(shared: &Arc<Shared>) {
     }
     // Each image is read from the engine that runs it: Kiri and Docker
     // Engine keep separate image stores.
-    let mut images: Vec<(Side, String)> = shared
+    let mut images: Vec<(Side, String, String)> = shared
         .containers
         .read()
         .unwrap()
         .iter()
-        .map(|c| (c.side, c.image.clone()))
+        .map(|c| (c.side, c.image.clone(), c.update_key().to_owned()))
         .collect();
     images.sort();
     images.dedup();
+    let known = shared.updatable.read().unwrap().clone();
     let mut found = std::collections::HashSet::new();
-    for (side, image) in images {
-        let local = shared.engines.get(side).local_digests(&image).await;
+    // Each registry is asked once per image, however many apps run it.
+    let mut served = std::collections::HashMap::new();
+    for (side, image, key) in &images {
+        let docker = shared.engines.get(*side);
+        // By the image the container runs. Not every engine still knows one
+        // whose name has moved on; then by the name.
+        let mut local = docker.local_digests(key).await;
+        if local.is_empty() && key != image {
+            local = docker.local_digests(image).await;
+        }
         // No registry digest means it was built here; there is nothing to compare.
         if local.is_empty() {
             continue;
         }
-        match shared.docker().remote_digest(&image).await {
-            Ok(remote) if !local.contains(&remote) => {
-                found.insert(image);
+        if !served.contains_key(image) {
+            served.insert(image.clone(), shared.docker().remote_digest(image).await);
+        }
+        match &served[image] {
+            Ok(remote) if !local.contains(remote) => {
+                found.insert(key.clone());
             }
             Ok(_) => {}
             // Without the plugin no image can be checked: say so once.
-            Err(e) if docker::missing_buildx(&e) => {
+            Err(e) if docker::missing_buildx(e) => {
                 use std::sync::atomic::Ordering;
                 if !shared.buildx_reported.swap(true, Ordering::Relaxed) {
                     shared.emit(
@@ -736,9 +773,16 @@ pub async fn check_updates(shared: &Arc<Shared>) {
                         "Hearth cannot check images for updates: the docker CLI has no buildx plugin. Install docker-buildx (Kiri's full package includes it).",
                     );
                 }
+                found.extend(known.iter().cloned());
                 break;
             }
-            Err(_) => {}
+            // A registry that did not answer, or limits how often it is
+            // asked, says nothing new: what was known still holds.
+            Err(_) => {
+                if known.contains(key) {
+                    found.insert(key.clone());
+                }
+            }
         }
     }
     let news = {
@@ -861,6 +905,9 @@ fn custom(shared: &Shared, name: &str, text: &str) -> Result<(String, String), S
 fn install_file(shared: &Arc<Shared>, id: String, compose: String, store: Option<String>) -> Reply {
     let dir = shared.config.stacks.join(&id);
     store::check_compose(&compose)?;
+    // Held while the file is written, so a job on the app never sees it
+    // change, and a refusal leaves nothing behind.
+    let busy = shared.jobs.claim(&id)?;
     // The file as confirmed decides the engine, not the catalog's copy.
     let state = shared.engines.state();
     let placement = state.place(&compose)?;
@@ -897,6 +944,7 @@ fn install_file(shared: &Arc<Shared>, id: String, compose: String, store: Option
     if let Some(note) = &placement.note {
         shared.emit(Some(&name), note.clone());
     }
+    drop(busy);
     spawn_job_with_folders(
         shared,
         &id,
@@ -926,7 +974,10 @@ fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     // An app stays on the engine it was installed on; it is never moved, so
     // it can never be running on both.
     fits_engine(shared, &id, &text)?;
+    // Refused before the file changes, not after, while a job runs.
+    let busy = shared.jobs.claim(&id)?;
     write_compose(&file, &text)?;
+    drop(busy);
     let name = find(shared, &id)
         .map(|a| a.name)
         .unwrap_or_else(|_| apps::display_name(&id));
@@ -966,9 +1017,14 @@ fn fits_engine(shared: &Shared, id: &str, text: &str) -> Result<(), String> {
 }
 
 /// Writes beside the file and renames, so a crash never leaves half of it.
+/// The file keeps its mode: one closed to others can hold passwords.
 fn write_compose(file: &Path, text: &str) -> Result<(), String> {
     let temp = file.with_extension("tmp");
     std::fs::write(&temp, text)
+        .and_then(|()| match std::fs::metadata(file) {
+            Ok(old) => std::fs::set_permissions(&temp, old.permissions()),
+            Err(_) => Ok(()),
+        })
         .and_then(|()| std::fs::rename(&temp, file))
         .map_err(|e| format!("Cannot write {}: {e}", file.display()))
 }

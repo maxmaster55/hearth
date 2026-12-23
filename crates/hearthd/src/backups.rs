@@ -3,8 +3,14 @@
 //!
 //! An archive is `<backups>/<id>-<YYYYMMDD-HHMMSS>.tar.gz` holding the
 //! folder `<id>/` from the stacks folder, written while the app is stopped
-//! so its files are consistent.
+//! so its files are consistent. An app that keeps data in its own folder
+//! under the data root (`/DATA/AppData/<id>`, as CasaOS store apps do) has
+//! that folder in a second archive beside it, `<id>-<stamp>.data.tar.gz`,
+//! also holding `<id>/`. The second is finished first, so an archive that
+//! is listed is always whole. Docker volumes and folders elsewhere are not
+//! in either; the event says which.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +21,8 @@ use tokio::process::Command;
 
 use crate::db::Store;
 use crate::docker::Docker;
-use crate::ops::{container_ids, find, managed_file, spawn_work};
-use crate::{apps, asroot, now, Shared};
+use crate::ops::{find, managed_file, spawn_work};
+use crate::{apps, asroot, now, preflight, Shared};
 
 type Reply = Result<Vec<ServerMsg>, String>;
 
@@ -80,6 +86,23 @@ fn is_archive_of(id: &str, file: &str) -> bool {
         })
 }
 
+/// Where the data archive that goes with `archive` is.
+fn data_archive(archive: &Path) -> PathBuf {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    let stem = name.strip_suffix(".tar.gz").unwrap_or(&name);
+    archive.with_file_name(format!("{stem}.data.tar.gz"))
+}
+
+/// The archive a file in the backups folder belongs to: itself, its data
+/// archive, or one that was cut short while it was written.
+fn archive_name(file: &str) -> String {
+    let whole = file.strip_suffix(".partial").unwrap_or(file);
+    match whole.strip_suffix(".data.tar.gz") {
+        Some(stem) => format!("{stem}.tar.gz"),
+        None => whole.to_owned(),
+    }
+}
+
 /// `id`'s archives in `dir`, newest first.
 fn archives(dir: &Path, id: &str) -> Vec<BackupFile> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -96,7 +119,8 @@ fn archives(dir: &Path, id: &str) -> Vec<BackupFile> {
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs()),
-                size: meta.len(),
+                size: meta.len()
+                    + std::fs::metadata(data_archive(&dir.join(&file))).map_or(0, |m| m.len()),
                 file,
             })
         })
@@ -106,10 +130,131 @@ fn archives(dir: &Path, id: &str) -> Vec<BackupFile> {
     files
 }
 
+/// Deletes `id`'s archives beyond the newest [`KEEP`], and what an
+/// interrupted backup left. Only while no backup of `id` runs.
 fn prune(dir: &Path, id: &str) {
     for old in archives(dir, id).iter().skip(KEEP) {
         let _ = std::fs::remove_file(dir.join(&old.file));
     }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(file) = entry.file_name().into_string() else {
+            continue;
+        };
+        let archive = archive_name(&file);
+        let extra = file != archive && is_archive_of(id, &archive);
+        if extra && (file.ends_with(".partial") || !dir.join(&archive).exists()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Apps whose last scheduled backup failed, and why.
+pub type Failures = BTreeMap<String, String>;
+
+/// Where [`Failures`] are kept over a restart.
+const FAILURES_KEY: &str = "backup_failures";
+
+pub fn load_failures(db: &crate::db::Db) -> Failures {
+    db.get(FAILURES_KEY)
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Records how `id`'s last scheduled backup went; `None` clears it. The
+/// alert follows from it.
+fn note_failure(shared: &Arc<Shared>, id: &str, reason: Option<String>) {
+    {
+        let mut failures = shared.backup_failures.write().unwrap();
+        let changed = match &reason {
+            Some(reason) => failures.insert(id.to_owned(), reason.clone()) != Some(reason.clone()),
+            None => failures.remove(id).is_some(),
+        };
+        if !changed {
+            return;
+        }
+        let json = serde_json::to_string(&*failures).expect("a map of text serialises");
+        shared.db.set(FAILURES_KEY, &json);
+    }
+    shared.refresh_alerts();
+}
+
+/// The folder under the data root that is `id`'s own, when its compose file
+/// uses it and it is there.
+fn data_folder(shared: &Shared, id: &str) -> Option<PathBuf> {
+    let file = managed_file(shared, id).ok()?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    preflight::app_data(&text, id, &host_for(shared, id))
+        .filter(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
+}
+
+fn host_for(shared: &Shared, id: &str) -> preflight::Host {
+    preflight::Host {
+        stack: shared.config.stacks.join(id),
+        data_root: shared.config.data_root.clone(),
+        vars: shared.compose_vars(id),
+        kiri: false,
+        taken: Vec::new(),
+    }
+}
+
+/// Paths of the machine itself, which apps bind to look at it.
+const SYSTEM: [&str; 6] = ["/etc", "/dev", "/proc", "/sys", "/run", "/var/run"];
+
+/// What an app stores outside the folders a backup holds, in words: named
+/// Docker volumes, and folders elsewhere on the server. Empty when nothing.
+fn left_out(sources: impl Iterator<Item = String>, held: &[PathBuf]) -> String {
+    let mut names = BTreeSet::new();
+    let mut unnamed = 0;
+    for source in sources {
+        if source.is_empty() {
+            continue;
+        }
+        if !source.starts_with('/') {
+            // A volume nobody named has 64 hex digits for a name.
+            if source.len() == 64 && source.bytes().all(|b| b.is_ascii_hexdigit()) {
+                unnamed += 1;
+            } else {
+                names.insert(format!("the volume {source}"));
+            }
+            continue;
+        }
+        let path = Path::new(&source);
+        let inside = held.iter().any(|dir| path.starts_with(dir));
+        if !inside && !SYSTEM.iter().any(|dir| path.starts_with(dir)) {
+            names.insert(source);
+        }
+    }
+    let mut names: Vec<String> = names.into_iter().collect();
+    match unnamed {
+        0 => {}
+        1 => names.push("an unnamed volume".into()),
+        n => names.push(format!("{n} unnamed volumes")),
+    }
+    names.join(", ")
+}
+
+fn not_held(shared: &Shared, id: &str) -> String {
+    let mut held = vec![shared.config.stacks.join(id)];
+    held.extend(data_folder(shared, id));
+    for dir in held.clone() {
+        held.extend(dir.canonicalize());
+    }
+    let containers = shared.containers.read().unwrap();
+    let sources = containers
+        .iter()
+        .filter(|c| apps::app_id(c) == id)
+        .flat_map(|c| c.mounts.iter().map(|m| m.source.clone()));
+    left_out(sources, &held)
+}
+
+/// The containers of `app` that are up, to start again afterwards. One that
+/// had finished, such as a setup step, is not run a second time.
+fn up(app: &hearth_proto::App) -> Vec<String> {
+    app.containers
+        .iter()
+        .filter(|c| matches!(c.state.as_str(), "running" | "restarting" | "paused"))
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 fn every_for(shared: &Shared, id: &str) -> BackupEvery {
@@ -141,7 +286,7 @@ pub fn page(shared: &Shared, id: &str) -> Reply {
     Ok(vec![state(shared, id)])
 }
 
-pub fn set_schedule(shared: &Shared, id: &str, every: BackupEvery) -> Reply {
+pub fn set_schedule(shared: &Arc<Shared>, id: &str, every: BackupEvery) -> Reply {
     managed_file(shared, id)?;
     let name = find(shared, id).map_or_else(|_| apps::display_name(id), |a| a.name);
     if every == every_for(shared, id) {
@@ -152,6 +297,9 @@ pub fn set_schedule(shared: &Shared, id: &str, every: BackupEvery) -> Reply {
     // does not stop the app straight away.
     let stored = (every != BackupEvery::Off).then(|| every.name());
     shared.db.set_backup_schedule(id, stored, now());
+    if every == BackupEvery::Off {
+        note_failure(shared, id, None);
+    }
     let text = match every {
         BackupEvery::Off => format!("{name} is no longer backed up on its own"),
         BackupEvery::Daily => format!("{name} is backed up every day from now on"),
@@ -163,49 +311,65 @@ pub fn set_schedule(shared: &Shared, id: &str, every: BackupEvery) -> Reply {
 }
 
 /// Forgets a removed app's schedule. Its archives stay.
-pub fn forget(shared: &Shared, id: &str) {
+pub fn forget(shared: &Arc<Shared>, id: &str) {
     shared.db.set_backup_schedule(id, None, 0);
+    note_failure(shared, id, None);
 }
 
-/// Archives a managed app's folder (compose file and data) while it is
-/// stopped. Returns what to tell the person who asked.
-pub fn backup(shared: &Arc<Shared>, id: &str) -> Result<String, String> {
+/// Archives a managed app's folder (compose file and data), and its folder
+/// under the data root, while it is stopped. Returns what to tell the
+/// person who asked. With `scheduled` nobody is watching, so a failure
+/// becomes an alert.
+pub fn backup(shared: &Arc<Shared>, id: &str, scheduled: bool) -> Result<String, String> {
     managed_file(shared, id)?;
     let app = find(shared, id)?;
     let archive = shared
         .config
         .backups
         .join(format!("{id}-{}.tar.gz", stamp(now())));
-    let running = container_ids(&app)
-        .into_iter()
-        .filter(|_| app.running())
-        .collect::<Vec<_>>();
+    let running = up(&app);
+    let missing = not_held(shared, id);
     let (name, app_id) = (app.name.clone(), id.to_owned());
     let docker = shared.docker_for(id).clone();
     spawn_work(shared, id, move |shared| async move {
         let title = format!("Backing up {name}");
-        let ok = shared
-            .jobs
-            .run_future(title, take(&shared, &docker, &app_id, &archive, &running))
-            .await;
-        // Start it again whether or not the archive was written.
-        tokio::spawn(async move { docker.start(&running).await });
-        if ok {
-            prune(&shared.config.backups, &app_id);
-            shared.emit(
-                Some(&name),
-                format!("{name} backed up to {}", archive.display()),
-            );
+        let mut problem = None;
+        let work = async {
+            let taken = take(&shared, &docker, &app_id, &archive, &running).await;
+            // Start it again whether or not the archive was written.
+            let started = docker
+                .start(&running)
+                .await
+                .map_err(|e| format!("The app did not start again: {e}"));
+            let done = match (taken, started) {
+                (Err(taken), Err(started)) => Err(format!("{taken} {started}")),
+                (taken, started) => taken.and(started),
+            };
+            problem = done.clone().err();
+            done
+        };
+        shared.jobs.run_future(title, work).await;
+        prune(&shared.config.backups, &app_id);
+        let written = archive.is_file();
+        let text = if written && missing.is_empty() {
+            format!("{name} backed up to {}", archive.display())
+        } else if written {
+            format!("{name} backed up to {}. Not in the backup: {missing}", archive.display())
         } else {
-            let _ = std::fs::remove_file(&archive);
-            shared.emit(Some(&name), format!("Backing up {name} failed"));
+            format!("Backing up {name} failed")
+        };
+        shared.emit(Some(&name), text);
+        if problem.is_none() || scheduled {
+            note_failure(&shared, &app_id, problem);
         }
         broadcast(&shared, &app_id);
     })?;
-    Ok(format!(
-        "Backing up {}. It is stopped while its files are copied.",
-        app.name
-    ))
+    let mut said = format!("Backing up {}. It is stopped while its files are copied.", app.name);
+    let missing = not_held(shared, id);
+    if !missing.is_empty() {
+        said.push_str(&format!(" Not in the backup: {missing}."));
+    }
+    Ok(said)
 }
 
 /// The backup job: stop, then archive with the host's `tar`. Files it may
@@ -221,15 +385,50 @@ async fn take(
 ) -> Result<(), String> {
     // Files copied while an app writes them can be inconsistent.
     docker.stop(running).await?;
-    let mut tar = Command::new("tar");
-    tar.arg("--create").arg("--gzip").arg("--file").arg(archive);
-    tar.arg("--directory").arg(&shared.config.stacks).arg(id);
-    if run(tar).await.is_err() {
-        let _ = std::fs::remove_file(archive);
-        asroot::archive(docker, &shared.config.stacks, id, archive).await?;
+    let data = data_archive(archive);
+    if let Some(base) = data_folder(shared, id).as_deref().and_then(Path::parent) {
+        write_archive(docker, base, id, &data).await?;
     }
-    Ok(())
+    let done = write_archive(docker, &shared.config.stacks, id, archive).await;
+    if done.is_err() {
+        let _ = std::fs::remove_file(&data);
+    }
+    done
 }
+
+/// Archives `<base>/<id>`. It gets its name only once it is whole.
+async fn write_archive(
+    docker: &Docker,
+    base: &Path,
+    id: &str,
+    archive: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut partial = archive.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let mut tar = Command::new("tar");
+    tar.arg("--create").arg("--gzip").arg("--file").arg(&partial);
+    tar.arg("--directory").arg(base).arg(id);
+    let mut done = run(tar).await;
+    if done.is_err() {
+        let _ = std::fs::remove_file(&partial);
+        done = asroot::archive(docker, base, id, &partial).await;
+    }
+    let done = done.and_then(|()| {
+        // An app's files hold its passwords.
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| std::fs::rename(&partial, archive))
+            .map_err(|e| format!("Cannot write {}: {e}.", archive.display()))
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    done
+}
+
+/// Seconds a due backup may keep being refused before it is an alert.
+const OVERDUE: u64 = 3600;
 
 /// Takes the backups that are due. An app busy with another job is tried
 /// again on the next look.
@@ -244,14 +443,19 @@ pub fn take_due(shared: &Arc<Shared>) {
         }
         // A failure (busy, or its folder away during a restore) is tried
         // again on the next look; removing the app forgets its schedule.
-        if backup(shared, &id).is_ok() {
-            shared.db.set_backup_schedule(&id, Some(&every), at);
+        match backup(shared, &id, true) {
+            Ok(_) => shared.db.set_backup_schedule(&id, Some(&every), at),
+            Err(reason) if at >= last.saturating_add(period + OVERDUE) => {
+                note_failure(shared, &id, Some(reason));
+            }
+            Err(_) => {}
         }
     }
 }
 
-/// Puts `file`, one of `id`'s backups, in place of its folder, and starts
-/// the app from it. The folder it replaces is kept aside until that works.
+/// Puts `file`, one of `id`'s backups, in place of its folder, and of its
+/// folder under the data root when the backup has that, and starts the app
+/// from it. What it replaces is kept aside until that works.
 pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
     managed_file(shared, id)?;
     if !is_archive_of(id, file) {
@@ -261,27 +465,36 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
     if !archive.is_file() {
         return Err("That backup is no longer there.".into());
     }
-    let aside = aside_of(shared, id);
-    if aside.exists() {
-        return Err(format!(
-            "{} is left from an earlier restore. Move it away, then restore again.",
-            aside.display()
-        ));
+    let mut parts = vec![(shared.config.stacks.clone(), archive.clone())];
+    let data = data_archive(&archive);
+    if data.is_file() {
+        parts.push((shared.config.data_root.join("AppData"), data));
+    }
+    for (base, _) in &parts {
+        let aside = aside_of(base, id);
+        if std::fs::symlink_metadata(&aside).is_ok() {
+            return Err(format!(
+                "{} is left from an earlier restore. Move it away, then restore again.",
+                aside.display()
+            ));
+        }
     }
     let app = find(shared, id)?;
-    let running = if app.running() {
-        container_ids(&app)
-    } else {
-        Vec::new()
-    };
+    let running = up(&app);
     let (app_id, name) = (id.to_owned(), app.name);
-    let notice =
+    let mut notice =
         format!("Restoring {name} from {file}. It is stopped while its folder is replaced, then started from the backup.");
+    if let (1, Some(kept)) = (parts.len(), data_folder(shared, id)) {
+        notice.push_str(&format!(
+            " This backup does not hold {}, so that folder stays as it is.",
+            kept.display()
+        ));
+    }
     spawn_work(shared, id, move |shared| async move {
         let title = format!("Restoring {name}");
         let ok = shared
             .jobs
-            .run_future(title, put_back(&shared, &app_id, &archive, &running))
+            .run_future(title, put_back(&shared, &app_id, &parts, &running))
             .await;
         shared.emit(
             Some(&name),
@@ -296,22 +509,20 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str) -> Reply {
     Ok(vec![ServerMsg::Notice { text: notice }])
 }
 
-fn aside_of(shared: &Shared, id: &str) -> PathBuf {
-    shared.config.stacks.join(format!("{id}.before-restore"))
+fn aside_of(base: &Path, id: &str) -> PathBuf {
+    base.join(format!("{id}.before-restore"))
 }
 
 /// Deletes the folder a restore replaced, as root where it must be. If
 /// even that fails, the folder is renamed out of the way, so the next
 /// restore is not refused, and the admin is told where it is.
-async fn set_aside(shared: &Shared, docker: &Docker, id: &str, aside: &Path) {
-    if let Err(e) = asroot::remove_all(docker, aside).await {
-        let kept = shared
-            .config
-            .stacks
-            .join(format!("{id}.before-restore-{}", stamp(now())));
-        let place = match std::fs::rename(aside, &kept) {
+async fn set_aside(shared: &Shared, docker: &Docker, id: &str, base: &Path) {
+    let aside = aside_of(base, id);
+    if let Err(e) = asroot::remove_all(docker, &aside).await {
+        let kept = base.join(format!("{id}.before-restore-{}", stamp(now())));
+        let place = match std::fs::rename(&aside, &kept) {
             Ok(()) => kept,
-            Err(_) => aside.to_owned(),
+            Err(_) => aside,
         };
         shared.emit(
             Some(&apps::display_name(id)),
@@ -337,55 +548,68 @@ async fn run(mut command: Command) -> Result<(), String> {
     Err(tail.into_iter().rev().collect::<Vec<_>>().join(" "))
 }
 
-/// The restore job: stop, swap the folder, start. Any failure leaves the
-/// old folder in place and the app as it was: running again if it was, and
-/// stopped if it was not.
+/// The restore job: stop, swap each folder in `parts` (where it is, and the
+/// archive that has it), start. Any failure puts every old folder back and
+/// leaves the app as it was: running again if it was, stopped if it was not.
 async fn put_back(
     shared: &Shared,
     id: &str,
-    archive: &Path,
+    parts: &[(PathBuf, PathBuf)],
     running: &[String],
 ) -> Result<(), String> {
     let docker = shared.docker_for(id).clone();
     docker.stop(running).await?;
-    let swapped = swap_in(shared, &docker, id, archive).await;
+    let mut swapped: Vec<&Path> = Vec::new();
+    let mut failure = None;
+    for (base, archive) in parts {
+        match swap_in(&docker, base, id, archive).await {
+            Ok(()) => swapped.push(base),
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
     let dir = shared.config.stacks.join(id);
-    let started = match &swapped {
-        Ok(()) => match apps::compose_file(&dir) {
+    let tried = failure.is_none();
+    if tried {
+        failure = match apps::compose_file(&dir) {
             Some(file) => run(shared.compose_up(id, &file))
                 .await
-                .map_err(|e| format!("The restored app did not start: {e}")),
-            None => Err("The backup has no compose file.".to_owned()),
-        },
-        Err(e) => Err(e.clone()),
-    };
-    let aside = aside_of(shared, id);
-    let Err(reason) = started else {
-        set_aside(shared, &docker, id, &aside).await;
+                .err()
+                .map(|e| format!("The restored app did not start: {e}")),
+            None => Some("The backup has no compose file.".to_owned()),
+        };
+    }
+    let Some(reason) = failure else {
+        for base in swapped {
+            set_aside(shared, &docker, id, base).await;
+        }
         return Ok(());
     };
-    if swapped.is_ok() {
-        // What the failed `up` did start is stopped before the old folder
-        // comes back.
+    if tried {
+        // What the failed `up` did start is stopped before the old folders
+        // come back.
         if let Some(file) = apps::compose_file(&dir) {
             let _ = run(shared.compose(id, &file, &["stop"])).await;
         }
-        // The restored folder goes; the archive still has it. The old one
-        // comes back within the same parent, which `hearth` may always do.
-        let back = match asroot::remove_all(&docker, &dir).await {
-            Ok(()) => std::fs::rename(&aside, &dir).map_err(|e| format!("{e}.")),
-            Err(e) => Err(e),
-        };
-        back.map_err(|e| {
-            format!(
-                "{reason} Its old folder could not be put back from {}: {e}",
-                aside.display()
-            )
-        })?;
-        if !running.is_empty() {
-            if let Some(file) = apps::compose_file(&dir) {
-                let _ = run(shared.compose_up(id, &file)).await;
-            }
+    }
+    let mut lost = Vec::new();
+    for base in swapped {
+        if let Err(e) = swap_out(&docker, base, id).await {
+            lost.push(format!(
+                "Its old folder could not be put back from {}: {e}",
+                aside_of(base, id).display()
+            ));
+        }
+    }
+    if !lost.is_empty() {
+        return Err(format!("{reason} {}", lost.join(" ")));
+    }
+    if tried && !running.is_empty() {
+        // The failed `up` replaced the containers.
+        if let Some(file) = apps::compose_file(&dir) {
+            let _ = run(shared.compose_up(id, &file)).await;
         }
     } else {
         let _ = docker.start(running).await;
@@ -393,13 +617,24 @@ async fn put_back(
     Err(reason)
 }
 
-/// Unpacks the archive beside the stacks, checks it holds only `<id>/`, and
-/// swaps it in for the app's folder, which is kept as `<id>.before-restore`.
+/// Undoes [`swap_in`]: the restored folder goes, since the archive still has
+/// it, and the old one, if there was one, comes back.
+async fn swap_out(docker: &Docker, base: &Path, id: &str) -> Result<(), String> {
+    let (dir, aside) = (base.join(id), aside_of(base, id));
+    asroot::remove_all(docker, &dir).await?;
+    if std::fs::symlink_metadata(&aside).is_err() {
+        return Ok(());
+    }
+    asroot::rename(docker, &aside, &dir).await
+}
+
+/// Unpacks the archive in `base`, checks it holds only `<id>/`, and swaps it
+/// in for the app's folder there, which is kept as `<id>.before-restore`.
 ///
 /// An archive with files of other users is unpacked as root, so they keep
 /// their owners and modes; one with only hearthd's own is unpacked plainly,
 /// as before. Which one is decided from the archive, before anything moves.
-async fn swap_in(shared: &Shared, docker: &Docker, id: &str, archive: &Path) -> Result<(), String> {
+async fn swap_in(docker: &Docker, base: &Path, id: &str, archive: &Path) -> Result<(), String> {
     let path = archive.to_str().ok_or("The backup's path is not text.")?;
     let listing = host::output("tar", &["--list", "--gzip", "--file", path]).await?;
     let inside =
@@ -420,14 +655,18 @@ async fn swap_in(shared: &Shared, docker: &Docker, id: &str, archive: &Path) -> 
     )
     .await?;
     let as_root = asroot::needs_root(&owners, asroot::own_ids());
-    let unpacked = shared.config.stacks.join(format!(".restore-{id}"));
+    let unpacked = base.join(format!(".restore-{id}"));
     // Left by a restore that was cut short.
     asroot::remove_all(docker, &unpacked).await?;
-    std::fs::create_dir(&unpacked)
-        .map_err(|e| format!("Cannot make {}: {e}", unpacked.display()))?;
+    match std::fs::create_dir_all(&unpacked) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            asroot::make_folder(docker, &unpacked, asroot::own_ids()).await?;
+        }
+        made => made.map_err(|e| format!("Cannot make {}: {e}", unpacked.display()))?,
+    }
     let into = unpacked
         .to_str()
-        .ok_or("The stacks folder's path is not text.")?;
+        .ok_or("The app's folder has a path that is not text.")?;
     let unpack = if as_root {
         asroot::extract(docker, archive, &unpacked).await
     } else {
@@ -438,30 +677,61 @@ async fn swap_in(shared: &Shared, docker: &Docker, id: &str, archive: &Path) -> 
         .await
         .map(drop)
     };
-    let (dir, aside) = (shared.config.stacks.join(id), aside_of(shared, id));
+    let (dir, aside) = (base.join(id), aside_of(base, id));
+    let had = std::fs::symlink_metadata(&dir).is_ok();
     let swapped = match unpack {
         // The one entry named `<id>` must be a real folder, not a link.
         Ok(()) if !std::fs::symlink_metadata(unpacked.join(id)).is_ok_and(|m| m.is_dir()) => {
             Err("The backup's folder is not a folder, so it was not restored.".to_owned())
         }
-        Ok(()) => match std::fs::rename(&dir, &aside) {
-            Err(e) => Err(format!("Cannot move the app's folder aside: {e}")),
-            Ok(()) => asroot::rename(docker, &unpacked.join(id), &dir)
-                .await
-                .map_err(|e| {
-                    let _ = std::fs::rename(&aside, &dir);
-                    format!("Cannot put the restored folder in place. {e}")
-                }),
-        },
+        Ok(()) => swap(docker, &unpacked.join(id), &dir, had.then_some(&aside)).await,
         Err(e) => Err(e),
     };
     let _ = asroot::remove_all(docker, &unpacked).await;
     swapped
 }
 
+/// Moves `dir` to `aside`, when it is there, and `from` to `dir`.
+async fn swap(docker: &Docker, from: &Path, dir: &Path, aside: Option<&PathBuf>) -> Result<(), String> {
+    if let Some(aside) = aside {
+        asroot::rename(docker, dir, aside)
+            .await
+            .map_err(|e| format!("The app's folder could not be moved aside. {e}"))?;
+    }
+    let Err(e) = asroot::rename(docker, from, dir).await else {
+        return Ok(());
+    };
+    let mut said = format!("Cannot put the restored folder in place. {e}");
+    if let Some(aside) = aside {
+        if let Err(e) = asroot::rename(docker, aside, dir).await {
+            said.push_str(&format!(" The app's own folder is at {}. {e}", aside.display()));
+        }
+    }
+    Err(said)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_backup_leaves_out_is_named() {
+        let held = [PathBuf::from("/stacks/app"), PathBuf::from("/DATA/AppData/app")];
+        let left = |sources: &[&str]| left_out(sources.iter().map(|s| s.to_string()), &held);
+        assert_eq!(
+            left(&[
+                "/stacks/app/data",
+                "/DATA/AppData/app/config",
+                "/var/run/docker.sock",
+                "/etc/localtime"
+            ]),
+            ""
+        );
+        assert_eq!(
+            left(&["db", "/DATA/Media", "/DATA/AppData/app-two", "db", &"0a".repeat(32)]),
+            "/DATA/AppData/app-two, /DATA/Media, the volume db, an unnamed volume"
+        );
+    }
 
     #[test]
     fn timestamps_for_file_names() {
@@ -502,6 +772,24 @@ mod tests {
         assert_eq!(kept[0], "app-20260109-000000.tar.gz");
         assert_eq!(kept[KEEP - 1], "app-20260103-000000.tar.gz");
         assert!(dir.join("app-two-20200101-000000.tar.gz").exists());
+
+        // A data archive lives as long as its archive, and counts in its size.
+        for (file, text) in [
+            ("app-20260109-000000.data.tar.gz", "12345"),
+            ("app-20250101-000000.data.tar.gz", ""),
+            ("app-20260110-000000.data.tar.gz.partial", ""),
+            ("app-20260110-000000.tar.gz.partial", ""),
+            ("app-two-20260110-000000.tar.gz.partial", ""),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        prune(&dir, "app");
+        assert_eq!(archives(&dir, "app").len(), KEEP);
+        assert_eq!(archives(&dir, "app")[0].size, 5);
+        assert!(!dir.join("app-20250101-000000.data.tar.gz").exists());
+        assert!(!dir.join("app-20260110-000000.data.tar.gz.partial").exists());
+        assert!(!dir.join("app-20260110-000000.tar.gz.partial").exists());
+        assert!(dir.join("app-two-20260110-000000.tar.gz.partial").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

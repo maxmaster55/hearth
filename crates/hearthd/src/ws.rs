@@ -1,6 +1,7 @@
 //! One WebSocket per browser tab: snapshots and shared messages go out,
 //! commands come in, and a tab may follow one app's details and logs.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -17,6 +18,8 @@ use crate::{apps, jobs, ops, Shared, EVENT_BACKLOG};
 const LOG_TAIL: usize = 200;
 /// Most log lines put in one message, so a chatty app cannot stall the socket.
 const LOG_BATCH: usize = 200;
+/// Commands one tab may have waiting for the one that runs.
+const COMMANDS_WAITING: usize = 64;
 
 pub async fn upgrade(
     ws: WebSocketUpgrade,
@@ -48,7 +51,10 @@ struct Watch {
     id: String,
     detail: AppDetail,
     lines: mpsc::Receiver<String>,
-    _readers: JoinSet<()>,
+    /// Kept so `lines` stays open while no container prints anything.
+    tx: mpsc::Sender<String>,
+    /// Per container id: when the container had started, and its reader.
+    readers: HashMap<String, (String, JoinSet<()>)>,
 }
 
 impl Watch {
@@ -59,13 +65,34 @@ impl Watch {
             &shared.config.stacks,
         );
         let (tx, lines) = mpsc::channel(256);
-        let mut readers = JoinSet::new();
+        let mut watch = Watch {
+            id,
+            detail: AppDetail::default(),
+            lines,
+            tx,
+            readers: HashMap::new(),
+        };
+        watch.follow(shared, detail);
+        watch
+    }
+
+    /// Takes the app's new details, and reads the logs of containers that
+    /// are new. `docker logs` ends when its container stops, so one that
+    /// started again is read again, from that start on.
+    fn follow(&mut self, shared: &Shared, detail: AppDetail) {
+        self.readers
+            .retain(|id, _| detail.containers.iter().any(|c| c.id == *id));
         let several = detail.containers.len() > 1;
         for container in &detail.containers {
+            let since = match self.readers.get(&container.id) {
+                Some((started, _)) if *started == container.started_at => continue,
+                Some(_) => Some(container.started_at.as_str()),
+                None => None,
+            };
             // Logs and the terminal are covered because the app list stays empty while the engine is down or too old.
             let Ok(mut child) = shared
                 .docker_for_container(&container.id)
-                .follow_logs(&container.id, LOG_TAIL)
+                .follow_logs(&container.id, LOG_TAIL, since)
             else {
                 continue;
             };
@@ -73,8 +100,9 @@ impl Watch {
             let (inner, mut prefixed) = mpsc::channel::<String>(64);
             jobs::forward(child.stdout.take(), inner.clone());
             jobs::forward(child.stderr.take(), inner);
-            let (tx, name) = (tx.clone(), container.name.clone());
-            readers.spawn(async move {
+            let (tx, name) = (self.tx.clone(), container.name.clone());
+            let mut reader = JoinSet::new();
+            reader.spawn(async move {
                 // Owning the child here ties its life to this task.
                 let _child = child;
                 while let Some(line) = prefixed.recv().await {
@@ -88,21 +116,12 @@ impl Watch {
                     }
                 }
             });
+            self.readers.insert(
+                container.id.clone(),
+                (container.started_at.clone(), reader),
+            );
         }
-        Watch {
-            id,
-            detail,
-            lines,
-            _readers: readers,
-        }
-    }
-
-    fn container_ids(&self) -> Vec<&str> {
-        self.detail
-            .containers
-            .iter()
-            .map(|c| c.id.as_str())
-            .collect()
+        self.detail = detail;
     }
 }
 
@@ -114,7 +133,7 @@ async fn next_lines(watch: &mut Option<Watch>) -> Vec<String> {
     let mut batch = Vec::new();
     match watch.lines.recv().await {
         Some(first) => batch.push(first),
-        // Every reader ended (the containers stopped); wait for a re-watch.
+        // Cannot happen while the watch holds a sender itself.
         None => return std::future::pending().await,
     }
     while batch.len() < LOG_BATCH {
@@ -124,6 +143,30 @@ async fn next_lines(watch: &mut Option<Watch>) -> Vec<String> {
         }
     }
     batch
+}
+
+/// Runs a tab's commands one after another, away from the socket: some wait
+/// on the engine for many seconds (stopping an app does), and the page must
+/// stay live meanwhile. A tab that closes has what it already sent done.
+fn run_commands(
+    shared: Arc<Shared>,
+    headers: HeaderMap,
+) -> (mpsc::Sender<ClientMsg>, mpsc::Receiver<Vec<ServerMsg>>) {
+    let (tx, mut commands) = mpsc::channel::<ClientMsg>(COMMANDS_WAITING);
+    let (reply, replies) = mpsc::channel(COMMANDS_WAITING);
+    tokio::spawn(async move {
+        while let Some(msg) = commands.recv().await {
+            // The session may have ended while this one waited its turn.
+            if !shared.auth.is_authed(&headers) {
+                return;
+            }
+            let answer = ops::handle(&shared, msg)
+                .await
+                .unwrap_or_else(|text| vec![ServerMsg::Error { text }]);
+            let _ = reply.send(answer).await;
+        }
+    });
+    (tx, replies)
 }
 
 async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) {
@@ -146,6 +189,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
         return;
     }
     let mut watch: Option<Watch> = None;
+    let (commands, mut replies) = run_commands(shared.clone(), headers.clone());
 
     loop {
         tokio::select! {
@@ -159,21 +203,12 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                 }
                 // Keep the followed app's page current, and re-attach the
                 // logs when its containers were replaced (after an update).
-                if let Some(current) = &watch {
+                if let Some(current) = &mut watch {
                     let detail = apps::detail(&current.id, &shared.containers.read().unwrap(), &shared.config.stacks);
                     if detail != current.detail {
-                        let ids: Vec<&str> = detail.containers.iter().map(|c| c.id.as_str()).collect();
-                        let fresh = if ids == current.container_ids() {
-                            None
-                        } else {
-                            Some(Watch::start(&shared, current.id.clone()))
-                        };
-                        if !send_live(&mut socket, &shared, &headers, &ServerMsg::AppDetail(detail.clone())).await {
+                        current.follow(&shared, detail.clone());
+                        if !send_live(&mut socket, &shared, &headers, &ServerMsg::AppDetail(detail)).await {
                             return;
-                        }
-                        match fresh {
-                            Some(fresh) => watch = Some(fresh),
-                            None => watch.as_mut().expect("checked above").detail = detail,
                         }
                     }
                 }
@@ -184,14 +219,34 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                         return;
                     }
                 }
-                // A slow tab missed some messages; the next snapshot is still right.
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                // A slow tab missed some messages. The next snapshot is still
+                // right, but a job whose end was missed would run forever on
+                // the page, so say where each one stands.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    for job in shared.jobs.snapshot() {
+                        let msg = ServerMsg::Job { id: job.id, title: job.title, state: job.state, line: None };
+                        if !send_live(&mut socket, &shared, &headers, &msg).await {
+                            return;
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             lines = next_lines(&mut watch) => {
                 let id = watch.as_ref().map(|w| w.id.clone()).unwrap_or_default();
                 if !send_live(&mut socket, &shared, &headers, &ServerMsg::Log { id, lines }).await {
                     return;
+                }
+            }
+            // The channel closes only when the session ended.
+            answer = replies.recv() => {
+                let Some(answer) = answer else {
+                    return;
+                };
+                for reply in &answer {
+                    if !send_live(&mut socket, &shared, &headers, reply).await {
+                        return;
+                    }
                 }
             }
             frame = socket.recv() => match frame {
@@ -205,7 +260,10 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                             watch = id.map(|id| Watch::start(&shared, id));
                             watch.iter().map(|w| ServerMsg::AppDetail(w.detail.clone())).collect()
                         }
-                        Ok(msg) => ops::handle(&shared, msg).await.unwrap_or_else(|text| vec![ServerMsg::Error { text }]),
+                        Ok(msg) => match commands.try_send(msg) {
+                            Ok(()) => Vec::new(),
+                            Err(_) => vec![ServerMsg::Error { text: "Too much is waiting already. Try again in a moment.".into() }],
+                        },
                         Err(e) => vec![ServerMsg::Error { text: format!("Unreadable command: {e}") }],
                     };
                     for reply in &replies {

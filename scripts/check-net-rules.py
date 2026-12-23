@@ -24,7 +24,7 @@ KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 SETTINGS = {
     "wan": {"iface": "enp1s0"},
     "lan": {"ifaces": ["enp2s0"]},
-    "dns": {"upstream": ["203.0.113.1"], "deny": ["ads.example"],
+    "dns": {"upstream": ["203.0.113.1"], "deny": ["ads.example"], "allow": ["fine.ads.example"],
             "records": [{"name": "nas.lan", "ip": "192.168.1.10"}]},
     "firewall": {
         "forwards": [{"id": 1, "name": "Jellyfin", "proto": "tcp", "port": 8096,
@@ -133,7 +133,7 @@ def main():
     open(os.path.join(run, "blocklist.conf"), "w").close()
 
     # The network: provider -- enp1s0 [router] br-lan -- pc, camera.
-    provider, pc, camera = Ns(), Ns(), Ns()
+    provider, pc, camera, guest = Ns(), Ns(), Ns(), Ns()
     sh("ip", "link", "add", "enp1s0", "type", "veth", "peer", "name", "w0")
     sh("ip", "link", "set", "w0", "netns", provider.pid)
     sh("ip", "addr", "add", "203.0.113.7/24", "dev", "enp1s0")
@@ -141,7 +141,7 @@ def main():
     sh("ip", "addr", "add", "192.168.1.1/24", "dev", "br-lan")
     sh("ip", "link", "add", "br-guest", "type", "bridge")
     sh("ip", "addr", "add", "192.168.9.1/24", "dev", "br-guest")
-    sh("ip", "link", "add", "wg0", "type", "dummy")
+    sh("ip", "link", "add", "wg0", "type", "bridge")
     sh("ip", "addr", "add", "10.8.0.1/24", "dev", "wg0")
     for name, ns, ip, mac in [("p", pc, "192.168.1.10", "02:00:00:00:00:10"), ("c", camera, "192.168.1.80", CAMERA_MAC)]:
         sh("ip", "link", "add", f"{name}0", "type", "veth", "peer", "name", f"{name}1")
@@ -151,6 +151,12 @@ def main():
                     ["ip", "addr", "add", f"{ip}/24", "dev", f"{name}1"], ["ip", "link", "set", f"{name}1", "up"],
                     ["ip", "route", "add", "default", "via", "192.168.1.1"]]:
             ns.run(*cmd)
+    sh("ip", "link", "add", "g0", "type", "veth", "peer", "name", "g1")
+    sh("ip", "link", "set", "g1", "netns", guest.pid)
+    sh("ip", "link", "set", "g0", "master", "br-guest", "up")
+    for cmd in [["ip", "addr", "add", "192.168.9.100/24", "dev", "g1"], ["ip", "link", "set", "g1", "up"],
+                ["ip", "route", "add", "default", "via", "192.168.9.1"]]:
+        guest.run(*cmd)
     for cmd in [["ip", "link", "set", "lo", "up"], ["ip", "addr", "add", "203.0.113.1/24", "dev", "w0"],
                 ["ip", "link", "set", "w0", "up"],
                 # A provider that knows the way to the home network: without
@@ -190,6 +196,17 @@ def main():
     check("a blocked device cannot reach the internet", connect(camera, "203.0.113.1", 9000) is None)
     check("a blocked device still reaches the home network", connect(camera, "192.168.1.10", 9000) == "192.168.1.80")
     check("the person's own rule is enforced", connect(pc, "203.0.113.1", 23) is None)
+
+    # Guests: the internet, and nothing of the house. A port Docker publishes
+    # is redirected like this one, before Beacon's rules see it.
+    check("a guest reaches the internet", connect(guest, "203.0.113.1", 9000) == "203.0.113.7")
+    check("a guest does not reach a home device", connect(guest, "192.168.1.10", 9000) is None)
+    published = os.path.join(work, "published.nft")
+    open(published, "w").write("table ip dockerlike {\n\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat;\n"
+                               "\t\ttcp dport 8080 dnat to 192.168.1.10:9000\n\t}\n}\n")
+    sh(NFT, "-f", published)
+    check("a port Docker publishes stays reachable from the internet", connect(provider, "203.0.113.7", 8080) == "203.0.113.1")
+    check("but not for guests", connect(guest, "192.168.9.1", 8080) is None)
 
     # Bedtime: the set Beacon fills by the clock.
     asleep = os.path.join(work, "asleep.nft")
@@ -236,6 +253,8 @@ def main():
         check("a local name resolves", dns("192.168.1.1", "nas.lan") == "192.168.1.10")
         answer = dns("192.168.1.1", "ads.example")
         check("a blocked name goes nowhere", answer == "0.0.0.0", answer)
+        answer = dns("192.168.1.1", "fine.ads.example")
+        check("a name allowed under a blocked one is asked for", answer != "0.0.0.0", answer)
         time.sleep(0.3)
         log = open(os.path.join(run, "dns.log")).read()
         check("lookups are logged in the form Beacon reads",
@@ -244,7 +263,7 @@ def main():
 
     for server in servers:
         server.kill()
-    for ns in (provider, pc, camera):
+    for ns in (provider, pc, camera, guest):
         ns.proc.kill()
     shutil.rmtree(work, ignore_errors=True)
     failed = results.count(False)

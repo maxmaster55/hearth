@@ -155,8 +155,9 @@ light or dark setting.
 - **Updates.** Compares each image with its registry without pulling, and
   offers a store's new compose file for an app installed from it (never
   over a file you edited).
-- **Backups.** An app's folder, compose file and data, by hand or every
-  day or week, and restored from the app page in one click.
+- **Backups.** An app's folder, compose file and data, and its folder in
+  `/DATA/AppData`, by hand or every day or week, and restored from the app
+  page in one click. A scheduled one that fails is an alert.
 - **Alerts.** A disk filling up, a failing drive, high temperature, an app
   that crashed. Shown on Home and, if you give an address, pushed through
   ntfy or a webhook.
@@ -277,10 +278,13 @@ elsewhere controls those folders.
 
 The user running `hearthd` needs to be allowed to run `docker`. Drive health
 needs `smartctl` and permission to read the drives. A backup is the app's
-whole folder, taken while it is stopped. The app page takes one by hand or
-every day or week (the newest 7 are kept), and restores one in a click: the
-app's folder is set aside, the backup's is put in its place and started, and
-if it does not start the old folder comes back. Files an app's containers
+whole folder, and its own folder under the data root (`/DATA/AppData/<id>`)
+when its file uses that, taken while it is stopped. Docker volumes and folders
+elsewhere, such as `/DATA/Media`, are not in it; Hearth names them when it
+takes one. The app page takes one by hand or
+every day or week (the newest 7 are kept), and restores one in a click: each
+folder in it is set aside, the backup's is put in its place, the app is
+started, and if it does not start the old folders come back. Files an app's containers
 wrote as another user (root, a database's own user) are backed up, restored
 with their owners, deleted with the app's data, or have folders created among
 them, as root in a throwaway `busybox:1.36` container on the app's engine.
@@ -374,7 +378,8 @@ it as a system service.
 On a machine with Docker, Docker sets the kernel's forwarding policy to
 drop. Beacon adds a chain to Docker's `DOCKER-USER` so home traffic still
 passes; its own table still decides what is allowed. Ports that Docker
-publishes stay reachable from the internet, as on any Docker host.
+publishes stay reachable from the internet, as on any Docker host, but not
+from the guest network.
 
 `beacond --render DIR` writes the files your settings turn into without
 applying anything; add `--config FILE` to render a settings export.
@@ -398,8 +403,9 @@ Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
 - Make sure nothing else manages the ports you give it. On a machine with
   NetworkManager, mark them unmanaged first.
 - Do the first apply with a screen and keyboard on the machine, or over a
-  port you are not handing to Beacon. The undo depends on systemd-networkd
-  taking the earlier settings back, and that is untested.
+  port you are not handing to Beacon. `check-net-apply.py` tests applying and
+  undoing with the real systemd-networkd (255), but between pretend ports,
+  not on real network cards or Wi-Fi.
 - If you reach the machine from the internet side (SSH, or this page), add
   a firewall rule that allows it before you apply: the internet side is
   closed by default.
@@ -443,6 +449,7 @@ python3 scripts/check-web.py          # Hearth's page in headless Firefox
 python3 scripts/check-net-server.py   # beacond end to end, in demo mode
 python3 scripts/check-net-web.py      # Beacon's page in headless Firefox
 python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
+sudo python3 scripts/check-net-apply.py  # beacond for real, in namespaces: apply, undo, restart
 sh scripts/check-install.sh           # the installer's unit and checks, changing nothing
 sudo python3 scripts/check-samba.py --yes  # shares and accounts on real Samba
 ```

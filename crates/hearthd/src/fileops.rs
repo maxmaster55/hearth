@@ -62,6 +62,9 @@ fn copy_tree(from: &Path, to: &Path, created: &mut bool) -> std::io::Result<()> 
             let entry = entry?;
             copy_tree(&entry.path(), &to.join(entry.file_name()), &mut false)?;
         }
+        if let Ok(folder) = std::fs::File::open(to) {
+            keep_time(&meta, &folder);
+        }
         Ok(())
     } else if meta.is_file() {
         let mut source = std::fs::File::open(from)?;
@@ -71,6 +74,7 @@ fn copy_tree(from: &Path, to: &Path, created: &mut bool) -> std::io::Result<()> 
             .open(to)?;
         *created = true;
         std::io::copy(&mut source, &mut target)?;
+        keep_time(&meta, &target);
         target.set_permissions(meta.permissions())
     } else {
         // A pipe or a device would block or never end.
@@ -78,6 +82,14 @@ fn copy_tree(from: &Path, to: &Path, created: &mut bool) -> std::io::Result<()> 
             "{} is not a regular file",
             from.display()
         )))
+    }
+}
+
+/// Gives a copy the time its original was changed, so photos moved to
+/// another disk still sort by date. Not every file system can.
+fn keep_time(from: &std::fs::Metadata, to: &std::fs::File) {
+    if let Ok(time) = from.modified() {
+        let _ = to.set_modified(time);
     }
 }
 
@@ -279,7 +291,16 @@ mod tests {
     #[test]
     fn a_folder_is_copied_whole_but_not_into_itself() {
         let dir = scratch("copy");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for path in ["a/one.txt", "a"] {
+            let file = std::fs::File::open(dir.0.join(path)).unwrap();
+            file.set_modified(old).unwrap();
+        }
         copy(&dir.0.join("a"), &dir.0.join("c")).unwrap();
+        for path in ["c/one.txt", "c"] {
+            let meta = std::fs::metadata(dir.0.join(path)).unwrap();
+            assert_eq!(meta.modified().unwrap(), old, "{path}");
+        }
         assert_eq!(
             std::fs::read_to_string(dir.0.join("c/b/two.txt")).unwrap(),
             "two!"

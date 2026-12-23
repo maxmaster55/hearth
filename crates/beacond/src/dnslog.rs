@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use chrono::{DateTime, Datelike, Local, NaiveDateTime};
 use hearth_proto::net::Lookup;
 
 /// Lookups kept for the page.
@@ -19,6 +20,15 @@ pub struct DnsLog {
     pub blocked: u64,
     recent: VecDeque<Lookup>,
     day: u32,
+    /// Whether the log was read before in this run.
+    begun: bool,
+}
+
+/// The local time dnsmasq wrote in front of a line. It leaves out the year.
+fn stamp(line: &str, now: DateTime<Local>) -> Option<DateTime<Local>> {
+    let text = format!("{} {}", now.year(), line.get(..15)?);
+    let time = NaiveDateTime::parse_from_str(&text, "%Y %b %e %H:%M:%S").ok()?;
+    time.and_local_timezone(Local).earliest()
 }
 
 /// What one log line says, after dnsmasq's timestamp and process name.
@@ -43,11 +53,9 @@ fn parse(line: &str) -> Line<'_> {
     let words: Vec<&str> = rest.split_whitespace().collect();
     match words[..] {
         [kind, name, "from", client] if kind.starts_with("query[") => Line::Query { name, client },
-        ["config", name, "is", answer]
-            if matches!(answer, "0.0.0.0" | "::" | "NXDOMAIN" | "NODATA") =>
-        {
-            Line::Blocked { name }
-        }
+        // Only these: NXDOMAIN and NODATA are what a local name that does
+        // not exist, or has no IPv6 address, gets.
+        ["config", name, "is", "0.0.0.0" | "::"] => Line::Blocked { name },
         _ => Line::Other,
     }
 }
@@ -116,7 +124,20 @@ impl DnsLog {
         // Stop at the last whole line; the rest arrives next time.
         let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         self.offset += whole as u64;
-        self.feed(&String::from_utf8_lossy(&bytes[..whole]), now, name_of);
+        let text = String::from_utf8_lossy(&bytes[..whole]);
+        if self.begun {
+            self.feed(&text, now, name_of);
+        } else {
+            // The log outlives a restart, and can reach back for days.
+            let today = Local::now();
+            for line in text.lines() {
+                let at = stamp(line, today);
+                if let Some(at) = at.filter(|at| at.date_naive() == today.date_naive()) {
+                    self.feed(line, at.timestamp() as u64, name_of);
+                }
+            }
+            self.begun = self.offset >= size || whole == 0;
+        }
         if size > MAX_LOG_BYTES && self.offset >= size {
             // dnsmasq appends, so emptying the file under it is safe.
             if std::fs::File::create(path).is_ok() {
@@ -162,6 +183,8 @@ Nov 15 09:26:03 dnsmasq[123]: config router.lan is 192.168.1.1
             parse("Nov 15 09:26:01 dnsmasq[1]: config a.b is 10.0.0.1"),
             Line::Other
         );
+        // A local name that does not exist was not blocked.
+        assert_eq!(parse("x dnsmasq[1]: config nas.lan is NXDOMAIN"), Line::Other);
         assert_eq!(parse("garbage"), Line::Other);
     }
 
@@ -191,11 +214,17 @@ Nov 15 09:26:03 dnsmasq[123]: config router.lan is 192.168.1.1
     #[test]
     fn the_file_is_read_incrementally() {
         let path = std::env::temp_dir().join(format!("beacon-dnslog-{}.log", std::process::id()));
-        let (first, second) = LOG.split_at(LOG.find("Nov 15 09:26:02").unwrap() + 20);
-        std::fs::write(&path, first).unwrap();
+        let today = Local::now().format("%b %e").to_string();
+        let new = LOG.replace("Nov 15", &today);
+        let cut = new.find("09:26:02").unwrap() + 13;
+        let old = "Jan  2 03:04:05 dnsmasq[9]: query[A] old.example from 192.168.1.42\n";
+        let old = if today == "Jan  2" { String::new() } else { old.repeat(3) };
+        let (first, second) = (old + &new[..cut], &new[cut..]);
+        std::fs::write(&path, &first).unwrap();
         let mut log = DnsLog::default();
         log.read(&path, 1, &|ip| ip.into());
-        // The half-written line is left for later.
+        // The half-written line is left for later, and other days' lookups
+        // are not today's.
         assert_eq!(log.queries, 1);
         std::fs::write(&path, format!("{first}{second}")).unwrap();
         log.read(&path, 2, &|ip| ip.into());

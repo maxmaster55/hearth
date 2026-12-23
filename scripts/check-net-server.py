@@ -15,6 +15,7 @@ import argparse
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,17 @@ _spec.loader.exec_module(base)
 Socket, request, free_port, check, PASSWORD = base.Socket, base.request, base.free_port, base.check, base.PASSWORD
 
 TV = "a8:23:fe:91:0c:5e"
+
+
+def answers(port, timeout=20.0):
+    """Waits for beacond to listen; a busy machine takes a while to start it."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            return
+        except OSError:
+            time.sleep(0.05)
 
 
 def staged(ws, want=lambda s: True, timeout=10.0):
@@ -223,12 +235,12 @@ def main():
         log = open(os.path.join(tmp, "beacond.log"), "w")
         server = subprocess.Popen(command, stderr=log, env=env)
         try:
-            time.sleep(0.8)
+            answers(port)
             cookie = run(port)
             server.terminate()
             server.wait()
             server = subprocess.Popen(command, stderr=log, env=env)
-            time.sleep(0.8)
+            answers(port)
             after_restart(port, cookie)
         finally:
             server.terminate()

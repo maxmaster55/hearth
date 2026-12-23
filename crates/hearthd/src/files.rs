@@ -25,7 +25,7 @@ use hearth_kit::auth::{hash_token, new_token};
 use hearth_kit::now;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use crate::db::Store;
@@ -138,11 +138,17 @@ fn shown(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-/// A file name that is safe inside a quoted header.
-fn header_name(path: &Path) -> String {
+/// The name a download of `path` gets.
+fn name_of(path: &Path) -> String {
     path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "files".into())
+        .map_or_else(|| "files".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The header that has a browser save a download as `name`. The plain name
+/// can only be ASCII; one that is not follows in full (RFC 6266), and
+/// browsers prefer that one.
+fn disposition(name: &str) -> String {
+    let plain: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
@@ -151,7 +157,19 @@ fn header_name(path: &Path) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    let mut header = format!("attachment; filename=\"{plain}\"");
+    if plain != name {
+        header.push_str("; filename*=UTF-8''");
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                header.push(char::from(byte));
+            } else {
+                header.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    header
 }
 
 /// The content type for a picture the page shows, by its extension. SVG is
@@ -206,27 +224,42 @@ pub async fn list(
         Ok(dir) => dir,
         Err(message) => return fail(StatusCode::BAD_REQUEST, message),
     };
-    let Ok(read) = std::fs::read_dir(&dir) else {
+    let shown = shown(&root, &dir);
+    // Off the async threads: a slow disk or cloud drive may take its time.
+    let Ok(entries) = blocking(move || entries(&dir)).await else {
         return fail(
             StatusCode::BAD_REQUEST,
             "That is not a folder Hearth can read.",
         );
     };
-    let mut entries: Vec<Entry> = read
+    Json(json!({
+        "path": shown,
+        "root": root.display().to_string(),
+        "entries": entries,
+    }))
+    .into_response()
+}
+
+/// What is in `dir`, folders first.
+fn entries(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut entries: Vec<Entry> = std::fs::read_dir(dir)?
         .flatten()
         .filter_map(|entry| {
-            // Follow links, so a link to a folder opens as one.
-            let meta = std::fs::metadata(entry.path()).ok()?;
+            // Follow links, so a link to a folder opens as one. A link that
+            // leads nowhere is still there to see and delete.
+            let meta = std::fs::metadata(entry.path())
+                .or_else(|_| entry.metadata())
+                .ok()?;
             Some(Entry {
                 name: entry.file_name().into_string().ok()?,
                 dir: meta.is_dir(),
                 size: if meta.is_dir() { 0 } else { meta.len() },
+                // A time before 1970, or none, must not hide the file.
                 modified: meta
                     .modified()
-                    .ok()?
-                    .duration_since(UNIX_EPOCH)
-                    .ok()?
-                    .as_secs(),
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |time| time.as_secs()),
             })
         })
         .collect();
@@ -235,12 +268,7 @@ pub async fn list(
             .cmp(&a.dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    Json(json!({
-        "path": shown(&root, &dir),
-        "root": root.display().to_string(),
-        "entries": entries,
-    }))
-    .into_response()
+    Ok(entries)
 }
 
 pub async fn download(
@@ -275,7 +303,7 @@ async fn send_file(path: &Path) -> Response {
         );
     }
     let kind = image_type(path).unwrap_or("application/octet-stream");
-    download_response(file, meta.len(), kind, &header_name(path))
+    download_response(file, meta.len(), kind, &name_of(path))
 }
 
 fn download_response(file: tokio::fs::File, length: u64, kind: &str, name: &str) -> Response {
@@ -283,13 +311,12 @@ fn download_response(file: tokio::fs::File, length: u64, kind: &str, name: &str)
         [
             (CONTENT_TYPE, kind.to_owned()),
             (CONTENT_LENGTH, length.to_string()),
-            (
-                CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{name}\""),
-            ),
+            (CONTENT_DISPOSITION, disposition(name)),
             (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         ],
-        Body::from_stream(ReaderStream::new(file)),
+        // A file that grows meanwhile, such as a log, must not run past the
+        // length that was promised.
+        Body::from_stream(ReaderStream::new(file.take(length))),
     )
         .into_response()
 }
@@ -747,7 +774,7 @@ pub async fn archive(
     match resolved {
         Ok(resolved) => {
             let name = match resolved.as_slice() {
-                [one] if *one != root => format!("{}.zip", header_name(one)),
+                [one] if *one != root => format!("{}.zip", name_of(one)),
                 _ => "files.zip".to_owned(),
             };
             send_zip(resolved, &name).await
@@ -936,7 +963,7 @@ pub async fn open_share(
         // The size of a zip is only known once it is built.
         Method::HEAD if path.is_dir() => [(CONTENT_TYPE, "application/zip")].into_response(),
         Method::GET if path.is_dir() => {
-            let name = format!("{}.zip", header_name(&path));
+            let name = format!("{}.zip", name_of(&path));
             send_zip(vec![path], &name).await
         }
         Method::GET | Method::HEAD => send_file(&path).await,
@@ -974,6 +1001,29 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["fits"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_download_keeps_a_name_that_is_not_ascii() {
+        assert_eq!(disposition("a b.txt"), "attachment; filename=\"a b.txt\"");
+        assert_eq!(
+            disposition("Größe\".txt"),
+            "attachment; filename=\"Gr__e_.txt\"; filename*=UTF-8''Gr%C3%B6%C3%9Fe%22.txt"
+        );
+    }
+
+    #[test]
+    fn old_files_and_broken_links_are_listed() {
+        let dir = std::env::temp_dir().join(format!("hearth-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::fs::File::create(dir.join("old")).unwrap();
+        old.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(5))
+            .unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("broken")).unwrap();
+        let names: Vec<_> = entries(&dir).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["broken", "old"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

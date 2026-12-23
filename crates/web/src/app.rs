@@ -478,7 +478,7 @@ pub(crate) fn wire() {
             return;
         };
         let body = format!(
-            "<p>{} is stopped, its folder (compose file and data) is replaced by the backup from {}, and it is started from that. Changes since then are lost. If it does not start, its folder is put back as it was.</p>",
+            "<p>{} is stopped, its folder (compose file and data), and its AppData folder if the backup has that, is replaced by the backup from {}, and it is started from that. Changes since then are lost. If it does not start, everything is put back as it was.</p>",
             dom::esc(&name),
             dom::esc(&when),
         );
