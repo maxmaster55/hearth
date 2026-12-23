@@ -354,6 +354,17 @@
       <p id="hearth-release-text"></p>
       <div class="actions"><button class="more" id="check-hearth" type="button">Look for a new Hearth</button><button class="primary small" id="update-hearth" type="button" hidden>Update Hearth</button></div>
     </section>
+    <section class="panel" data-enter aria-label="Second copy of backups">
+      <h2 class="with-icon"><span class="icon" data-icon="archive" aria-hidden="true"></span>Second copy of backups</h2>
+      <p id="copies-text" role="status"></p>
+      <div class="form"><label class="field">Copy to<select id="copies-to"><option value="">Nowhere</option></select></label></div>
+      <p>Copies are not encrypted and hold your apps' data and passwords, so choose a place only you can open.</p>
+      <div id="copies-lost" hidden>
+        <h3>Not on this server</h3>
+        <p>These apps have a copy there and are not installed here.</p>
+        <div class="sources" id="copies-apps"></div>
+      </div>
+    </section>
     <section class="panel" data-enter>
       <div class="panel-head"><h2 class="with-icon"><span class="icon" data-icon="users" aria-hidden="true"></span>People</h2><button class="more" id="account-add" type="button">Add a person</button></div>
       <p id="accounts-text"></p>

@@ -2039,6 +2039,176 @@ def cloud(hearthd):
                 print(open(os.path.join(tmp, "hearthd.log")).read()[-3000:])
 
 
+def backup_copies(hearthd):
+    """Second copies of backups, to a mounted folder (/dev/shm, a real mount
+    of its own) and to a cloud drive (a shim rclone over a folder): the
+    newest backup is copied, a failure is an alert until it works, and an app
+    comes back from a copy alone."""
+    import sqlite3
+    mount = "/dev/shm"
+    if not os.path.ismount(mount) or os.path.exists(os.path.join(mount, "hearth-backups")):
+        print("skip  second copies: /dev/shm is not a mount to use here")
+        return
+    top = os.path.join(mount, "hearth-backups")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        shims, remote = os.path.join(tmp, "bin"), os.path.join(tmp, "remote")
+        os.makedirs(shims)
+        os.makedirs(remote)
+        with open(os.path.join(shims, "rclone"), "w") as f:
+            f.write(f"""#!{sys.executable}
+import json, os, shutil, sys
+config, verb, args = sys.argv[2], sys.argv[3], sys.argv[4:]
+if sys.argv[1] != "--config" or "[photos]" not in open(config).read():
+    sys.exit("no such remote")
+if os.path.exists({remote!r} + "/down"):
+    sys.exit("2026/01/01 ERROR : the drive is full")
+real = lambda p: os.path.join({remote!r}, p[len("photos:"):]) if p.startswith("photos:") else p
+if verb == "lsjson":
+    root = real(args[-1])
+    if not os.path.isdir(root):
+        print("directory not found", file=sys.stderr)
+        sys.exit(3)
+    print(json.dumps([dict(Path=os.path.relpath(os.path.join(d, n), root), Name=n, Size=os.path.getsize(os.path.join(d, n)), IsDir=False)
+                      for d, _, names in os.walk(root) for n in names]))
+elif verb == "copyto":
+    os.makedirs(os.path.dirname(real(args[1])), exist_ok=True)
+    shutil.copyfile(real(args[0]), real(args[1]))
+elif verb == "deletefile":
+    os.unlink(real(args[0]))
+else:
+    sys.exit("unknown " + verb)
+""")
+        os.chmod(os.path.join(shims, "rclone"), 0o755)
+        env = dict(os.environ, HEARTH_COPY_MOUNT=mount, HEARTH_COPY_CHECK_SECS="1", PATH=shims + os.pathsep + os.environ["PATH"])
+        try:
+            with demo_hearthd(hearthd, tmp, env, "Docker API", catalog=True) as (port, data, _):
+                _, ws = login(port)
+                backups = os.path.join(data, "backups")
+                stack = os.path.join(data, "demo", "stacks", "uptimekuma")
+                compose = os.path.join(stack, "compose.yaml")
+                ws.send({"type": "get_compose", "id": "uptimekuma", "store": True})
+                original = ws.of("compose")["text"]
+                ws.send({"type": "install", "id": "uptimekuma", "compose": original})
+                ws.job("Installing Uptime Kuma")
+                db = sqlite3.connect(os.path.join(data, "hearth.db"))
+                db.execute("INSERT INTO cloud_drives (name, provider) VALUES ('photos', 'drive')")
+                db.commit()
+                db.close()
+                os.makedirs(os.path.join(data, "rclone"))
+                with open(os.path.join(data, "rclone", "photos.conf"), "w") as f:
+                    f.write("[photos]\ntype = drive\n")
+
+                def copies(want=lambda m: True):
+                    return ws.wait(lambda m: m["type"] == "backup_copies" and want(m))
+
+                def listed(want):
+                    ws.pending = [m for m in ws.pending if m["type"] != "backups"]
+                    ws.send({"type": "backups", "id": "uptimekuma"})
+                    return ws.wait(lambda m: m["type"] == "backups" and want(m["files"]))
+
+                def alert(want):
+                    return ws.wait(lambda m: m["type"] == "snapshot" and any(a["key"] == "backup-copy" for a in m["alerts"]) == want)
+
+                ws.send({"type": "backup_copies"})
+                first = copies()
+                keys = [p["key"] for p in first["places"]] if first else []
+                check("the places for a second copy are the other mounts and the cloud drives",
+                      first and first["to"] == "" and "folder:" + mount in keys and "cloud:photos" in keys, first)
+                for bad in ("folder:" + tmp, "folder:/etc", "cloud:nope", "nonsense"):
+                    ws.send({"type": "set_backup_copies", "to": bad})
+                    error = ws.of("error")
+                    check(f"{bad.replace(tmp, 'a plain folder')} is refused as a second place", error and "cannot hold backups" in error["text"], error)
+                own = first["folder"]
+
+                ws.send({"type": "backup", "id": "uptimekuma"})
+                ws.job("Backing up Uptime Kuma")
+                # Choosing a place copies the backup that is there already.
+                ws.send({"type": "set_backup_copies", "to": "folder:" + mount})
+                state, lines = ws.job(f"Copying the backup of Uptime Kuma to {mount}")
+                here = sorted(n for n in os.listdir(backups) if n.startswith("uptimekuma-"))
+                there = sorted(os.listdir(os.path.join(top, own)))
+                same = there == here and all(open(os.path.join(backups, n), "rb").read() == open(os.path.join(top, own, n), "rb").read() for n in here)
+                check("choosing a place copies the newest backup there, whole", state == "done" and here and same, (state, lines, here, there))
+                check("the copy is readable by Hearth alone", os.stat(os.path.join(top, own)).st_mode & 0o777 == 0o700
+                      and all(os.stat(os.path.join(top, own, n)).st_mode & 0o777 == 0o600 for n in there))
+                both = listed(lambda files: files and files[0]["copy"])
+                check("the app's backup is listed as in both places", both and both["files"][0]["here"] and both["files"][0]["copy"] == own, both)
+
+                # Older copies go, another server's stay.
+                for i in range(1, 9):
+                    shutil.copy(os.path.join(backups, here[0]), os.path.join(top, own, f"uptimekuma-2020010{i}-000000.tar.gz"))
+                os.makedirs(os.path.join(top, "old-box"))
+                foreign = os.path.join(top, "old-box", "uptimekuma-20190101-000000.tar.gz")
+                shutil.copy(os.path.join(backups, here[0]), foreign)
+                time.sleep(1.1)
+                ws.send({"type": "backup", "id": "uptimekuma"})
+                state, _ = ws.job(f"Copying the backup of Uptime Kuma to {mount}")
+                left = listed(lambda files: sum(f["copy"] == own for f in files) == 7)
+                kept = sorted(os.listdir(os.path.join(top, own)))
+                check("a new backup is copied on its own, and the newest 7 are kept", state == "done" and left and len(kept) == 7
+                      and kept[0] == "uptimekuma-20200104-000000.tar.gz" and os.path.exists(foreign), kept)
+
+                # The disk with Hearth on it is gone: only the copy is left.
+                newest = kept[-1]
+                for n in os.listdir(backups):
+                    os.unlink(os.path.join(backups, n))
+                with open(compose, "a") as f:
+                    f.write("# changed\n")
+                ws.send({"type": "restore", "id": "uptimekuma", "file": newest})
+                error = ws.of("error")
+                check("a backup that is only a copy is not taken for one that is here", error and "no longer there" in error["text"], error)
+                ws.send({"type": "restore", "id": "uptimekuma", "file": newest, "copy": "../" + own})
+                error = ws.of("error")
+                check("a folder that was not listed is refused", error and "no longer there" in error["text"], error)
+                ws.send({"type": "restore", "id": "uptimekuma", "file": newest, "copy": own})
+                fetched, _ = ws.job("Fetching the backup of Uptime Kuma")
+                state, lines = ws.job("Restoring Uptime Kuma")
+                check("a backup that is only a copy is fetched and restored", fetched == "done" and state == "done"
+                      and open(compose).read() == original and os.path.exists(os.path.join(backups, newest)), (fetched, state, lines[-1:]))
+
+                ws.send({"type": "remove", "id": "uptimekuma", "delete_data": True})
+                ws.job("Removing Uptime Kuma")
+                for n in os.listdir(backups):
+                    os.unlink(os.path.join(backups, n))
+                ws.pending = []
+                ws.send({"type": "backup_copies"})
+                gone = copies(lambda m: m["lost"])
+                lost = gone["lost"][0] if gone else {}
+                check("an app that is not installed is offered from its newest copy", lost.get("id") == "uptimekuma"
+                      and lost["file"] == newest and lost["copy"] == own, gone)
+                ws.send({"type": "restore", "id": "uptimekuma", "file": newest, "copy": own})
+                state, lines = ws.job("Restoring Uptimekuma")
+                back = ws.apps(lambda a: a.get("uptimekuma", {}).get("state") == "running")
+                check("it comes back from the copy alone", state == "done" and back is not None and open(compose).read() == original, (state, lines[-1:]))
+                check("and is no longer offered", copies(lambda m: not m["lost"]) is not None)
+
+                # The cloud drive, which refuses at first.
+                open(os.path.join(remote, "down"), "w").close()
+                ws.pending = []
+                ws.send({"type": "set_backup_copies", "to": "cloud:photos"})
+                raised = alert(True)
+                said = copies(lambda m: m["problem"])
+                check("a copy that fails is an alert that says why", raised and said and "the drive is full" in said["problem"], said)
+                ws.pending = []
+                os.unlink(os.path.join(remote, "down"))
+                state, _ = ws.job("Copying the backup of Uptime Kuma to photos")
+                check("it is tried again on its own, and working resolves the alert", state == "done" and alert(False) is not None
+                      and os.path.exists(os.path.join(remote, "hearth-backups", own, newest)), state)
+                os.unlink(os.path.join(backups, newest))
+                ws.send({"type": "restore", "id": "uptimekuma", "file": newest, "copy": own})
+                fetched, lines = ws.job("Fetching the backup of Uptime Kuma")
+                state, _ = ws.job("Restoring Uptime Kuma")
+                check("a backup is fetched from a cloud drive", fetched == "done" and state == "done"
+                      and os.stat(os.path.join(backups, newest)).st_mode & 0o777 == 0o600, (fetched, lines[-1:], state))
+                ws.send({"type": "set_backup_copies", "to": ""})
+                off = copies(lambda m: m["to"] == "")
+                check("copying can be turned off, and the copies stay", off is not None and os.path.exists(os.path.join(top, own, newest)), off)
+                ws.sock.close()
+        finally:
+            shutil.rmtree(top, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
@@ -2064,6 +2234,7 @@ def main():
     accounts(args.hearthd)
     self_update(args.hearthd)
     cloud(args.hearthd)
+    backup_copies(args.hearthd)
     port = free_port()
     with tempfile.TemporaryDirectory() as tmp:
         files = os.path.join(tmp, "shared")

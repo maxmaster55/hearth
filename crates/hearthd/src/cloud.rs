@@ -138,7 +138,7 @@ pub fn mounted_folder(shared: &Shared, name: &str) -> Option<PathBuf> {
 }
 
 /// The targets in `/proc/self/mounts`, with its `\040`-style escapes read.
-fn mount_targets() -> Vec<String> {
+pub(crate) fn mount_targets() -> Vec<String> {
     let text = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     text.lines()
         .filter_map(|line| line.split(' ').nth(1))
@@ -453,7 +453,7 @@ pub async fn remove(shared: &Arc<Shared>, name: String) -> Reply {
 /// 0600, since it holds tokens and app secrets), so adding or removing one
 /// drive never rewrites another's, and the rclone mounting a drive, which
 /// writes its refreshed token back, only ever writes its own.
-mod rclone_conf {
+pub(crate) mod rclone_conf {
     use super::*;
 
     pub fn path(shared: &Shared, name: &str) -> PathBuf {

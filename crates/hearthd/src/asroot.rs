@@ -163,6 +163,49 @@ pub async fn make_folder(docker: &Docker, folder: &Path, owner: (u32, u32)) -> R
     run(docker, &why, &[mount], &args).await
 }
 
+/// Gives `folder` and everything in it to hearthd's own user, for a folder a
+/// Hearth installed before this one left under another user id.
+pub async fn take_over(docker: &Docker, folder: &Path) -> Result<(), String> {
+    let why = format!("{} belongs to another user", folder.display());
+    let owner = ids(own_ids());
+    let mount = Mount {
+        host: folder,
+        inside: "/target",
+        read_only: false,
+    };
+    let args = [
+        "sh",
+        "-c",
+        r#"chown -R "$1" /target && chmod -R u+rwX /target"#,
+        "sh",
+        &owner,
+    ]
+    .map(OsStr::new);
+    run(docker, &why, &[mount], &args).await
+}
+
+/// Gives the folder `folder` itself and `file`, right in it, to hearthd's own
+/// user, and nothing else in it: the rest is the app's.
+pub async fn own_file(docker: &Docker, folder: &Path, file: &Path) -> Result<(), String> {
+    let why = format!("{} belongs to another user", folder.display());
+    let inside = within("/target", folder, file)
+        .ok_or_else(|| format!("{why}, and its path cannot be handed to Docker."))?;
+    let owner = ids(own_ids());
+    let mount = Mount {
+        host: folder,
+        inside: "/target",
+        read_only: false,
+    };
+    let args = [
+        OsStr::new("chown"),
+        OsStr::new("-h"),
+        OsStr::new(&owner),
+        OsStr::new("/target"),
+        &inside,
+    ];
+    run(docker, &why, &[mount], &args).await
+}
+
 /// Deletes `path` and everything in it. The plain delete comes first; what
 /// it could not finish (files a container wrote as another user) is
 /// deleted as root. A path that is not there is already deleted.
