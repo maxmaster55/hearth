@@ -120,10 +120,14 @@ SCHEMA = {
 }
 
 
+# Letters and symbols by category, but drawn as nothing.
+BLANK = "\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0"
+
+
 def plain(command: str) -> bool:
     """No invisible or text-reordering characters, and no long gap that would
     push the rest out of view: a person has to see what they approve."""
-    return not re.search(r"\s{20}", command) and all(c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn") for c in command)
+    return not re.search(rf"\s{{20}}|[{BLANK}]", command) and all(c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn") for c in command)
 
 
 def docker_read(command: str) -> list[str] | None:

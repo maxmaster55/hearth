@@ -136,6 +136,17 @@ PROBE = r"""
       await wait(300);
       const [yes, no] = $$("[data-answer]").map((b) => b.getBoundingClientRect());
       await rep("both answers are on screen, the same height", yes.bottom <= innerHeight && yes.top >= 0 && Math.abs(yes.height - no.height) < 1 && yes.height >= 40, `${yes.top}-${yes.bottom} of ${innerHeight}, ${yes.height}/${no.height}`);
+      const real = window.fetch, refuse = (status) => { window.fetch = async () => new Response('{"error":"Refused for the check."}', { status }); };
+      const last = () => $$(".agent-ask").pop();
+      refuse(502);
+      $('[data-answer="once"]').click();
+      await soon(() => /Refused for the check/.test($("#agent-log").textContent));
+      await rep("an answer that got lost can be given again", $$("[data-answer]:not([disabled])").length === 2, last().textContent);
+      refuse(409);
+      $('[data-answer="once"]').click();
+      await soon(() => !$("[data-answer]"));
+      window.fetch = real;
+      await rep("a question that no longer waits closes, and claims no answer", !$("[data-answer]") && /No longer waiting/.test(last().textContent) && !/Allowed once/.test(last().textContent), last().textContent);
       await rep("no errors on the agent page", errors.length === 0, errors.join("; "));
       await wait(900);
       await send("done", {});

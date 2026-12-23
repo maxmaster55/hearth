@@ -520,13 +520,20 @@ impl Ui {
                 if matches!(answer, Ok((200, _))) {
                     return ui.settle(&request);
                 }
-                // Still open here means nothing says it was taken: ask again.
+                // Still open here means nothing says it was taken: ask again,
+                // unless it no longer waits. An earlier try may have got
+                // through, so do not claim either answer.
                 let Some(question) = ui.agent.questions.iter_mut().find(|q| q.request == request)
                 else {
                     return;
                 };
-                question.said = None;
-                question.enable(true);
+                if matches!(answer, Ok((409, _))) {
+                    question.said = Some("No longer waiting");
+                    ui.settle(&request);
+                } else {
+                    question.said = None;
+                    question.enable(true);
+                }
                 let why = answer
                     .as_ref()
                     .ok()
