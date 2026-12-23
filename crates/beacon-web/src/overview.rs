@@ -9,7 +9,7 @@ use hearth_ui::anim::{bar_spring, number_spring, Anim};
 use hearth_ui::{chart, dom, fmt};
 use weaver_charts::{AnimatedChart, Chart};
 
-use crate::devices::{blob, icon_for};
+use crate::devices::{blob_of, icon_for};
 use crate::App;
 
 const EQ_BARS: usize = 14;
@@ -227,7 +227,7 @@ impl App {
         self.anim.to(self.view.block_bar, share);
         dom::text(
             &dom::id("block-of"),
-            &format!("% of {} lookups", snap.dns.queries),
+            &format!("% of {} lookups", fmt::count(snap.dns.queries)),
         );
         match internet.latency_ms {
             Some(ms) => {
@@ -303,12 +303,11 @@ impl App {
         let rows: String = busy
             .iter()
             .take(TALKERS)
-            .enumerate()
-            .map(|(index, device)| {
+            .map(|device| {
                 format!(
                     r##"<a class="item" href="#device/{mac}"><span class="{blob}">{icon}</span><span class="grow"><b>{name}</b><span class="sub">{sub}</span></span><span class="bar" aria-hidden="true"><i style="transform:scaleX({width:.3})"></i></span><span class="rate">{rate}</span></a>"##,
                     mac = dom::esc(&device.mac),
-                    blob = blob(index, true),
+                    blob = blob_of(&device.mac, true),
                     icon = dom::icon(icon_for(&device.kind)),
                     name = dom::esc(&device.name),
                     sub = dom::esc(&format!("{} · {}", device.ip, crate::devices::medium_word(device))),

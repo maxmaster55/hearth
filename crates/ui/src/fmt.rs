@@ -48,6 +48,19 @@ pub fn size(amount: u64) -> String {
     }
 }
 
+/// A whole number with its thousands apart: "214,880".
+pub fn count(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// Bytes per second as a network speed in bits.
 pub fn rate(bytes_per_second: f64) -> String {
     let megabits = bytes_per_second * 8.0 / 1e6;

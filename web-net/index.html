@@ -155,7 +155,7 @@
 
   <div class="page" data-page="devices" hidden>
     <div class="apps-head" data-enter>
-      <h1>Devices</h1>
+      <div class="store-title"><h1>Devices</h1><p class="store-count" id="dev-count" hidden></p></div>
       <input class="search" id="dev-search" type="search" placeholder="Name, address or maker" aria-label="Search devices">
     </div>
     <div class="filters" id="dev-filters" role="group" aria-label="Filter devices" data-enter></div>
@@ -169,9 +169,10 @@
     <a class="back" href="#devices"><span class="icon" data-icon="arrow-left"></span>Devices</a>
     <section class="app-hero" id="device-hero" data-enter></section>
     <section class="stats" aria-label="Use" data-enter>
-      <div class="stat s1"><div class="stat-label">Down now</div><div class="stat-num"><span id="device-down">0</span><small id="device-down-unit">Mb/s</small></div></div>
-      <div class="stat s2"><div class="stat-label">Up now</div><div class="stat-num"><span id="device-up">0</span><small id="device-up-unit">Mb/s</small></div></div>
-      <div class="stat s3"><div class="stat-label">Today</div><div class="stat-num"><span id="device-today">0</span><small id="device-today-unit">MB</small></div></div>
+      <div class="stat s1 short"><div class="stat-label">Down now</div><div class="stat-num"><span id="device-down">0</span><small id="device-down-unit">Mb/s</small></div></div>
+      <div class="stat s2 short"><div class="stat-label">Up now</div><div class="stat-num"><span id="device-up">0</span><small id="device-up-unit">Mb/s</small></div></div>
+      <div class="stat s3 short"><div class="stat-label">Today</div><div class="stat-num"><span id="device-today">0</span><small id="device-today-unit">MB</small></div></div>
+      <div class="stat s4 short"><div class="stat-label">Connection</div><div class="stat-word" id="device-link"></div><div class="stat-foot" id="device-link-foot"></div></div>
     </section>
     <div class="row top">
       <section class="panel grow3" aria-label="Rules for this device" data-enter>

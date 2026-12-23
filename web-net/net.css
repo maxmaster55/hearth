@@ -30,7 +30,19 @@
 .panel a.item,.panel .item a.grow{color:inherit;font-weight:inherit}
 .item b{display:block;font-weight:700;overflow-wrap:anywhere}
 .item .sub{display:block;font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.item .rate{flex:0 0 92px;text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.item .rate{flex:0 0 100px;text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.item .rate small{display:block;font:500 12px/1.5 "Roboto Flex",system-ui,sans-serif;letter-spacing:0;white-space:nowrap;color:var(--mut)}
+.item .meta{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 14px}
+.list-head{margin:14px 0 2px;font-size:16px}
+.list-head+.item{border-top:0}
+.item .route{display:inline-flex;align-items:center;gap:8px;font:600 14px/1 "JetBrains Mono",ui-monospace,monospace}
+.route svg{width:16px;height:16px;color:var(--link)}
+/* Signal strength: three bars, lit from the left. */
+.signal{display:inline-flex;align-items:flex-end;gap:2px;height:11px}
+.signal i{width:3px;height:100%;border-radius:2px;background:currentColor;opacity:.25}
+.signal i:nth-child(1){height:45%;opacity:1}
+.signal i:nth-child(2){height:72%}
+.signal[data-bars="2"] i:nth-child(2),.signal[data-bars="3"] i{opacity:1}
 .item .bar{flex:1 1 120px;height:10px;border-radius:10px;background:var(--s2);overflow:hidden}
 .item .bar i{display:block;height:100%;border-radius:10px;background:var(--p);transform-origin:left;transition:transform .5s cubic-bezier(.23,1,.32,1)}
 a.item .grow b{text-decoration:none}
@@ -43,6 +55,7 @@ a.item .grow b{text-decoration:none}
 .dot{flex:none;width:10px;height:10px;border-radius:50%;background:var(--p)}
 .dot.off{background:transparent;box-shadow:inset 0 0 0 2px var(--mut)}
 .tag{height:26px;padding:0 10px;border-radius:26px;background:var(--s2);font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.tag.verdict{min-width:62px;justify-content:center}
 .tag.new{background:var(--a3);color:var(--ona3)}
 .tag.bad{background:var(--badc);color:var(--onbadc)}
 .tag.on{background:var(--p);color:var(--onp)}
@@ -51,13 +64,20 @@ a.item .grow b{text-decoration:none}
 .alert.info{background:var(--s1);color:var(--ink)}
 .alert .more{background:color-mix(in srgb,currentColor 14%,transparent)}
 
+.more svg,.primary.small svg{width:16px;height:16px}
+.actions .more{gap:8px}
+
 /* Devices */
 .search{flex:1 1 220px;max-width:340px;height:44px;border-radius:22px;border:0;box-shadow:inset 0 0 0 1.5px var(--s3);background:var(--card);color:var(--ink);padding:0 18px;font:inherit}
-.app-hero .blob{width:84px;height:84px;background:var(--onpc);color:var(--pc)}
+.stat-word{font-weight:800;font-size:28px;line-height:1.15;letter-spacing:-.02em}
+.app-hero .blob{width:84px;height:84px;border-radius:28px;background:var(--onpc);color:var(--pc)}
 .app-hero .blob svg{width:36px;height:36px}
 
 /* Settings */
 .subnav{flex:0 0 260px;border-radius:var(--r-l);background:var(--card);box-shadow:0 0 0 1px var(--edge);padding:12px;display:flex;flex-direction:column;gap:2px}
+.subnav{position:relative}
+.sub-head{padding:14px 16px 6px;font-size:var(--t-xs);font-weight:var(--w-s);color:var(--faint)}
+.sub-head:first-child{padding-top:6px}
 .sub-link{min-height:44px;font-size:var(--t-m);padding:0 16px;border-radius:16px;display:flex;align-items:center;gap:12px;font-weight:600;text-decoration:none;transition:border-radius .2s cubic-bezier(.3,1.4,.4,1),background-color .15s ease,color .15s ease}
 .sub-link[aria-current="page"]{background:var(--p);color:var(--onp);border-radius:24px}
 .sub-link:active{transform:scale(.98)}
@@ -91,6 +111,7 @@ a.item .grow b{text-decoration:none}
 .apply .primary{background:var(--pc);color:var(--onpc)}
 .ring{flex:none;width:36px;height:36px;border-radius:50%;background:conic-gradient(var(--pc) var(--left,100%),rgba(127,127,127,.3) 0);display:flex;align-items:center;justify-content:center}
 .ring::after{content:"";width:24px;height:24px;border-radius:50%;background:var(--ink)}
+.cpu .eq{flex:1 1 84px;min-height:84px;max-height:150px}
 /* Room for the bar under the last panel. */
 main{padding-bottom:calc(110px + var(--bar))}
 .toast-anchor{bottom:calc(96px + var(--bar))}
@@ -105,7 +126,19 @@ body:has(.toast.on) .jobs{bottom:calc(170px + var(--bar))}
 @media (max-width:700px){
   .subnav{flex:1 1 100%;flex-direction:row;overflow-x:auto;scrollbar-width:none;padding:6px}
   .sub-link{flex:none}
+  .sub-head{display:none}
   .item .rate{flex-basis:auto}
+  /* Icon, name and switch in one line; what is known about it below. */
+  .item.roomy{padding:14px 0;gap:10px 12px}
+  .item.roomy .grow{flex:1 1 0}
+  .item.roomy .meta{order:1;flex:1 1 100%;justify-content:flex-start;padding-left:56px}
+  .item.roomy .rate{margin-left:auto}
+  .item.roomy .rate small{display:none}
+  .setrow:has(.times){flex-wrap:wrap}
+  .setrow:has(.times)>div:first-child{flex:1 1 100%}
+  .setrow .times{flex:1 1 100%;flex-wrap:wrap}
+  .setrow .times .switch{margin-left:auto}
+  .stats>.stat:last-child:nth-child(odd){grid-column:1/-1}
 }
 @media (prefers-reduced-motion:reduce){
   .item .bar i{transition:none}
