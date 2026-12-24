@@ -15,11 +15,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hearth_kit::host;
 use hearth_proto::{BackupEvery, BackupFile, ServerMsg};
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::db::Store;
@@ -361,12 +362,23 @@ pub fn backup(shared: &Arc<Shared>, id: &str, scheduled: bool) -> Result<String,
         let title = format!("Backing up {name}");
         let mut problem = None;
         let work = async {
-            let taken = take(&shared, &docker, &app_id, &archive, &running).await;
+            // Written before anything is stopped, so a restart of hearthd
+            // while the app is down still knows what to start again.
+            let open = Open::Backup { stopped: running.clone() };
+            let taken = match journal_update(&journal_path(&shared), &app_id, Some(open)) {
+                Ok(()) => take(&shared, &docker, &app_id, &archive, &running).await,
+                Err(e) => Err(e),
+            };
             // Start it again whether or not the archive was written.
             let started = docker
                 .start(&running)
                 .await
                 .map_err(|e| format!("The app did not start again: {e}"));
+            if started.is_ok() {
+                if let Err(e) = journal_update(&journal_path(&shared), &app_id, None) {
+                    hearth_kit::log!("{e}");
+                }
+            }
             let done = match (taken, started) {
                 (Err(taken), Err(started)) => Err(format!("{taken} {started}")),
                 (taken, started) => taken.and(started),
@@ -385,6 +397,9 @@ pub fn backup(shared: &Arc<Shared>, id: &str, scheduled: bool) -> Result<String,
             format!("Backing up {name} failed")
         };
         shared.emit(Some(&name), text);
+        if scheduled && problem.is_some() {
+            retry_soon(&shared, &app_id);
+        }
         if problem.is_none() || scheduled {
             note_failure(&shared, &app_id, problem);
         }
@@ -460,6 +475,29 @@ async fn write_archive(
 /// Seconds a due backup may keep being refused before it is an alert.
 const OVERDUE: u64 = 3600;
 
+/// How long after a failed scheduled backup the next try is made: late
+/// enough that a broken app is not stopped over and over, early enough that
+/// it is not left a whole period without a backup.
+const RETRY: u64 = 3600;
+
+/// The `last` that makes a schedule of `period` seconds due `RETRY` from `at`.
+fn retry_stamp(period: u64, at: u64) -> u64 {
+    at.saturating_add(RETRY).saturating_sub(period)
+}
+
+/// A scheduled backup failed: its next try is in [`RETRY`], not a period.
+/// `take_due` had already counted the run. The alert stays until a backup
+/// works.
+fn retry_soon(shared: &Shared, id: &str) {
+    let every = every_for(shared, id);
+    // Switched off meanwhile: nothing to try again.
+    if let Some(period) = period(every) {
+        shared
+            .db
+            .set_backup_schedule(id, Some(every.name()), retry_stamp(period, now()));
+    }
+}
+
 /// Takes the backups that are due. An app busy with another job is tried
 /// again on the next look.
 pub fn take_due(shared: &Arc<Shared>) {
@@ -473,12 +511,17 @@ pub fn take_due(shared: &Arc<Shared>) {
         }
         // A failure (busy, or its folder away during a restore) is tried
         // again on the next look; removing the app forgets its schedule.
+        // Counted before the job starts: a job that fails at once then
+        // finds the retry time it sets in place, not overwritten.
+        shared.db.set_backup_schedule(&id, Some(&every), at);
         match backup(shared, &id, true) {
-            Ok(_) => shared.db.set_backup_schedule(&id, Some(&every), at),
-            Err(reason) if at >= last.saturating_add(period + OVERDUE) => {
-                note_failure(shared, &id, Some(reason));
+            Ok(_) => {}
+            Err(reason) => {
+                shared.db.set_backup_schedule(&id, Some(&every), last);
+                if at >= last.saturating_add(period + OVERDUE) {
+                    note_failure(shared, &id, Some(reason));
+                }
             }
-            Err(_) => {}
         }
     }
 }
@@ -629,7 +672,23 @@ async fn put_back(
 ) -> Result<(), String> {
     let docker = shared.docker_for(id).clone();
     let fresh = std::fs::symlink_metadata(shared.config.stacks.join(id)).is_err();
-    docker.stop(running).await?;
+    let journal = journal_path(shared);
+    // Written before anything is stopped or moved, for a restart of hearthd.
+    let open = Open::Replacing {
+        stopped: running.to_vec(),
+        bases: parts.iter().map(|(base, _)| base.clone()).collect(),
+    };
+    journal_update(&journal, id, Some(open))?;
+    if let Err(e) = docker.stop(running).await {
+        // It may have stopped some of them before it failed.
+        return Err(match docker.start(running).await {
+            Ok(()) => {
+                journal_update(&journal, id, None)?;
+                e
+            }
+            Err(started) => format!("{e} The app did not start again: {started}"),
+        });
+    }
     let mut swapped: Vec<&Path> = Vec::new();
     let mut failure = None;
     for (base, archive) in parts {
@@ -656,9 +715,12 @@ async fn put_back(
         };
     }
     let Some(reason) = failure else {
+        // From here the restore is done: a restart must not undo it.
+        journal_update(&journal, id, Some(Open::Replaced))?;
         for base in swapped {
             set_aside(shared, &docker, id, base).await;
         }
+        journal_update(&journal, id, None)?;
         return Ok(());
     };
     if tried {
@@ -690,6 +752,7 @@ async fn put_back(
     } else {
         let _ = docker.start(running).await;
     }
+    journal_update(&journal, id, None)?;
     Err(reason)
 }
 
@@ -707,6 +770,165 @@ async fn keep_editable(docker: &Docker, dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     asroot::own_file(docker, dir, &file).await
+}
+
+/// What a job stopped or moved, kept in a small file in the data folder
+/// while it runs. hearthd stopping in the middle (a crash, an update) would
+/// otherwise leave the app down, or its folder moved aside; at the next
+/// start [`recover`] reads it. An older Hearth ignores the file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "job", rename_all = "snake_case")]
+enum Open {
+    /// A backup stopped these containers, which were running.
+    Backup { stopped: Vec<String> },
+    /// A restore stopped these, and replaces the folder `<base>/<id>` for
+    /// each base, keeping the old one as `<id>.before-restore`.
+    Replacing { stopped: Vec<String>, bases: Vec<PathBuf> },
+    /// The restore worked; only the kept old folders are left to delete.
+    Replaced,
+}
+
+const JOURNAL: &str = "job-journal.json";
+
+fn journal_path(shared: &Shared) -> PathBuf {
+    shared.config.data.join(JOURNAL)
+}
+
+/// Jobs on different apps write the one file.
+static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+
+fn journal_read(path: &Path) -> Result<BTreeMap<String, Open>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not readable, so it was left alone: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Sets what `id`'s job has open, or with `None` closes it. On disk before
+/// it returns.
+fn journal_update(path: &Path, id: &str, open: Option<Open>) -> Result<(), String> {
+    use std::io::Write;
+    let _guard = JOURNAL_LOCK.lock().unwrap();
+    let mut all = journal_read(path)?;
+    let changed = match open {
+        Some(open) => all.insert(id.to_owned(), open.clone()) != Some(open),
+        None => all.remove(id).is_some(),
+    };
+    if !changed {
+        return Ok(());
+    }
+    let failed = |e: std::io::Error| format!("Cannot write {}: {e}", path.display());
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".new");
+    let temp = PathBuf::from(temp);
+    let text = serde_json::to_string(&all).expect("a map of text serialises");
+    let mut file = std::fs::File::create(&temp).map_err(failed)?;
+    file.write_all(text.as_bytes()).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    std::fs::rename(&temp, path).map_err(failed)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Puts back what a restore moved when hearthd stopped before it was done:
+/// where `<id>` is missing the saved folder returns; where the restored one
+/// is in place it is set aside under another name, never deleted. Safe to
+/// run again, since it acts only on a saved folder that is there.
+async fn recover_folders(docker: &Docker, bases: &[PathBuf], id: &str, at: u64) -> Result<Vec<String>, String> {
+    let mut said = Vec::new();
+    for base in bases {
+        let (dir, aside) = (base.join(id), aside_of(base, id));
+        if std::fs::symlink_metadata(&aside).is_err() {
+            continue;
+        }
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            let kept = base.join(format!("{id}.interrupted-restore-{}", stamp(at)));
+            asroot::rename(docker, &dir, &kept).await?;
+            said.push(format!("the unfinished restore is kept at {}", kept.display()));
+        }
+        asroot::rename(docker, &aside, &dir).await?;
+        said.push(format!("{} is back in place", dir.display()));
+    }
+    Ok(said)
+}
+
+/// At start-up: finishes what a job left when hearthd stopped in the middle
+/// of it. It starts again only the containers the job had stopped, never one
+/// the person had stopped, and each entry is dealt with once.
+pub async fn recover(shared: &Arc<Shared>) {
+    let path = journal_path(shared);
+    let open = match journal_read(&path) {
+        Ok(open) => open,
+        Err(e) => {
+            hearth_kit::log!("{e}");
+            return;
+        }
+    };
+    if open.is_empty() {
+        return;
+    }
+    // Which engine an app is on is known once the list is.
+    if let Err(e) = shared.refresh_apps().await {
+        hearth_kit::log!("recovering jobs without a fresh app list: {e}");
+    }
+    for (id, job) in open {
+        let name = find(shared, &id).map_or_else(|_| apps::display_name(&id), |a| a.name);
+        let claim = shared.jobs.claim(&id);
+        let result = match &claim {
+            Ok(_) => recover_one(shared, &id, &job).await,
+            Err(e) => Err(e.clone()),
+        };
+        let text = match result {
+            Ok(said) => format!("hearthd was stopped while {name} was {}; {said}", doing(&job)),
+            Err(e) => format!(
+                "hearthd was stopped while {name} was {}, and putting it right failed: {e}",
+                doing(&job)
+            ),
+        };
+        hearth_kit::log!("{text}");
+        shared.emit(Some(&name), text);
+        if let Err(e) = journal_update(&path, &id, None) {
+            hearth_kit::log!("{e}");
+        }
+        broadcast(shared, &id);
+    }
+}
+
+fn doing(job: &Open) -> &'static str {
+    match job {
+        Open::Backup { .. } => "being backed up",
+        Open::Replacing { .. } | Open::Replaced => "being restored",
+    }
+}
+
+async fn recover_one(shared: &Arc<Shared>, id: &str, job: &Open) -> Result<String, String> {
+    let docker = shared.docker_for(id).clone();
+    match job {
+        Open::Backup { stopped } => {
+            docker.start(stopped).await?;
+            Ok(format!("{} container(s) were started again", stopped.len()))
+        }
+        Open::Replaced => Ok("the restore had worked; the folder it replaced is kept for you to delete".into()),
+        Open::Replacing { stopped, bases } => {
+            let mut said = recover_folders(&docker, bases, id, now()).await?;
+            if let Err(e) = docker.start(stopped).await {
+                // A failed `up` had replaced them: start the app from its folder.
+                let file = apps::compose_file(&shared.config.stacks.join(id));
+                match file.filter(|_| !stopped.is_empty()) {
+                    Some(file) => run(shared.compose_up(id, &file))
+                        .await
+                        .map_err(|up| format!("{e} {up}"))?,
+                    None => return Err(e),
+                }
+            }
+            said.push(format!("{} container(s) were started again", stopped.len()));
+            Ok(said.join("; "))
+        }
+    }
 }
 
 /// Undoes [`swap_in`]: the restored folder goes, since the archive still has
@@ -890,5 +1112,77 @@ mod tests {
         assert!(!dir.join("app-20260110-000000.tar.gz.partial").exists());
         assert!(dir.join("app-two-20260110-000000.tar.gz.partial").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hearth-backups-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_failed_scheduled_backup_is_tried_again_in_an_hour() {
+        let day = 86_400;
+        let at = 10 * day;
+        // Due again one hour from now, whatever the period.
+        for period in [day, 7 * day] {
+            assert_eq!(retry_stamp(period, at) + period, at + RETRY);
+        }
+        assert!(RETRY < 86_400);
+        // Never before the epoch.
+        assert_eq!(retry_stamp(7 * day, 5), 0);
+    }
+
+    #[test]
+    fn the_journal_survives_and_closes() {
+        let dir = scratch("journal");
+        let path = dir.join(JOURNAL);
+        let open = Open::Backup { stopped: vec!["abc".into()] };
+        journal_update(&path, "app", Some(open.clone())).unwrap();
+        journal_update(&path, "other", Some(Open::Replaced)).unwrap();
+        let all = journal_read(&path).unwrap();
+        assert_eq!(all["app"], open);
+        assert_eq!(all["other"], Open::Replaced);
+        journal_update(&path, "app", None).unwrap();
+        journal_update(&path, "app", None).unwrap();
+        assert_eq!(journal_read(&path).unwrap().len(), 1);
+        // A file that cannot be read is not written over.
+        std::fs::write(&path, "{").unwrap();
+        assert!(journal_update(&path, "app", Some(Open::Replaced)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_restore_puts_the_saved_folder_back() {
+        let dir = scratch("recover");
+        let docker = Docker::new(PathBuf::from("/nonexistent-docker"), Vec::new());
+        let (stacks, data) = (dir.join("stacks"), dir.join("AppData"));
+        for base in [&stacks, &data] {
+            std::fs::create_dir_all(base).unwrap();
+        }
+        // Stacks: stopped between the two renames, so `app` is missing.
+        let kept = aside_of(&stacks, "app");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("compose.yaml"), "old").unwrap();
+        // Data: stopped after both, so the restored folder is there.
+        std::fs::create_dir_all(data.join("app")).unwrap();
+        std::fs::write(data.join("app/f"), "restored").unwrap();
+        std::fs::create_dir_all(aside_of(&data, "app")).unwrap();
+        std::fs::write(aside_of(&data, "app").join("f"), "old").unwrap();
+        let bases = [stacks.clone(), data.clone()];
+        let said = recover_folders(&docker, &bases, "app", 0).await.unwrap();
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(std::fs::read_to_string(stacks.join("app/compose.yaml")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(data.join("app/f")).unwrap(), "old");
+        // Nothing was deleted: the restored folder is kept under another name.
+        let unfinished = data.join("app.interrupted-restore-19700101-000000");
+        assert_eq!(std::fs::read_to_string(unfinished.join("f")).unwrap(), "restored");
+        assert!(!aside_of(&stacks, "app").exists() && !aside_of(&data, "app").exists());
+        // Again: nothing left to do, nothing changes.
+        assert!(recover_folders(&docker, &bases, "app", 0).await.unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(data.join("app/f")).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
