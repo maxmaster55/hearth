@@ -143,7 +143,7 @@ impl Ui {
         &'static str,
         Option<(f64, f64)>,
     ) {
-        let points = &self.hist.points;
+        let points = plotted(&self.hist.metric, &self.hist.points);
         let of = |f: fn(&HistoryPoint) -> f32| {
             points.iter().map(|p| f64::from(f(p))).collect::<Vec<_>>()
         };
@@ -155,7 +155,8 @@ impl Ui {
                 None,
             ),
             "temp" => (
-                vec![("Temperature", of(|p| p.temp_c.unwrap_or(0.0)))],
+                // Only the readings there were: a gap is not 0 °C.
+                vec![("Temperature", points.iter().filter_map(|p| p.temp_c).map(f64::from).collect())],
                 " °C",
                 None,
             ),
@@ -166,7 +167,7 @@ impl Ui {
     pub(crate) fn plot_history(&mut self) {
         let no_sensor =
             self.hist.metric == "temp" && self.hist.points.iter().all(|p| p.temp_c.is_none());
-        let too_few = self.hist.points.len() < 2;
+        let too_few = plotted(&self.hist.metric, &self.hist.points).len() < 2;
         let empty = dom::id("hist-empty");
         empty.set_hidden(!(too_few || no_sensor));
         dom::id("hist-chart").set_hidden(too_few || no_sensor);
@@ -189,7 +190,8 @@ impl Ui {
             "hist-figures",
             hearth_ui::chart::figures(&series[0].1, unit),
         );
-        let count = self.hist.points.len();
+        let shown_points = plotted(&self.hist.metric, &self.hist.points);
+        let count = shown_points.len();
         // Drawn at the width it has, so the labels stay readable on a phone.
         let width = dom::id("hist-chart").client_width().clamp(280, 1440);
         let key = (self.hist.metric.clone(), self.hist.range, count, width);
@@ -197,9 +199,7 @@ impl Ui {
             // A few time labels along the bottom; the rest stay blank.
             let shown = if width < 600 { X_LABELS / 2 } else { X_LABELS };
             let step = (count / shown).max(1);
-            let labels: Vec<String> = self
-                .hist
-                .points
+            let labels: Vec<String> = shown_points
                 .iter()
                 .enumerate()
                 .map(|(i, p)| match (i % step == step / 2, self.hist.range) {
@@ -275,4 +275,42 @@ pub(crate) fn wire() {
     dom::listen_forever(&dom::id("update-all"), "click", |_: web_sys::Event| {
         crate::with(|ui| ui.request(ClientMsg::UpdateAll));
     });
+}
+
+/// The points a metric is drawn from: for temperature only those with a
+/// reading, so a gap is neither a drop to 0 °C nor part of the figures.
+fn plotted<'a>(metric: &str, points: &'a [HistoryPoint]) -> Vec<&'a HistoryPoint> {
+    points
+        .iter()
+        .filter(|p| metric != "temp" || p.temp_c.is_some())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(time: u64, temp_c: Option<f32>) -> HistoryPoint {
+        HistoryPoint {
+            time,
+            cpu: 1.0,
+            mem: 1.0,
+            net_down: 0.0,
+            net_up: 0.0,
+            temp_c,
+        }
+    }
+
+    #[test]
+    fn missing_temperatures_are_not_zero_degrees() {
+        let points = [at(1, None), at(2, Some(50.0)), at(3, None), at(4, Some(60.0))];
+        let temps: Vec<f32> = plotted("temp", &points).iter().filter_map(|p| p.temp_c).collect();
+        assert_eq!(temps, [50.0, 60.0]);
+        // Other metrics keep every point.
+        assert_eq!(plotted("cpu", &points).len(), 4);
+        // The figures are of the readings only.
+        let figures = hearth_ui::chart::figures(&[50.0, 60.0], " °C");
+        assert!(figures.contains("<dt>Average</dt><dd>55<small>°C"), "{figures}");
+        assert!(figures.contains("<dt>Latest</dt><dd>60<"), "{figures}");
+    }
 }

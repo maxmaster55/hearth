@@ -339,7 +339,11 @@ fn find<'a>(state: &'a mut State, reference: &str) -> &'a mut Container {
 
 fn main() {
     // A daemon that is not there fails every subcommand the same way.
-    if env_is("FAKE_DOCKER_DOWN", "1") || (fallback() && env_is("FAKE_DOCKER_FALLBACK_DOWN", "1")) {
+    // The file `$FAKE_DOCKER_STATE/down` does it for as long as it is there.
+    if env_is("FAKE_DOCKER_DOWN", "1")
+        || state_path().with_file_name("down").exists()
+        || (fallback() && env_is("FAKE_DOCKER_FALLBACK_DOWN", "1"))
+    {
         fail("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?");
     }
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -377,6 +377,8 @@ impl Ui {
                 }
                 self.sync_tiles();
                 self.compose_for = None;
+                // The backup-copy place may have been refused: show the real one.
+                self.on_copies(self.copies.clone());
                 self.say(&text, None);
             }
             ServerMsg::Notice { text } => self.say(&text, None),

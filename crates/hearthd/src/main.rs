@@ -958,6 +958,8 @@ async fn source_loop(shared: Arc<Shared>) {
 
 /// Takes the scheduled backups that are due.
 async fn backup_loop(shared: Arc<Shared>) {
+    // What a job left when hearthd last stopped, before new ones start.
+    backups::recover(&shared).await;
     loop {
         tokio::time::sleep(backups::check_every()).await;
         backups::take_due(&shared);

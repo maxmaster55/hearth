@@ -56,14 +56,21 @@ async fn smartctl(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned()).filter(|s| !s.trim().is_empty())
 }
 
-/// Whether smartctl may have left the drive alone because it sleeps. It then
-/// exits with status 2 and no verdict, just as when it cannot read a drive;
-/// either way it has learned nothing that replaces what was known.
+/// Whether smartctl left the drive alone because it sleeps. It then exits
+/// with status 2 and no verdict, and says so; a drive it cannot open ends
+/// the same way but says that instead. Only a sleeping drive keeps what was
+/// known: one that cannot be opened is unknown, not still healthy.
 fn asleep(json: &str) -> bool {
     let Ok(report) = serde_json::from_str::<serde_json::Value>(json) else {
         return false;
     };
-    report["smart_status"].is_null() && report["smartctl"]["exit_status"] == 2
+    let said_standby = report["smartctl"]["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|m| {
+            let text = m["string"].as_str().unwrap_or_default().to_ascii_lowercase();
+            text.contains("standby") || text.contains("sleep")
+        })
+    });
+    report["smart_status"].is_null() && report["smartctl"]["exit_status"] == 2 && said_standby
 }
 
 fn parse_report(json: &str) -> Option<DiskHealth> {
@@ -131,7 +138,12 @@ mod tests {
 
     #[test]
     fn a_sleeping_drive_is_not_a_changed_one() {
-        assert!(asleep(r#"{"smartctl":{"exit_status":2}}"#));
+        let standby = r#"{"smartctl":{"messages":[{"string":"Device is in STANDBY mode, exit(2)","severity":"information"}],"exit_status":2}}"#;
+        assert!(asleep(standby));
+        // A drive that cannot be opened has no old reading to keep.
+        let broken = r#"{"smartctl":{"messages":[{"string":"Smartctl open device: /dev/sdb failed: No such device","severity":"error"}],"exit_status":2}}"#;
+        assert!(!asleep(broken));
+        assert!(!asleep(r#"{"smartctl":{"exit_status":2}}"#));
         assert!(!asleep(r#"{"smartctl":{"exit_status":0},"smart_status":{"passed":true}}"#));
         // Status flags of a failing drive come with a verdict.
         assert!(!asleep(r#"{"smartctl":{"exit_status":2},"smart_status":{"passed":false}}"#));
