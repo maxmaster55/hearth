@@ -790,6 +790,9 @@ enum Open {
 
 const JOURNAL: &str = "job-journal.json";
 
+/// Between looks at whether Docker answers yet, at start-up.
+const RECOVER_WAIT: Duration = Duration::from_secs(5);
+
 fn journal_path(shared: &Shared) -> PathBuf {
     shared.config.data.join(JOURNAL)
 }
@@ -861,28 +864,44 @@ async fn recover_folders(docker: &Docker, bases: &[PathBuf], id: &str, at: u64) 
 /// the person had stopped, and each entry is dealt with once.
 pub async fn recover(shared: &Arc<Shared>) {
     let path = journal_path(shared);
-    let open = match journal_read(&path) {
-        Ok(open) => open,
+    match journal_read(&path) {
+        Ok(open) if open.is_empty() => return,
+        Ok(_) => {}
+        Err(e) => {
+            hearth_kit::log!("{e}");
+            return;
+        }
+    }
+    // After a power cut hearthd can be up before Docker. Nothing can be put
+    // right until Docker answers, and which engine an app is on is known only
+    // then. Scheduled backups wait too; they need Docker as well.
+    let mut said = false;
+    while let Err(e) = shared.refresh_apps().await {
+        if !said {
+            hearth_kit::log!("jobs that were cut short are put right once Docker answers: {e}");
+            said = true;
+        }
+        tokio::time::sleep(RECOVER_WAIT).await;
+    }
+    let ids: Vec<String> = match journal_read(&path) {
+        Ok(open) => open.into_keys().collect(),
         Err(e) => {
             hearth_kit::log!("{e}");
             return;
         }
     };
-    if open.is_empty() {
-        return;
-    }
-    // Which engine an app is on is known once the list is.
-    if let Err(e) = shared.refresh_apps().await {
-        hearth_kit::log!("recovering jobs without a fresh app list: {e}");
-    }
-    for (id, job) in open {
-        let name = find(shared, &id).map_or_else(|_| apps::display_name(&id), |a| a.name);
-        let claim = shared.jobs.claim(&id);
-        let result = match &claim {
-            Ok(_) => recover_one(shared, &id, &job).await,
-            Err(e) => Err(e.clone()),
+    for id in ids {
+        // A job the person started meanwhile has its own record: leave both.
+        let Ok(_claim) = shared.jobs.claim(&id) else {
+            hearth_kit::log!("{id} is busy, so what was cut short is left to the job that runs");
+            continue;
         };
-        let text = match result {
+        // Read again under the claim: such a job may have just finished.
+        let Some(job) = journal_read(&path).ok().and_then(|mut open| open.remove(&id)) else {
+            continue;
+        };
+        let name = find(shared, &id).map_or_else(|_| apps::display_name(&id), |a| a.name);
+        let text = match recover_one(shared, &id, &job).await {
             Ok(said) => format!("hearthd was stopped while {name} was {}; {said}", doing(&job)),
             Err(e) => format!(
                 "hearthd was stopped while {name} was {}, and putting it right failed: {e}",

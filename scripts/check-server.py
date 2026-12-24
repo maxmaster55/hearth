@@ -243,6 +243,63 @@ def engine_down_is_reported(hearthd):
                   text[-500:])
 
 
+def until(want, seconds=8.0):
+    """What `want()` returns, once it is true or the time is over."""
+    deadline = time.time() + seconds
+    while not (got := want()) and time.time() < deadline:
+        time.sleep(0.1)
+    return got
+
+
+def interrupted_jobs(hearthd):
+    """hearthd stopped in the middle of a backup and of a restore, and comes
+    back before Docker does, as after a power cut. Once Docker answers, the
+    backup's app runs again, the restore's folder is back and what it had
+    unpacked is kept, and an app the person had stopped stays stopped."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, HEARTH_BACKUP_CHECK_SECS="1")
+        with demo_hearthd(hearthd, tmp, env, "open http") as (_, data, _):
+            engine = os.path.join(data, "demo", "docker")
+            state_file = os.path.join(engine, "state.json")
+            until(lambda: os.path.exists(state_file))
+        state = json.load(open(state_file))
+        backed_up, stopped = [c for c in state["containers"] if c["running"]][:2]
+        for container in (backed_up, stopped):
+            container["running"] = False
+        with open(state_file, "w") as handle:
+            json.dump(state, handle)
+        stacks = os.path.join(data, "demo", "stacks")
+        for folder, text in (("halfway", "unpacked"), ("halfway.before-restore", "original")):
+            os.makedirs(os.path.join(stacks, folder))
+            with open(os.path.join(stacks, folder, "note.txt"), "w") as handle:
+                handle.write(text)
+        journal = os.path.join(data, "job-journal.json")
+        with open(journal, "w") as handle:
+            json.dump({backed_up["name"]: {"job": "backup", "stopped": [backed_up["id"]]},
+                       "halfway": {"job": "replacing", "stopped": [], "bases": [stacks]}}, handle)
+        down = os.path.join(engine, "down")
+        open(down, "w").close()
+
+        def runs(container):
+            return next(c["running"] for c in json.load(open(state_file))["containers"] if c["id"] == container["id"])
+
+        with demo_hearthd(hearthd, tmp, env, "Docker is not answering") as (_, _, log_path):
+            time.sleep(2)
+            check("jobs that were cut short are kept on record while Docker is down",
+                  len(json.load(open(journal))) == 2 and not runs(backed_up), open(journal).read())
+            os.remove(down)
+            until(lambda: json.load(open(journal)) == {}, 20)
+            said = open(log_path).read()[-1500:]
+            check("an app a cut-short backup had stopped is started once Docker answers", runs(backed_up), said)
+            check("an app the person had stopped stays stopped", not runs(stopped), said)
+            kept = [f for f in os.listdir(stacks) if f.startswith("halfway.interrupted-restore-")]
+            check("a cut-short restore puts the old folder back and keeps what it had unpacked",
+                  open(os.path.join(stacks, "halfway", "note.txt")).read() == "original" and len(kept) == 1
+                  and open(os.path.join(stacks, kept[0], "note.txt")).read() == "unpacked"
+                  and not os.path.exists(os.path.join(stacks, "halfway.before-restore")), (os.listdir(stacks), said))
+            check("and each is dealt with once", json.load(open(journal)) == {}, open(journal).read())
+
+
 def engine_too_old_then_recovers(hearthd):
     """An API below 1.41 lists nothing and refuses changes, then the poll
     picks up a newer version without restarting hearthd."""
@@ -2218,6 +2275,7 @@ def main():
         sys.exit(f"check-server: {args.hearthd} is missing; run cargo build -p hearthd -p fake-docker")
 
     engine_down_is_reported(args.hearthd)
+    interrupted_jobs(args.hearthd)
     engine_too_old_then_recovers(args.hearthd)
     catalog_identity(args.hearthd)
     engine_routing(args.hearthd)
