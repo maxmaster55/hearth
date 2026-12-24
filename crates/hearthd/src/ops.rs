@@ -490,13 +490,11 @@ pub(crate) fn spawn_work<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    // Claim now, so a second click is refused instead of queued.
-    drop(shared.jobs.claim(id)?);
-    let (shared, id) = (shared.clone(), id.to_owned());
+    // Claim now, so a second click is refused instead of queued. The same
+    // claim goes into the task: nothing can slip in between.
+    let claim = shared.jobs.claim(id)?;
+    let shared = shared.clone();
     tokio::spawn(async move {
-        let Ok(claim) = shared.jobs.claim(&id) else {
-            return;
-        };
         work(shared.clone()).await;
         // The app is free again before the list refresh, which can be slow.
         drop(claim);

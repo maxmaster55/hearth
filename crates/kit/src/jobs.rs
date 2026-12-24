@@ -5,7 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hearth_proto::{Job, JobState};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -21,22 +21,23 @@ pub struct Jobs {
     next: AtomicU64,
     list: Mutex<VecDeque<Job>>,
     /// Apps with a job in flight; a second one must wait.
-    busy: Mutex<HashSet<String>>,
+    busy: Arc<Mutex<HashSet<String>>>,
     /// Told about every change: the job's id, title, state and new line.
     tell: Tell,
 }
 
 type Tell = Box<dyn Fn(u64, String, JobState, Option<String>) + Send + Sync>;
 
-/// Held while a job runs on an app. Dropping it frees the app.
-pub struct Claim<'a> {
-    jobs: &'a Jobs,
+/// Held while a job runs on an app. Dropping it frees the app. It owns its
+/// share of the list, so it can move into a task that outlives the caller.
+pub struct Claim {
+    busy: Arc<Mutex<HashSet<String>>>,
     key: String,
 }
 
-impl Drop for Claim<'_> {
+impl Drop for Claim {
     fn drop(&mut self) {
-        self.jobs.busy.lock().unwrap().remove(&self.key);
+        self.busy.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -47,7 +48,7 @@ impl Jobs {
         Jobs {
             next: AtomicU64::new(1),
             list: Mutex::new(VecDeque::new()),
-            busy: Mutex::new(HashSet::new()),
+            busy: Arc::new(Mutex::new(HashSet::new())),
             tell: Box::new(tell),
         }
     }
@@ -57,10 +58,10 @@ impl Jobs {
     }
 
     /// Reserves `key` (an app id) for one job, or says it is taken.
-    pub fn claim(&self, key: &str) -> Result<Claim<'_>, String> {
+    pub fn claim(&self, key: &str) -> Result<Claim, String> {
         if self.busy.lock().unwrap().insert(key.to_owned()) {
             Ok(Claim {
-                jobs: self,
+                busy: self.busy.clone(),
                 key: key.to_owned(),
             })
         } else {
@@ -289,6 +290,23 @@ mod tests {
         assert!(jobs.claim("jellyfin").is_err());
         assert!(jobs.claim("immich").is_ok());
         drop(claim);
+        assert!(jobs.claim("jellyfin").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_claim_moved_into_a_task_keeps_the_app_until_it_ends() {
+        let jobs = Jobs::new(|_, _, _, _| {});
+        let claim = jobs.claim("jellyfin").unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _held = claim;
+            let _ = wait.await;
+        });
+        tokio::task::yield_now().await;
+        // Nothing can take the app between the caller's claim and the task.
+        assert!(jobs.claim("jellyfin").is_err());
+        release.send(()).unwrap();
+        task.await.unwrap();
         assert!(jobs.claim("jellyfin").is_ok());
     }
 }
