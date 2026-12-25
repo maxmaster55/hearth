@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the browser frontends: Hearth into web/pkg, Beacon into web-net/pkg.
+# Builds the browser frontend into web/pkg.
 #
 # Needs the wasm target and a wasm-bindgen CLI of the same version as the
 # wasm-bindgen crate in Cargo.lock:
@@ -46,6 +46,3 @@ build() {
 }
 
 build hearth-web web
-build beacon-web web-net
-# Beacon is styled by Hearth's design system plus its own net.css.
-cp web/style.css web-net/pkg/hearth.css

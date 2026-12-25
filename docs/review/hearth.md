@@ -18,7 +18,6 @@ through a shell string.
 | ID | Where | Problem | Status |
 |----|-------|---------|--------|
 | H1 | `crates/hearthd/src/term.rs` | `/ws/term` checked the session only at upgrade: after a logout, password change or removed account an open terminal kept a **root shell on the host**. | Fixed in #31: re-check on every frame and every 5 s; `check-server.py` test fails on old code. |
-| M1 | `crates/beacond/src/ws.rs` | Same as Beacon M1 in the bundled Beacon copy. | Fixed in #31. |
 
 ## Low (open, tracked in one issue)
 

@@ -8,8 +8,6 @@ members = [
     "crates/hearth-priv",
     "crates/fake-docker",
     "crates/web",
-    "crates/beacond",
-    "crates/beacon-web",
 ]
 
 [workspace.package]
@@ -35,6 +33,4 @@ codegen-units = 1
 
 # The frontend ships over the network: optimise it for size.
 [profile.release.package.hearth-web]
-opt-level = "s"
-[profile.release.package.beacon-web]
 opt-level = "s"

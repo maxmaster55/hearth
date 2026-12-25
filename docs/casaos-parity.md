@@ -2,6 +2,8 @@
 
 Hearth becomes a CasaOS-class home server manager: apps, files, disks, shares, accounts, and a way to install and update Hearth itself. It stays software installed on an existing Linux system. It does not become an operating-system image.
 
+Beacon lived in this repository while most phases were built, and now has [its own](https://github.com/maxmaster55/beacon). Where a phase below mentions Beacon, `beacond` or a `check-net-*` script, it records how things were then.
+
 This document is the design. It does not change runtime behavior. Implementation follows the phases below, one pull request each, and each of those pull requests is reviewed by a different model than the one that wrote it.
 
 Sources were read from the default branches of the IceWhale repositories on 17 November 2026, plus this repo as it stands on `main`. Where a behavior comes from a file, the file is named.
@@ -342,14 +344,14 @@ After the admin reviews the report, a second invocation with `--apply` runs `com
 
 ## Phases
 
-Each phase is one pull request. It lands tests in the same pull request. It does not add a dependency unless the phase says so and says why. It reuses `fake-docker`, the job runner, `apps::Meta`, `ureq`, `serde_yaml_ng`, and `sysinfo` before adding code. A phase that changes `crates/proto` bumps `VERSION` in `crates/proto/src/lib.rs`. A phase that changes `crates/kit` runs `scripts/check-net-server.py` as well as the Hearth checks, because Beacon links the same crate.
+Each phase is one pull request. It lands tests in the same pull request. It does not add a dependency unless the phase says so and says why. It reuses `fake-docker`, the job runner, `apps::Meta`, `ureq`, `serde_yaml_ng`, and `sysinfo` before adding code. A phase that changes `crates/proto` bumps `VERSION` in `crates/proto/src/lib.rs`.
 
 Review: the model that opens the implementation pull request is not the model that reviews it.
 
 The checks named below already exist:
 
 ```sh
-cargo test --workspace --exclude hearth-web --exclude beacon-web
+cargo test --workspace --exclude hearth-web
 python3 scripts/check-server.py
 python3 scripts/check-web.py
 ```
@@ -787,7 +789,6 @@ These are Hearth's, they are tested, and no phase replaces them with the CasaOS 
 - The file browser cannot leave its root (`files::resolve`).
 - Terminal and power stay opt-in flags.
 - `fake-docker` remains the default test double for the CLI. Real Kiri and real Docker Engine are additional, and Hearth still reaches both through that same CLI.
-- `crates/kit`, `crates/ui`, and `crates/proto` stay shared with Beacon. Phases that touch `kit` re-run Beacon's checks. `proto::net` is Beacon's and these phases do not change it.
 - Alerts and ntfy (`crates/kit/src/notify.rs`). CasaOS's in-UI notify log is already covered by Hearth's event list.
 
 ## Dependencies the phases add

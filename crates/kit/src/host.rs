@@ -1,7 +1,6 @@
 //! The machine's own programs and files: find a program, run it, write a
-//! file with the right mode, and keep a folder of generated units in step.
-//! Beacon uses these for the network and Hearth's privileged helper for
-//! disks and shares.
+//! file with the right mode. Hearth's privileged helper uses these for disks
+//! and shares.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -82,46 +81,6 @@ pub fn write(path: &Path, text: &str, secret: bool) -> Result<(), String> {
     written.map_err(describe)
 }
 
-/// Makes `dir` hold exactly `units` among the files whose names start with
-/// `prefix`: writes each `(name, text)` and deletes the caller's files the
-/// list no longer names. Files without the prefix belong to someone else
-/// and are left alone. `secret` says which names get the secret mode, and
-/// `secret_group`, if given, is the group each secret file is handed to as
-/// soon as it is written, so the service that reads it can. What was done
-/// goes into `log` line by line, also when a later write fails.
-pub fn sync_units(
-    dir: &Path,
-    prefix: &str,
-    units: &[(String, String)],
-    secret: impl Fn(&str) -> bool,
-    secret_group: Option<&str>,
-    log: &mut Vec<String>,
-) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = name.starts_with(prefix);
-            if ours && !units.iter().any(|(wanted, _)| *wanted == name) {
-                let _ = std::fs::remove_file(entry.path());
-                log.push(format!("Removed {name}."));
-            }
-        }
-    }
-    for (name, text) in units {
-        let path = dir.join(name);
-        let secret = secret(name);
-        write(&path, text, secret)?;
-        if let (true, Some(group)) = (secret, secret_group) {
-            let _ = std::process::Command::new(find("chgrp").unwrap_or_else(|| "chgrp".into()))
-                .args([group, &path.to_string_lossy()])
-                .status();
-        }
-    }
-    log.push(format!("Wrote {} units to {}.", units.len(), dir.display()));
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,47 +132,16 @@ mod tests {
     }
 
     #[test]
-    fn units_are_synced_and_others_left_alone() {
+    fn a_written_secret_is_kept_from_others() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("hearth-kit-units-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("hearth-kit-write-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("10-me-old.network"), "old").unwrap();
-        std::fs::write(dir.join("20-other.network"), "theirs").unwrap();
-        let units = vec![
-            ("10-me-lan.network".to_owned(), "lan".to_owned()),
-            ("10-me-wg.netdev".to_owned(), "key".to_owned()),
-        ];
-        let mut log = Vec::new();
-        sync_units(
-            &dir,
-            "10-me-",
-            &units,
-            |name| name.ends_with(".netdev"),
-            None,
-            &mut log,
-        )
-        .unwrap();
-        assert_eq!(
-            log.first().map(String::as_str),
-            Some("Removed 10-me-old.network.")
-        );
-        assert!(!dir.join("10-me-old.network").exists());
-        assert_eq!(
-            std::fs::read_to_string(dir.join("20-other.network")).unwrap(),
-            "theirs"
-        );
-        let mode = |name: &str| {
-            std::fs::metadata(dir.join(name))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        assert_eq!(
-            (mode("10-me-lan.network"), mode("10-me-wg.netdev")),
-            (0o644, 0o640)
-        );
+        for (name, secret, wanted) in [("plain", false, 0o644), ("key", true, 0o640)] {
+            let path = dir.join(name);
+            write(&path, "text", secret).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, wanted, "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

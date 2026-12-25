@@ -9,9 +9,6 @@ The types are defined in Rust in `crates/proto/src/lib.rs` (`ServerMsg`,
 `ClientMsg`, `Snapshot`, `App`, `Storage`, ...). That file is the source of
 truth; this page says how to reach it.
 
-This repo also carries a copy of Beacon (`crates/beacond`, port 8788); its
-API is the one in Beacon's own `docs/api.md`, with the same login scheme.
-
 ## Base URL
 
 - Installed with `scripts/install.sh`: `http://<server>:80`, or
