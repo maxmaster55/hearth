@@ -118,6 +118,14 @@ main{padding-bottom:calc(110px + var(--bar))}
 /* The jobs panel steps over the toast, which sits higher here. */
 body:has(.toast.on) .jobs{bottom:calc(170px + var(--bar))}
 
+.sheet pre.wrap{white-space:pre-wrap;overflow-wrap:anywhere}
+/* The way traffic goes with a remote server: home, provider, websites. */
+.way{margin:0;display:flex;align-items:center;gap:12px;border-radius:20px;background:color-mix(in srgb,var(--s2) 45%,transparent);padding:16px 20px}
+.way>div{flex:1 1 0;min-width:0}
+.way dt{font-size:var(--t-xs);font-weight:600;color:var(--faint)}
+.way dd{margin:2px 0 0;font-weight:700;overflow-wrap:anywhere}
+.way i{flex:none;color:var(--link)}
+.way svg{display:block;width:20px;height:20px}
 @media (hover:hover) and (pointer:fine){
   .item:hover .blob{border-radius:50%}
   .sub-link:not([aria-current="page"]):hover{background:var(--s2)}
@@ -138,6 +146,8 @@ body:has(.toast.on) .jobs{bottom:calc(170px + var(--bar))}
   .sub-link{flex:none}
   .sub-head{display:none}
   .item .rate{flex-basis:auto}
+  .way{flex-direction:column;align-items:stretch}
+  .way svg{transform:rotate(90deg)}
   .setrow:has(.times){flex-wrap:wrap}
   .setrow:has(.times)>div:first-child{flex:1 1 100%}
   .setrow .times{flex:1 1 100%}

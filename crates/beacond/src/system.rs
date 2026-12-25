@@ -10,13 +10,16 @@ use std::time::{Duration, Instant};
 pub use hearth_kit::host::is_root;
 use hearth_kit::host::{find, output, write};
 
-use hearth_proto::net::{Band, Config, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE};
+use hearth_proto::net::{
+    Band, Config, Medium, Probe, Tool, GUEST_BRIDGE, LAN_BRIDGE, TUNNEL_IFACE, VPN_IFACE,
+};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::demo::Demo;
 use crate::observe::{self, Observed};
 use crate::render::{self, Rendered, TABLE};
+use crate::tunnel;
 
 /// Where systemd-networkd reads units that last until the next boot. Using
 /// it means removing Beacon and rebooting gives the machine back untouched.
@@ -82,6 +85,7 @@ impl System {
         match self {
             System::Real(real) => {
                 real.shape().await;
+                real.steer().await;
                 real.supervise().await
             }
             System::Demo(_) => Vec::new(),
@@ -93,6 +97,23 @@ impl System {
         match self {
             System::Real(real) => real.failing().await,
             System::Demo(_) => Vec::new(),
+        }
+    }
+
+    /// Sends a lookup through the remote server and times it.
+    pub async fn probe_tunnel(&self) -> Option<f32> {
+        match self {
+            System::Real(_) => tunnel::probe().await,
+            System::Demo(demo) => demo.ping().map(|ms| ms + 137.0),
+        }
+    }
+
+    /// Lets traffic meant for the remote server out the normal way, or
+    /// stops that again. True when something changed.
+    pub async fn bypass_tunnel(&self, config: &Config, bypass: bool) -> Result<bool, String> {
+        match self {
+            System::Real(real) => real.bypass_tunnel(config, bypass).await,
+            System::Demo(_) => Ok(false),
         }
     }
 
@@ -140,7 +161,7 @@ impl System {
     }
 }
 
-const TOOLS: [(&str, &str); 7] = [
+const TOOLS: [(&str, &str); 8] = [
     ("networkctl", "setting up network ports (systemd-networkd)"),
     ("nft", "the firewall and sharing the internet connection"),
     ("dnsmasq", "handing out addresses, DNS and blocking"),
@@ -148,6 +169,7 @@ const TOOLS: [(&str, &str); 7] = [
     ("iw", "listing Wi-Fi devices and their signal"),
     ("wg", "showing which VPN devices are connected"),
     ("tc", "fair sharing"),
+    ("sing-box", "the remote server"),
 ];
 
 /// A program Beacon keeps running, and the settings it was started with.
@@ -263,6 +285,11 @@ struct Children {
     dnsmasq: Service,
     hostapd: Service,
     pppd: Service,
+    sing_box: Service,
+    /// Traffic for the remote server goes out the normal way for now.
+    bypassed: bool,
+    /// The number of the tunnel's port when it was last given its route.
+    steered: Option<u32>,
     /// The queues to have on the ports, and the number of the interface each
     /// was last put on: ppp0 is a new one after every reconnect.
     tc: Vec<Vec<String>>,
@@ -294,7 +321,7 @@ fn is_ours(cmdline: &[u8], run: &str) -> bool {
         .map(String::from_utf8_lossy)
         .collect();
     let program = words[0].rsplit('/').next().unwrap_or_default();
-    matches!(program, "dnsmasq" | "hostapd" | "pppd")
+    matches!(program, "dnsmasq" | "hostapd" | "pppd" | "sing-box")
         && words[1..].iter().any(|word| {
             let file = word.rsplit('=').next().unwrap_or_default();
             file.strip_prefix(run).is_some_and(|rest| rest.starts_with('/'))
@@ -490,15 +517,18 @@ impl Real {
                 dnsmasq,
                 hostapd,
                 pppd,
+                sing_box,
                 ..
             } = &mut *children;
-            for service in [dnsmasq, hostapd, pppd] {
+            for service in [dnsmasq, hostapd, pppd, sing_box] {
                 service.stop().await;
                 service.wanted.clear();
                 service.quick_stops = 0;
             }
             children.tc.clear();
             children.shaped.clear();
+            children.steered = None;
+            let _ = tunnel::steer(false, false).await;
             log.push("Nothing to run until an internet port and a home port are chosen.".into());
             return Ok(log);
         }
@@ -556,19 +586,8 @@ impl Real {
         if !blocklist.exists() {
             write(&blocklist, "", false)?;
         }
-        let conf = self.run.join("dnsmasq.conf");
-        write(&conf, &rendered.dnsmasq, false)?;
-        let wanted = vec![
-            "dnsmasq".to_owned(),
-            "--keep-in-foreground".to_owned(),
-            format!("--conf-file={}", conf.display()),
-            format!("--pid-file={}", self.run.join("dnsmasq.pid").display()),
-        ];
-        if children
-            .dnsmasq
-            .want(wanted, rendered.dnsmasq.clone())
-            .await?
-        {
+        children.bypassed = false;
+        if self.start_dnsmasq(&mut children, &rendered.dnsmasq).await? {
             log.push("Started dnsmasq.".into());
         }
         match &rendered.hostapd {
@@ -602,6 +621,28 @@ impl Real {
                 children.pppd.want(Vec::new(), String::new()).await?;
             }
         }
+        match &rendered.tunnel {
+            Some(text) => {
+                let conf = self.run.join("sing-box.json");
+                write(&conf, text, true)?;
+                let conf = conf.to_string_lossy().into_owned();
+                if find("sing-box").is_some() {
+                    output("sing-box", &["--disable-color", "check", "-c", &conf]).await?;
+                }
+                let wanted = ["sing-box", "--disable-color", "run", "-c", &conf];
+                let wanted = wanted.map(str::to_owned).to_vec();
+                if children.sing_box.want(wanted, text.clone()).await? {
+                    log.push("Started sing-box.".into());
+                }
+            }
+            None => {
+                children.sing_box.want(Vec::new(), String::new()).await?;
+                let _ = std::fs::remove_file(self.run.join("sing-box.json"));
+                let _ = tunnel::steer(false, false).await;
+            }
+        }
+        // `steer` sends traffic there as soon as its port exists.
+        children.steered = None;
         children.tc.clone_from(&rendered.tc);
         children.shaped.clear();
         for line in &rendered.tc {
@@ -622,7 +663,61 @@ impl Real {
                 Err(e) => return Err(e),
             }
         }
+        drop(children);
+        // networkd's reload took our routing rules away.
+        self.steer().await;
         Ok(log)
+    }
+
+    /// Writes dnsmasq's settings and starts it with them, if they are new.
+    async fn start_dnsmasq(&self, children: &mut Children, text: &str) -> Result<bool, String> {
+        let conf = self.run.join("dnsmasq.conf");
+        write(&conf, text, false)?;
+        let wanted = vec![
+            "dnsmasq".to_owned(),
+            "--keep-in-foreground".to_owned(),
+            format!("--conf-file={}", conf.display()),
+            format!("--pid-file={}", self.run.join("dnsmasq.pid").display()),
+        ];
+        children.dnsmasq.want(wanted, text.to_owned()).await
+    }
+
+    /// Keeps marked traffic going into the tunnel: its port is a new one
+    /// each time sing-box starts, and others can take our rules away.
+    async fn steer(&self) {
+        let mut children = self.children.lock().await;
+        if children.sing_box.wanted.is_empty() || children.bypassed {
+            return;
+        }
+        let Some(index) = ifindex(TUNNEL_IFACE) else {
+            children.steered = None;
+            return;
+        };
+        let new = children.steered != Some(index);
+        match tunnel::steer(true, new).await {
+            Ok(()) => children.steered = Some(index),
+            // Without its route, marked traffic is refused or goes the
+            // normal way, as was chosen. Tried again in two seconds.
+            Err(e) => hearth_kit::log!("{e}"),
+        }
+    }
+
+    async fn bypass_tunnel(&self, config: &Config, bypass: bool) -> Result<bool, String> {
+        let mut children = self.children.lock().await;
+        if children.bypassed == bypass || children.sing_box.wanted.is_empty() {
+            return Ok(false);
+        }
+        if bypass {
+            tunnel::steer(false, false).await?;
+        }
+        children.bypassed = bypass;
+        children.steered = None;
+        let far = !bypass && tunnel::carries_dns(config);
+        let text = render::dnsmasq(config, &self.run, far);
+        self.start_dnsmasq(&mut children, &text).await?;
+        drop(children);
+        self.steer().await;
+        Ok(true)
     }
 
     /// Puts the queues on a port that came, or came back, since they were
@@ -745,9 +840,15 @@ impl Real {
             dnsmasq,
             hostapd,
             pppd,
+            sing_box,
             ..
         } = &mut *children;
-        for (name, service) in [("dnsmasq", dnsmasq), ("hostapd", hostapd), ("pppd", pppd)] {
+        for (name, service) in [
+            ("dnsmasq", dnsmasq),
+            ("hostapd", hostapd),
+            ("pppd", pppd),
+            ("sing-box", sing_box),
+        ] {
             // One that keeps stopping is an alert, not news every time.
             if matches!(service.ensure(), Ok(true)) && service.quick_stops < FAILING_AFTER {
                 restarted.push(name);
@@ -762,6 +863,7 @@ impl Real {
             ("dnsmasq", &children.dnsmasq),
             ("hostapd", &children.hostapd),
             ("pppd", &children.pppd),
+            ("sing-box", &children.sing_box),
         ]
         .into_iter()
         .filter(|(_, service)| service.quick_stops >= FAILING_AFTER)

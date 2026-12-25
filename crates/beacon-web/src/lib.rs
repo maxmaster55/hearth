@@ -219,12 +219,16 @@ impl App {
                 self.ask_for_lists();
             }
             ServerMsg::Snapshot(snapshot) => {
+                let server_news = self.snap.tunnel != snapshot.tunnel;
                 self.snap = snapshot;
                 if !self.entered {
                     self.entered = true;
                     self.enter_page();
                 }
                 self.render_live();
+                if server_news && self.page == "settings" && self.arg == "server" {
+                    self.render_settings_page();
+                }
             }
             ServerMsg::Staged(staged) => {
                 let fresh = staged.draft != self.draft;

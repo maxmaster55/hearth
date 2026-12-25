@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, Timelike};
 use hearth_proto::net::{
-    Config, Ddns, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role, Snapshot, Tool,
-    GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
+    Config, Ddns, Fallback, FirewallStats, HistoryPoint, Internet, Link, PeerStatus, Role,
+    Snapshot, Tool, TunnelState, TunnelStatus, GUEST_BRIDGE, LAN_BRIDGE, VPN_IFACE,
 };
 use hearth_proto::{Alert, Level};
 
@@ -86,6 +86,31 @@ impl Line {
         }
         let lost = self.answered.iter().filter(|ok| !**ok).count();
         lost as f32 * 100.0 / self.answered.len() as f32
+    }
+}
+
+/// Asks something through the remote server every few seconds, and lets
+/// traffic out the normal way while it does not answer, if that was chosen.
+pub async fn tunnel_loop(shared: Arc<Shared>) {
+    loop {
+        let config = shared.stage.lock().unwrap().applied().clone();
+        if config.tunnel.enabled && render::active(&config) {
+            let reply = shared.system.probe_tunnel().await;
+            let _guard = shared.applying.lock().await;
+            // Other settings can have come in while the answer was awaited.
+            let same = shared.stage.lock().unwrap().applied().tunnel == config.tunnel;
+            if same {
+                let bypass = {
+                    let mut health = shared.tunnel.lock().unwrap();
+                    health.note(&config.tunnel, reply);
+                    health.bypass(&config.tunnel)
+                };
+                if let Err(message) = shared.system.bypass_tunnel(&config, bypass).await {
+                    hearth_kit::log!("{message}");
+                }
+            }
+        }
+        tokio::time::sleep(PING_EVERY).await;
     }
 }
 
@@ -204,6 +229,23 @@ pub fn evaluate(
             ),
         );
     }
+    if active && snapshot.tunnel.state == TunnelState::Down {
+        let title = config.tunnel.title();
+        let (level, text) = match config.tunnel.fallback {
+            Fallback::Block => (
+                Level::Critical,
+                format!("{title} is not answering, so the devices that use it have no internet. Beacon keeps trying."),
+            ),
+            Fallback::Direct => (
+                Level::Warn,
+                format!("{title} is not answering, so traffic goes out the normal way and your own address shows. Beacon keeps trying."),
+            ),
+        };
+        // While the internet is down there is no more to say.
+        if snapshot.internet.up {
+            add("tunnel".into(), level, text);
+        }
+    }
     if let Some(message) = trouble.apply.as_ref().filter(|_| demo || root) {
         add(
             "apply".into(),
@@ -232,6 +274,7 @@ pub fn evaluate(
         ("dnsmasq", active),
         ("hostapd", config.wifi.enabled),
         ("tc", config.qos.enabled),
+        ("sing-box", config.tunnel.enabled),
     ];
     for (name, needed) in wanted {
         if needed && missing(name) {
@@ -447,6 +490,14 @@ pub async fn observe_loop(shared: Arc<Shared>) {
             shared.emit(format!("{name} had stopped and was started again."));
         }
 
+        let tunnel = {
+            let health = shared.tunnel.lock().unwrap();
+            let state = health.state(&config.tunnel);
+            TunnelStatus {
+                state,
+                latency_ms: health.latency_ms.filter(|_| state == TunnelState::Up),
+            }
+        };
         let mut snapshot = Snapshot {
             host: std::fs::read_to_string("/proc/sys/kernel/hostname")
                 .map(|s| s.trim().to_owned())
@@ -461,6 +512,7 @@ pub async fn observe_loop(shared: Arc<Shared>) {
                 connections: seen.connections,
             },
             peers,
+            tunnel,
             alerts: Vec::new(),
         };
         let root = match &shared.system {

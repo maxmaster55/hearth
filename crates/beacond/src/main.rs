@@ -16,6 +16,7 @@ mod ops;
 mod render;
 mod stage;
 mod system;
+mod tunnel;
 mod validate;
 mod watch;
 mod ws;
@@ -56,6 +57,9 @@ pub struct Shared {
     pub registry: Mutex<devices::Registry>,
     pub dns: Mutex<dnslog::DnsLog>,
     pub line: Mutex<watch::Line>,
+    pub tunnel: Mutex<tunnel::Health>,
+    /// Held while a remote server is being tried out.
+    pub testing: tokio::sync::Mutex<()>,
     /// The bedtime set last given to the firewall; `None` forces a resend.
     pub asleep_sent: Mutex<Option<Vec<String>>>,
     pub lists_changed: tokio::sync::Notify,
@@ -167,6 +171,9 @@ fn render_to(
     if let Some(text) = rendered.pppd {
         files.push(("pppd.conf".to_owned(), text));
     }
+    if let Some(text) = rendered.tunnel {
+        files.push(("sing-box.json".to_owned(), text));
+    }
     files.extend(rendered.networkd);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     for (name, text) in &files {
@@ -267,6 +274,8 @@ async fn main() {
         registry: Mutex::new(registry),
         dns: Mutex::default(),
         line: Mutex::default(),
+        tunnel: Mutex::default(),
+        testing: tokio::sync::Mutex::default(),
         asleep_sent: Mutex::new(None),
         lists_changed: tokio::sync::Notify::new(),
         run,
@@ -276,6 +285,7 @@ async fn main() {
     stage::start(&shared).await;
     tokio::spawn(watch::observe_loop(shared.clone()));
     tokio::spawn(watch::latency_loop(shared.clone()));
+    tokio::spawn(watch::tunnel_loop(shared.clone()));
     tokio::spawn(watch::lists_loop(shared.clone()));
     tokio::spawn(watch::ddns_loop(shared.clone()));
 

@@ -5,7 +5,8 @@
 use std::sync::Mutex;
 
 use hearth_proto::net::{
-    Action, Config, Forward, Link, Medium, Peer, Proto, Record, Rule, Zone, LAN_BRIDGE, VPN_IFACE,
+    Action, Config, Forward, Link, Medium, Peer, Proto, Record, Rule, Tunnel, Zone,
+    LAN_BRIDGE, VPN_IFACE,
 };
 
 use crate::keys;
@@ -370,6 +371,16 @@ pub fn sample_config() -> Config {
             enabled: true,
         },
     ];
+    // Filled in, and left off: the demo opens on an ordinary home.
+    config.tunnel = Tunnel {
+        name: "Dubai".into(),
+        host: "203.0.113.24".into(),
+        sni: "www.example.com".into(),
+        id: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
+        public_key: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0".into(),
+        short_id: "0123abcd".into(),
+        ..Tunnel::default()
+    };
     config.rule_mut("d4:5d:64:1a:90:10").fixed_ip = "192.168.1.10".into();
     config.rule_mut("a8:23:fe:91:0c:5e").fixed_ip = "192.168.1.42".into();
     crate::validate::check(config).expect("the sample settings are valid")

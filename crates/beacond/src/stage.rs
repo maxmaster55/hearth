@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use hearth_kit::stage::{apply_or_restore, confirm_time, Staged};
-use hearth_proto::net::{Config, ServerMsg};
+use hearth_proto::net::{Config, ServerMsg, KEY_KEPT};
 
 use crate::db::Store;
 use crate::{blocklist, demo, keys, validate, Shared};
@@ -71,9 +71,12 @@ impl Stage {
     }
 }
 
-/// The server's WireGuard key stays on the server.
+/// The WireGuard key and the SSH key stay on the server.
 fn redact(mut config: Config) -> Config {
     config.vpn.private_key.clear();
+    if !config.tunnel.private_key.is_empty() {
+        config.tunnel.private_key = KEY_KEPT.into();
+    }
     config
 }
 
@@ -110,6 +113,9 @@ pub fn set_draft(shared: &Shared, mut config: Config) -> Result<(), String> {
             config.vpn.private_key = keys::pair().0;
         }
         config.vpn.public_key = keys::public_of(&config.vpn.private_key).unwrap_or_default();
+        if config.tunnel.private_key == KEY_KEPT {
+            config.tunnel.private_key = stage.draft.tunnel.private_key.clone();
+        }
         let config = validate::check(config)?;
         validate::conflicts(&config)?;
         let json = serde_json::to_string(&config).expect("configurations serialise");

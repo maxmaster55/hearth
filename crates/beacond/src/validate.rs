@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use hearth_proto::net::{Band, Config, DeviceRule, Proto, WanMode, Zone};
+use hearth_proto::net::{
+    Band, Config, DeviceRule, Fallback, Proto, Tunnel, TunnelKind, TunnelUse, WanMode, Zone,
+};
 
 /// An IPv4 network: address and prefix length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -501,6 +503,8 @@ pub fn check(mut config: Config) -> Result<Config, String> {
         }
     }
 
+    check_tunnel(&mut config.tunnel)?;
+
     // ---- The rest ----
     if config.qos.enabled && (config.qos.down_mbit == 0 || config.qos.up_mbit == 0) {
         return Err("Fair sharing needs your line's real download and upload speeds.".into());
@@ -633,6 +637,92 @@ pub fn conflicts(config: &Config) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Tidies the remote server's details, and checks them when it is used.
+/// Until then they may be half filled in.
+fn check_tunnel(tunnel: &mut Tunnel) -> Result<(), String> {
+    let refuse = |what: &str| Err(format!("Remote server: {what}"));
+    for text in [
+        &mut tunnel.name,
+        &mut tunnel.host,
+        &mut tunnel.sni,
+        &mut tunnel.id,
+        &mut tunnel.public_key,
+        &mut tunnel.short_id,
+        &mut tunnel.path,
+        &mut tunnel.host_header,
+        &mut tunnel.user,
+        &mut tunnel.host_key,
+    ] {
+        *text = text.trim().to_owned();
+        if text.len() > 2000 || text.chars().any(char::is_control) {
+            return refuse("one of its details is not a single line of text.");
+        }
+    }
+    if !tunnel.name.is_empty() && !label_ok(&tunnel.name) {
+        return refuse("give it a short name without quotes.");
+    }
+    tunnel.host = tunnel.host.trim_matches(['[', ']']).to_ascii_lowercase();
+    tunnel.sni = tunnel.sni.to_ascii_lowercase();
+    tunnel.host_header = tunnel.host_header.to_ascii_lowercase();
+    // As `ssh-keyscan` prints it: the server, the kind of key, the key.
+    let words: Vec<&str> = tunnel.host_key.split_whitespace().collect();
+    if let Some(at) = words
+        .iter()
+        .position(|word| word.starts_with("ssh-") || word.starts_with("ecdsa-"))
+    {
+        tunnel.host_key = words[at..].iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    }
+    if !tunnel.enabled {
+        return Ok(());
+    }
+    if let Some(what) = tunnel.missing() {
+        return refuse(&format!("fill in {what} first."));
+    }
+    if !name_ok(&tunnel.host) && tunnel.host.parse::<IpAddr>().is_err() {
+        return refuse("its address must be a name or an address, without a port.");
+    }
+    let named = |text: &str| text.is_empty() || name_ok(text);
+    if tunnel.kind != TunnelKind::Ssh && !named(&tunnel.sni) {
+        return refuse("the site name to show must look like www.example.com.");
+    }
+    let hex = |text: &str| text.chars().all(|c| c.is_ascii_hexdigit());
+    let uuid = |text: &str| {
+        let sizes: Vec<usize> = text.split('-').map(str::len).collect();
+        sizes == [8, 4, 4, 4, 12] && hex(&text.replace('-', ""))
+    };
+    match tunnel.kind {
+        TunnelKind::Reality | TunnelKind::Websocket if !uuid(&tunnel.id) => refuse(
+            "the user ID must look like b831381d-6324-4d53-ad4f-8cda48b30811.",
+        ),
+        TunnelKind::Reality
+            if tunnel.public_key.len() != 43
+                || !tunnel
+                    .public_key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) =>
+        {
+            refuse("the public key must be 43 letters, digits, - and _.")
+        }
+        TunnelKind::Reality
+            if !hex(&tunnel.short_id)
+                || tunnel.short_id.len() > 16
+                || tunnel.short_id.len() % 2 != 0 =>
+        {
+            refuse("the short ID must be up to 16 digits and letters a to f, in pairs.")
+        }
+        TunnelKind::Websocket if !tunnel.path.starts_with('/') => {
+            refuse("the path must start with /.")
+        }
+        TunnelKind::Websocket if !named(&tunnel.host_header) => {
+            refuse("the Host header must look like www.example.com.")
+        }
+        TunnelKind::Ssh if tunnel.host_key.split(' ').count() != 2 => refuse(
+            "the host key must look like ssh-ed25519 AAAA… The command ssh-keyscan shows it.",
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn check_ssid(ssid: &str, what: &str) -> Result<(), String> {
@@ -875,6 +965,57 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
         |p| p.name.clone(),
     );
 
+    let (a, b) = (&old.tunnel, &new.tunnel);
+    d.switch("Remote server", a.enabled, b.enabled);
+    d.text("Remote server's name", &a.name, &b.name);
+    if a.kind != b.kind {
+        let word = |kind: TunnelKind| match kind {
+            TunnelKind::Reality => "REALITY",
+            TunnelKind::Websocket => "WebSocket",
+            TunnelKind::Trojan => "Trojan",
+            TunnelKind::Ssh => "SSH",
+        };
+        d.0.push(format!(
+            "Kind of tunnel: {} to {}",
+            word(a.kind),
+            word(b.kind)
+        ));
+    }
+    d.text("Remote server's address", &a.host, &b.host);
+    d.value("Remote server's port", &a.port, &b.port);
+    d.text("Site name shown (SNI)", &a.sni, &b.sni);
+    d.text("Path on the remote server", &a.path, &b.path);
+    d.text("Host header", &a.host_header, &b.host_header);
+    d.text("Login on the remote server", &a.user, &b.user);
+    let login = |t: &Tunnel| {
+        [&t.id, &t.password, &t.private_key, &t.short_id].map(String::clone)
+    };
+    if login(a) != login(b) || a.vision != b.vision {
+        d.0.push("Login for the remote server changed".into());
+    }
+    d.secret("Remote server's public key", &a.public_key, &b.public_key);
+    d.secret("Remote server's host key", &a.host_key, &b.host_key);
+    if a.who != b.who {
+        d.0.push(format!(
+            "Through the remote server: {}",
+            match b.who {
+                TunnelUse::Everyone => "every device",
+                TunnelUse::Chosen => "only chosen devices",
+            }
+        ));
+    }
+    d.switch("Guests through the remote server", a.guests, b.guests);
+    if a.fallback != b.fallback {
+        d.0.push(format!(
+            "Without the remote server: {}",
+            match b.fallback {
+                Fallback::Block => "no internet",
+                Fallback::Direct => "the normal way out",
+            }
+        ));
+    }
+    d.switch("Looking names up through the remote server", a.dns, b.dns);
+
     let (a, b) = (&old.qos, &new.qos);
     d.switch("Fair sharing", a.enabled, b.enabled);
     d.value("Line download speed in Mb/s", &a.down_mbit, &b.down_mbit);
@@ -941,6 +1082,11 @@ pub fn changes(old: &Config, new: &Config, name_of: &dyn Fn(&str) -> String) -> 
             &format!("{who}: speed limit"),
             &limit(before),
             &limit(after),
+        );
+        d.switch(
+            &format!("{who}: remote server"),
+            before.tunnel,
+            after.tunnel,
         );
     }
     if d.0.is_empty() && old != new {
@@ -1160,5 +1306,51 @@ mod tests {
         assert_eq!(clock_minutes("23:05"), Some(23 * 60 + 5));
         assert_eq!(clock_minutes("24:00"), None);
         assert_eq!(clock_minutes("7:00"), None);
+    }
+
+    #[test]
+    fn a_remote_server_is_checked_once_it_is_used() {
+        let mut config = sample();
+        config.tunnel.host = " VPN.example.org ".into();
+        config.tunnel.host_key = "vpn.example.org ssh-ed25519 AAAAC3Nz comment".into();
+        let mut config = check(config).unwrap();
+        assert_eq!(config.tunnel.host, "vpn.example.org");
+        assert_eq!(config.tunnel.host_key, "ssh-ed25519 AAAAC3Nz");
+        let refused = |config: &Config| check(config.clone()).unwrap_err();
+        config.tunnel.enabled = true;
+        assert!(refused(&config).contains("site name"));
+        config.tunnel.sni = "www.example.com".into();
+        config.tunnel.id = "me".into();
+        config.tunnel.public_key = "A".repeat(43);
+        assert!(refused(&config).contains("user ID"));
+        config.tunnel.id = "b831381d-6324-4d53-ad4f-8cda48b30811".into();
+        assert!(check(config.clone()).is_ok());
+        config.tunnel.short_id = "abc".into();
+        assert!(refused(&config).contains("short ID"));
+        config.tunnel.kind = TunnelKind::Websocket;
+        config.tunnel.path = "tunnel".into();
+        assert!(refused(&config).contains("path"));
+        config.tunnel.kind = TunnelKind::Ssh;
+        assert!(refused(&config).contains("user name"));
+    }
+
+    #[test]
+    fn changes_to_the_remote_server_are_named_without_its_secrets() {
+        let old = sample();
+        let mut new = old.clone();
+        new.tunnel.enabled = true;
+        new.tunnel.password = "hunter2".into();
+        new.tunnel.who = TunnelUse::Chosen;
+        new.rule_mut("aa:bb:cc:dd:ee:ff").tunnel = true;
+        let said = changes(&old, &new, &|_| "TV".into()).join("\n");
+        for line in [
+            "Remote server switched on",
+            "Login for the remote server changed",
+            "Through the remote server: only chosen devices",
+            "TV: remote server switched on",
+        ] {
+            assert!(said.contains(line), "{said}");
+        }
+        assert!(!said.contains("hunter2"));
     }
 }

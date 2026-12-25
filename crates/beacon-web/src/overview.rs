@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 
-use hearth_proto::net::{ClientMsg, HistoryPoint, Role};
+use hearth_proto::net::{
+    ClientMsg, Fallback, HistoryPoint, Role, TunnelState, TunnelUse, TUNNEL_IFACE,
+};
 use hearth_proto::{Level, Range};
 use hearth_ui::anim::{bar_spring, number_spring, Anim};
 use hearth_ui::{chart, dom, fmt};
@@ -118,6 +120,8 @@ impl App {
         let online: Vec<_> = snap.devices.iter().filter(|d| d.online).collect();
         let fresh = snap.devices.iter().filter(|d| d.is_new).count();
         let setup = snap.alerts.iter().any(|a| a.key == "setup");
+        // The settings in use, not the draft.
+        let tunnel = &self.staged.applied.tunnel;
 
         // The story.
         dom::text(
@@ -157,6 +161,14 @@ impl App {
                 "They are running now. Press Keep below, or they are undone when the minute is up."
                     .to_owned(),
             )
+        } else if snap.tunnel.state == TunnelState::Down
+            && tunnel.fallback == Fallback::Block
+            && tunnel.who == TunnelUse::Everyone
+        {
+            (
+                "The remote server is not answering.".to_owned(),
+                "Your own connection works, but nothing goes out without the server. Beacon keeps trying.".to_owned(),
+            )
         } else {
             let headline = match online.len() {
                 0 => "Online. Nobody is home.".to_owned(),
@@ -167,6 +179,12 @@ impl App {
                 Some(ms) => format!("The internet answers in {ms:.0} ms."),
                 None => "The internet is connected.".to_owned(),
             };
+            if snap.tunnel.state == TunnelState::Up {
+                status.push_str(match tunnel.who {
+                    TunnelUse::Everyone => " Your home goes out through the remote server.",
+                    TunnelUse::Chosen => " The devices you chose go out through the remote server.",
+                });
+            }
             status.push_str(match fresh {
                 0 => " Nothing needs you.",
                 1 => " One device you have not seen before has joined.",
@@ -280,6 +298,8 @@ impl App {
                 )
             } else if alert.key == "setup" {
                 r##"<span class="actions"><a class="more" href="#settings/internet">Open Settings</a></span>"##.to_owned()
+            } else if alert.key == "tunnel" {
+                r##"<span class="actions"><a class="more" href="#settings/server">Remote server</a></span>"##.to_owned()
             } else {
                 String::new()
             };
@@ -321,7 +341,26 @@ impl App {
 
         // The connections, by the part each plays.
         let mut links = String::new();
-        for link in snap.links.iter().filter(|l| l.role != Role::Other) {
+        if snap.tunnel.state != TunnelState::Off {
+            let (dot, on, tag) = match snap.tunnel.state {
+                TunnelState::Up => ("", " on", "Up"),
+                TunnelState::Down => (" off", "", "Not answering"),
+                _ => (" off", "", "Connecting"),
+            };
+            let mut detail = tunnel.host.clone();
+            if let Some(ms) = snap.tunnel.latency_ms {
+                detail.push_str(&format!(" · {ms:.0} ms"));
+            }
+            links.push_str(&format!(
+                r##"<div class="item"><span class="dot{dot}"></span><a class="grow" href="#settings/server"><b>Remote server</b><span class="sub">{}</span></a><span class="tag{on}">{tag}</span></div>"##,
+                dom::esc(&detail),
+            ));
+        }
+        for link in snap
+            .links
+            .iter()
+            .filter(|l| l.role != Role::Other && l.name != TUNNEL_IFACE)
+        {
             let (title, tag) = match link.role {
                 Role::Internet => ("Internet", if link.up { "Up" } else { "Down" }),
                 Role::Home if link.name == hearth_proto::net::LAN_BRIDGE => {

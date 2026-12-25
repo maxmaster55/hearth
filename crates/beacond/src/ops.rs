@@ -9,7 +9,7 @@ use hearth_proto::Level;
 
 use crate::db::Store;
 use crate::validate::{mac_norm, name_ok, vpn_net};
-use crate::{keys, render, stage, watch, Shared, NOTIFY_KEY};
+use crate::{keys, render, stage, tunnel, watch, Shared, NOTIFY_KEY};
 
 fn notice(text: impl Into<String>) -> Vec<ServerMsg> {
     vec![ServerMsg::Notice { text: text.into() }]
@@ -50,6 +50,17 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Result<Vec<ServerMs
         ClientMsg::Wake { mac } => wake(shared, &mac),
 
         ClientMsg::AddPeer { name } => add_peer(shared, name),
+        ClientMsg::TunnelLink { link } => {
+            let mut config = shared.stage.lock().unwrap().draft.clone();
+            config.tunnel = tunnel::read_link(&config.tunnel, &link)?;
+            let missing = config.tunnel.missing();
+            stage::set_draft(shared, config)?;
+            Ok(notice(match missing {
+                Some(what) => format!("Filled in from the link. It does not say {what}: add that."),
+                None => "Filled in from the link. Test the connection, then switch it on.".into(),
+            }))
+        }
+        ClientMsg::TestTunnel => test_tunnel(shared).await,
         ClientMsg::Diagnose { probe, target } => diagnose(shared, probe, target),
         ClientMsg::History { range } => {
             let db = shared.db.clone();
@@ -202,6 +213,27 @@ fn wake(shared: &Shared, mac: &str) -> Result<Vec<ServerMsg>, String> {
     )))
 }
 
+/// Tries the remote server in the draft. Nothing at home is changed.
+async fn test_tunnel(shared: &Shared) -> Result<Vec<ServerMsg>, String> {
+    let mut config = shared.stage.lock().unwrap().draft.clone();
+    // Checked as if it were used, which is what the test does.
+    config.tunnel.enabled = true;
+    let config = crate::validate::check(config)?;
+    let _one_at_a_time = shared
+        .testing
+        .try_lock()
+        .map_err(|_| "A test is already running.")?;
+    let took = if shared.system.is_demo() {
+        148.0
+    } else {
+        tunnel::test(&config, &shared.run).await?
+    };
+    Ok(notice(format!(
+        "{} answers. A lookup through it takes {took:.0} ms.",
+        config.tunnel.title()
+    )))
+}
+
 /// Adds a VPN device to the draft and returns the settings it must import.
 fn add_peer(shared: &Shared, name: String) -> Result<Vec<ServerMsg>, String> {
     let name = name.trim().to_owned();
@@ -336,6 +368,14 @@ fn file(config: &Config, kind: FileKind, run: &std::path::Path) -> (String, Stri
                 });
             ("10-beacon-vpn.netdev".into(), text)
         }
+        FileKind::Tunnel => (
+            "sing-box.json".into(),
+            if config.tunnel.enabled {
+                tunnel::settings(&tunnel::without_secrets(config))
+            } else {
+                "The remote server is switched off, so there is no sing-box file.".into()
+            },
+        ),
         FileKind::Export => unreachable!("handled above"),
     }
 }
@@ -357,7 +397,10 @@ mod tests {
 
     #[test]
     fn shown_files_hide_the_vpn_key_but_the_export_is_complete() {
-        let config = demo::sample_config();
+        let mut config = demo::sample_config();
+        config.tunnel.enabled = true;
+        config.tunnel.password = "remote-secret".into();
+        let login = [config.tunnel.id.clone(), config.tunnel.password.clone()];
         let key = config.vpn.private_key.clone();
         let run = std::path::Path::new("/run/beacon");
         for kind in [
@@ -366,9 +409,11 @@ mod tests {
             FileKind::Hostapd,
             FileKind::Networkd,
             FileKind::Wireguard,
+            FileKind::Tunnel,
         ] {
             let (_, text) = file(&config, kind, run);
             assert!(!text.is_empty() && !text.contains(&key), "{kind:?}");
+            assert!(!login.iter().any(|word| text.contains(word)), "{kind:?}");
         }
         assert!(file(&config, FileKind::Wireguard, run)
             .1

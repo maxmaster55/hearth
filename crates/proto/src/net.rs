@@ -9,12 +9,17 @@ use serde::{Deserialize, Serialize};
 pub use crate::{Alert, Event, Job, JobState, Level, Range};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The bridge every home-network port joins.
 pub const LAN_BRIDGE: &str = "br-lan";
 pub const GUEST_BRIDGE: &str = "br-guest";
 pub const VPN_IFACE: &str = "wg0";
+/// The port traffic for the remote server goes into.
+pub const TUNNEL_IFACE: &str = "beacon-tun";
+/// Stands in for a stored SSH key: the server never sends the key itself,
+/// and getting this back means "keep the one stored".
+pub const KEY_KEPT: &str = "(kept)";
 
 // ---- Configuration ----------------------------------------------------------
 
@@ -29,6 +34,7 @@ pub struct Config {
     pub wifi: Wifi,
     pub firewall: Firewall,
     pub vpn: Vpn,
+    pub tunnel: Tunnel,
     pub qos: Qos,
     pub ddns: Ddns,
     pub routes: Vec<Route>,
@@ -354,6 +360,147 @@ impl Default for Vpn {
     }
 }
 
+/// How the remote server is spoken to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelKind {
+    /// VLESS over REALITY: looks like a visit to the site named in `sni`.
+    #[default]
+    Reality,
+    /// VLESS over a WebSocket on a site with its own certificate.
+    Websocket,
+    /// Trojan over TLS, with its own certificate.
+    Trojan,
+    Ssh,
+}
+
+/// What happens when the remote server does not answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fallback {
+    /// Nothing goes out, so nobody sees this home's own address.
+    #[default]
+    Block,
+    /// Traffic goes out the normal way until the server is back.
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelUse {
+    /// Everything on the home network, and devices on the VPN.
+    #[default]
+    Everyone,
+    /// The devices whose rule says so.
+    Chosen,
+}
+
+/// Sends the home's traffic out through a server elsewhere.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tunnel {
+    pub enabled: bool,
+    pub name: String,
+    pub kind: TunnelKind,
+    /// The server's name or address.
+    pub host: String,
+    pub port: u16,
+    /// The site name sent in the open when connecting. With REALITY, any
+    /// site the server was set up for; otherwise the certificate's name,
+    /// and empty for `host`.
+    pub sni: String,
+    /// The user ID, for REALITY and WebSocket.
+    pub id: String,
+    /// For Trojan, or for SSH without a key.
+    pub password: String,
+    /// REALITY: the server's public key and the short ID.
+    pub public_key: String,
+    pub short_id: String,
+    /// REALITY: whether the server expects the Vision flow.
+    pub vision: bool,
+    /// WebSocket: the path, and the Host header when it is not `sni`.
+    pub path: String,
+    pub host_header: String,
+    /// SSH: the login, its private key and the server's own public key.
+    pub user: String,
+    pub private_key: String,
+    pub host_key: String,
+    pub who: TunnelUse,
+    pub guests: bool,
+    pub fallback: Fallback,
+    /// Look names up from the server too.
+    pub dns: bool,
+}
+
+impl Default for Tunnel {
+    fn default() -> Tunnel {
+        Tunnel {
+            enabled: false,
+            name: String::new(),
+            kind: TunnelKind::Reality,
+            host: String::new(),
+            port: 443,
+            sni: String::new(),
+            id: String::new(),
+            password: String::new(),
+            public_key: String::new(),
+            short_id: String::new(),
+            vision: true,
+            path: "/".into(),
+            host_header: String::new(),
+            user: String::new(),
+            private_key: String::new(),
+            host_key: String::new(),
+            who: TunnelUse::Everyone,
+            guests: false,
+            fallback: Fallback::Block,
+            dns: true,
+        }
+    }
+}
+
+impl Tunnel {
+    /// The first thing that has to be filled in before it can be used.
+    pub fn missing(&self) -> Option<&'static str> {
+        let secure = matches!(self.kind, TunnelKind::Websocket | TunnelKind::Trojan);
+        let uuid = matches!(self.kind, TunnelKind::Reality | TunnelKind::Websocket);
+        let reality = self.kind == TunnelKind::Reality;
+        let ssh = self.kind == TunnelKind::Ssh;
+        let by_address = self.host.parse::<std::net::IpAddr>().is_ok();
+        [
+            (self.host.is_empty(), "the server's address"),
+            (self.port == 0, "the server's port"),
+            (
+                self.sni.is_empty() && (reality || (secure && by_address)),
+                "the site name to show",
+            ),
+            (uuid && self.id.is_empty(), "the user ID"),
+            (reality && self.public_key.is_empty(), "the server's public key"),
+            (
+                self.kind == TunnelKind::Trojan && self.password.is_empty(),
+                "the password",
+            ),
+            (ssh && self.user.is_empty(), "the user name"),
+            (
+                ssh && self.password.is_empty() && self.private_key.is_empty(),
+                "a password or a private key",
+            ),
+            (ssh && self.host_key.is_empty(), "the server's host key"),
+        ]
+        .into_iter()
+        .find_map(|(missing, what)| missing.then_some(what))
+    }
+
+    /// What to call the server.
+    pub fn title(&self) -> &str {
+        if self.name.is_empty() {
+            "The remote server"
+        } else {
+            &self.name
+        }
+    }
+}
+
 /// Shares the line fairly when it is full, given its real speeds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -398,6 +545,8 @@ pub struct DeviceRule {
     pub bed_to: String,
     /// 0 for no limit.
     pub limit_mbit: u32,
+    /// Goes out through the remote server, when only chosen devices do.
+    pub tunnel: bool,
 }
 
 impl DeviceRule {
@@ -412,7 +561,11 @@ impl DeviceRule {
 
     /// True when it says nothing, so it need not be kept.
     pub fn is_empty(&self) -> bool {
-        self.fixed_ip.is_empty() && !self.blocked && !self.bedtime && self.limit_mbit == 0
+        self.fixed_ip.is_empty()
+            && !self.blocked
+            && !self.bedtime
+            && self.limit_mbit == 0
+            && !self.tunnel
     }
 }
 
@@ -561,6 +714,25 @@ pub struct PeerStatus {
     pub today: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelState {
+    #[default]
+    Off,
+    /// Started, and nothing has come back yet.
+    Connecting,
+    Up,
+    Down,
+}
+
+/// How the remote server is doing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TunnelStatus {
+    pub state: TunnelState,
+    /// How long a lookup through it takes.
+    pub latency_ms: Option<f32>,
+}
+
 /// Everything the page shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -572,6 +744,7 @@ pub struct Snapshot {
     pub dns: DnsStats,
     pub firewall: FirewallStats,
     pub peers: Vec<PeerStatus>,
+    pub tunnel: TunnelStatus,
     /// Problems that are true right now, worst first.
     pub alerts: Vec<Alert>,
 }
@@ -634,6 +807,7 @@ pub enum FileKind {
     Hostapd,
     Networkd,
     Wireguard,
+    Tunnel,
     /// The whole configuration as JSON, for keeping a copy.
     Export,
 }
@@ -741,6 +915,12 @@ pub enum ClientMsg {
     AddPeer {
         name: String,
     },
+    /// Fill the remote server's details in from a link.
+    TunnelLink {
+        link: String,
+    },
+    /// Try the draft's remote server without applying anything.
+    TestTunnel,
     Diagnose {
         probe: Probe,
         target: String,
