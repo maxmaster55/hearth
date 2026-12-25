@@ -374,6 +374,9 @@ The helper uses only the domain in its own file. Also:
   local names, Wi-Fi with a guest network, WireGuard VPN with QR codes,
   fair sharing (SQM), a dynamic name, static routes, diagnostics, alerts,
   backup and earlier versions.
+- **Remote server.** Sends the whole home, or the devices you choose,
+  through a server you rent elsewhere. See
+  [below](#going-out-through-a-remote-server).
 - **Go anywhere.** Ctrl+K (Cmd+K) jumps to any device, page or section.
 
 | Firewall | Settings |
@@ -398,6 +401,7 @@ version you can load again.
 | Wi-Fi | A `hostapd` that `beacond` runs |
 | PPPoE | A `pppd` that `beacond` runs |
 | Fair sharing | `tc` with CAKE on the internet port and the home bridge |
+| Remote server | A `sing-box` that `beacond` runs, a `beacon-tun` device, and routing rules 3050 and 3051 with table 3050 |
 
 Beacon only ever touches its own table and its own units, so other rules on
 the machine (Docker's, for one) stay as they are. The units live in `/run`,
@@ -425,7 +429,53 @@ applying anything; add `--config FILE` to render a settings export.
 
 It needs `systemd-networkd`, `nft` and `dnsmasq`; `hostapd` and `iw` for
 Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
-`pppd` for PPPoE. Settings, Diagnostics lists which are missing.
+`pppd` for PPPoE, `sing-box` for the remote server. Settings, Diagnostics
+lists which are missing.
+
+### Going out through a remote server
+
+Websites then see that server's address instead of yours, and your provider
+sees one encrypted connection. (The VPN is the other direction: it lets
+your phone into the home from outside.)
+
+1. On the server, a small Debian or Ubuntu one with systemd:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/maxmaster55/hearth/main/scripts/beacon-server.sh | sudo sh -s -- --sni www.example.com
+   ```
+
+   `--sni` is the website the connection should look like. Choose one that
+   supports TLS 1.3. The script installs
+   [sing-box](https://sing-box.sagernet.org) (checked against a pinned
+   checksum), makes keys that exist only there, and prints a link.
+2. On the router, install sing-box too: the same command with
+   `--install-only` in place of `--sni` and its site.
+3. In Beacon: Settings, Remote server, Paste a link, Test the connection.
+   Switch it on, then Apply.
+
+| Kind | What the line shows | The server needs |
+| --- | --- | --- |
+| VLESS with REALITY | A visit to the site you chose | Nothing but the script above |
+| VLESS over WebSocket and TLS | A visit to your own site, also behind a CDN | A domain and a certificate |
+| Trojan | A visit to your own site | A domain and a certificate |
+| SSH | SSH | An account. No UDP, so some calls and games do not work |
+
+When the server stops answering, the devices that use it have no internet
+until it is back, and nothing leaves with your own address. You can choose
+the normal way out instead. Lookups go through the server too, after
+Beacon's blocking. The devices that use it get no IPv6 internet. The
+router's own traffic, such as blocklists, takes the normal way.
+
+It hides your address and which sites you visit from your provider and the
+sites. It is not anonymity: whoever runs the server's data centre can see
+where its traffic goes, and sites you log in to still know you. Some
+countries and providers restrict such tunnels, so check the rules where you
+and the server are.
+
+`check-net-tunnel.py` tests all of this with real sing-box traffic for
+REALITY, between pretend machines. It has not been run over the real
+internet or on router hardware, and the other three kinds have not been
+tried against a real server.
 
 ### Before Beacon touches a real network
 
@@ -457,12 +507,16 @@ Wi-Fi, `wg` to show who is connected to the VPN, `tc` for fair sharing,
   `/etc/hearth/helper.conf` turns power, disks and self-update on or off.
   Self-update lets the `hearth` account replace `hearthd`, which runs as
   `hearth` anyway; it never replaces the helper.
-- **Beacon runs as root**, and so do the dnsmasq and hostapd it starts.
+- **Beacon runs as root**, and so do the dnsmasq, hostapd and sing-box it
+  starts.
   Its page is reachable from the home network and the VPN, never from the
   internet side.
 - **Keys.** The router's WireGuard key never leaves the server except in a
   settings export. A VPN device's key is shown once, when you add it, and
   is not stored.
+- **The remote server's login** is stored on the router in files only root
+  can read, and is in a settings export. The page shows an SSH private key
+  to nobody once it is saved.
 
 To start Hearth's logins over, stop the server, run
 `sqlite3 <data>/hearth.db "DELETE FROM users"`, and start it again: the
@@ -480,6 +534,7 @@ python3 scripts/check-net-server.py   # beacond end to end, in demo mode
 python3 scripts/check-net-web.py      # Beacon's page in headless Firefox
 python3 scripts/check-net-rules.py    # Beacon's rules, with real traffic
 sudo python3 scripts/check-net-apply.py  # beacond for real, in namespaces: apply, undo, restart
+sudo python3 scripts/check-net-tunnel.py  # the remote server, with real sing-box traffic
 sh scripts/check-install.sh           # the installer's unit and checks, changing nothing
 sudo python3 scripts/check-samba.py --yes  # shares and accounts on real Samba
 ```

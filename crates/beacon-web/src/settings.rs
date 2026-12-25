@@ -1,18 +1,23 @@
 //! The settings page: one section at a time, each a set of panels drawn
 //! from the draft. Controls are bound to settings by path (see `form`).
 
-use hearth_proto::net::{Band, ClientMsg, Probe, Record, Role, Route, WanMode};
+use hearth_proto::net::{
+    Band, ClientMsg, Fallback, Probe, Record, Role, Route, TunnelKind, TunnelState, TunnelUse,
+    WanMode,
+};
 use hearth_ui::{dom, fmt, sheet};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement};
 
+use crate::devices::{blob_of, icon_for};
 use crate::firewall::field;
 use crate::{form, with, App};
 
 /// Section id, label and icon, in the order they are listed.
-pub(crate) const SECTIONS: [(&str, &str, &str); 12] = [
+pub(crate) const SECTIONS: [(&str, &str, &str); 13] = [
     ("home", "Home network", "network"),
     ("internet", "Internet", "globe"),
+    ("server", "Remote server", "waypoints"),
     ("wifi", "Wi-Fi", "wifi"),
     ("sharing", "Fair sharing", "gauge"),
     ("routes", "Routes", "cable"),
@@ -38,6 +43,9 @@ fn panel_icon(title: &str) -> &'static str {
         "Addresses" | "Reserved addresses" => "monitor-smartphone",
         "Guest Wi-Fi" => "users",
         "Local names" => "house",
+        "Server details" => "server",
+        "Who goes through it" => "users",
+        "If the server stops answering" => "shield",
         "Recent lookups" => "search",
         "Programs Beacon uses" => "package",
         "Backup" => "archive",
@@ -82,6 +90,16 @@ fn button(label: &str, attrs: &str) -> String {
     )
 }
 
+/// A text box on its own line, with a word about it below.
+fn hinted(label: &str, path: &str, value: &str, hint: &str) -> String {
+    format!(
+        r#"<label class="field">{}<input type="text" data-path="{path}" value="{}" autocomplete="off" spellcheck="false"><small>{}</small></label>"#,
+        dom::esc(label),
+        dom::esc(value),
+        dom::esc(hint)
+    )
+}
+
 /// On a phone the list of sections is one row: brings the open one into sight.
 pub(crate) fn reveal_section() {
     let list = dom::id("subnav");
@@ -120,6 +138,7 @@ impl App {
         dom::set_html("subnav", nav);
         let body = match current.as_str() {
             "internet" => self.section_internet(),
+            "server" => self.section_server(),
             "wifi" => self.section_wifi(),
             "dns" => self.section_dns(),
             "vpn" => self.section_vpn(),
@@ -705,6 +724,287 @@ impl App {
         )
     }
 
+    fn section_server(&self) -> String {
+        let tunnel = &self.draft.tunnel;
+        // What is true now is about the settings in use, not the draft.
+        let using = &self.staged.applied.tunnel;
+        let status = &self.snap.tunnel;
+        let tag = match status.state {
+            TunnelState::Off => "Off".to_owned(),
+            TunnelState::Connecting => "Connecting".to_owned(),
+            TunnelState::Up => match status.latency_ms {
+                Some(ms) => format!("Connected · {ms:.0} ms"),
+                None => "Connected".to_owned(),
+            },
+            TunnelState::Down => "Not answering".to_owned(),
+        };
+
+        let mut body = para("Sends your home's traffic through a server you rent somewhere else. Websites see that server's address instead of yours, and your provider sees one encrypted connection.");
+        body.push_str("<div>");
+        body.push_str(&form::row(
+            "Use the remote server",
+            "Off means everything goes out the normal way.",
+            &form::switch(
+                "Use the remote server",
+                tunnel.enabled,
+                r#"data-act="server-use""#,
+            ),
+        ));
+        body.push_str("</div>");
+        let shown = match tunnel.kind {
+            TunnelKind::Ssh => "An SSH connection",
+            _ if !tunnel.sni.is_empty() => &tunnel.sni,
+            _ if !tunnel.host.is_empty() => &tunnel.host,
+            _ => "Not set",
+        };
+        let chosen = self.draft.devices.iter().filter(|r| r.tunnel).count();
+        let who = match (tunnel.who, chosen) {
+            (TunnelUse::Everyone, _) => "Every device".to_owned(),
+            (TunnelUse::Chosen, 1) => "1 device".to_owned(),
+            (TunnelUse::Chosen, n) => format!("{n} devices"),
+        };
+        let arrow = format!("<i>{}</i>", dom::icon("arrow-right"));
+        let step = |what: &str, value: &str| {
+            format!("<div><dt>{what}</dt><dd>{}</dd></div>", dom::esc(value))
+        };
+        body.push_str(&format!(
+            r#"<dl class="way" aria-label="The way your traffic goes">{}{arrow}{}{arrow}{}</dl>"#,
+            step("Home", &who),
+            step("Your provider sees", shown),
+            step(
+                "Websites see",
+                if tunnel.host.is_empty() {
+                    "Not set"
+                } else {
+                    &tunnel.host
+                }
+            ),
+        ));
+        if status.state == TunnelState::Down {
+            let (class, text) = match using.fallback {
+                Fallback::Block => (" critical", "The server is not answering, so the devices that use it have no internet. Beacon keeps trying."),
+                Fallback::Direct => ("", "The server is not answering, so traffic goes out the normal way and your own address shows. Beacon keeps trying."),
+            };
+            body.push_str(&format!(
+                r#"<div class="alerts"><div class="alert{class}">{}<span class="grow">{text}</span></div></div>"#,
+                dom::icon("triangle-alert")
+            ));
+        }
+        body.push_str(&format!(
+            r#"<div class="actions">{}{}</div>"#,
+            button("Test the connection", r#"data-act="server-test""#),
+            button(
+                "See the sing-box file",
+                r#"data-act="show-file" data-file="tunnel" data-draft="true""#
+            )
+        ));
+        let mut out = panel("Remote server", &tag, &body);
+
+        let mut body = format!(
+            r#"<div class="actions"><button class="primary small" type="button" data-act="server-link">{}Paste a link</button>{}</div>"#,
+            dom::icon("link"),
+            button("Set up a new server", r#"data-act="server-setup""#)
+        );
+        body.push_str(&para(
+            "Paste the link your server gave you, or fill it in by hand.",
+        ));
+        let kinds: String = [
+            ("reality", "REALITY"),
+            ("websocket", "WebSocket"),
+            ("trojan", "Trojan"),
+            ("ssh", "SSH"),
+        ]
+        .iter()
+        .map(|(value, text)| {
+            format!(
+                r#"<button class="filter" type="button" data-act="server-kind" data-value="{value}" aria-pressed="{}">{text}</button>"#,
+                form::word(&tunnel.kind) == *value
+            )
+        })
+        .collect();
+        body.push_str(&format!(
+            r#"<div class="filters" role="group" aria-label="Kind of tunnel">{kinds}</div>"#
+        ));
+        body.push_str(&para(match tunnel.kind {
+            TunnelKind::Reality => "Best for masking. It looks like a visit to a real website, needs no domain of your own, and Beacon still checks that it is your server.",
+            TunnelKind::Websocket => "Looks like a website with live updates, and works behind a CDN. The server needs a domain and a certificate.",
+            TunnelKind::Trojan => "Ordinary HTTPS with a password. The server needs a domain and a certificate.",
+            TunnelKind::Ssh => "Works with any Linux server as it is. It is encrypted but easy to recognise as SSH, and carries no UDP: some calls and games will not work.",
+        }));
+        body.push_str(r#"<div class="form wide">"#);
+        body.push_str(&form::text(
+            "Name",
+            "tunnel.name",
+            &tunnel.name,
+            r#"placeholder="Dubai""#,
+        ));
+        body.push_str(&form::text(
+            "Server address",
+            "tunnel.host",
+            &tunnel.host,
+            r#"placeholder="203.0.113.24""#,
+        ));
+        body.push_str(&form::number("Port", "tunnel.port", tunnel.port.into()));
+        body.push_str("</div>");
+        if tunnel.kind != TunnelKind::Ssh {
+            body.push_str(&hinted(
+                "Site name to show (SNI)",
+                "tunnel.sni",
+                &tunnel.sni,
+                if tunnel.kind == TunnelKind::Reality {
+                    "What anyone watching the line sees. It must be the one your server was set up with."
+                } else {
+                    "What anyone watching the line sees. The server's certificate must be for this name. Empty: the server's address."
+                },
+            ));
+        }
+        body.push_str(r#"<div class="form wide">"#);
+        match tunnel.kind {
+            TunnelKind::Reality => {
+                body.push_str(&form::password("User ID", "tunnel.id", &tunnel.id));
+                body.push_str(&form::text(
+                    "Server's public key",
+                    "tunnel.public_key",
+                    &tunnel.public_key,
+                    "",
+                ));
+                body.push_str(&form::text(
+                    "Short ID",
+                    "tunnel.short_id",
+                    &tunnel.short_id,
+                    "",
+                ));
+            }
+            TunnelKind::Websocket => {
+                body.push_str(&form::password("User ID", "tunnel.id", &tunnel.id));
+                body.push_str(&form::text("Path", "tunnel.path", &tunnel.path, ""));
+                body.push_str(&form::text(
+                    "Host header",
+                    "tunnel.host_header",
+                    &tunnel.host_header,
+                    r#"placeholder="The same as the site name""#,
+                ));
+            }
+            TunnelKind::Trojan => body.push_str(&form::password(
+                "Password",
+                "tunnel.password",
+                &tunnel.password,
+            )),
+            TunnelKind::Ssh => {
+                body.push_str(&form::text("User name", "tunnel.user", &tunnel.user, ""));
+                body.push_str(&form::password(
+                    "Password",
+                    "tunnel.password",
+                    &tunnel.password,
+                ));
+            }
+        }
+        body.push_str("</div>");
+        if tunnel.kind == TunnelKind::Reality {
+            body.push_str("<div>");
+            body.push_str(&form::toggle(
+                "Vision",
+                "Hides the pattern of a secure connection inside another. The server must have it on too.",
+                "tunnel.vision",
+                tunnel.vision,
+            ));
+            body.push_str("</div>");
+        }
+        if tunnel.kind == TunnelKind::Ssh {
+            body.push_str(&hinted(
+                "Server's host key",
+                "tunnel.host_key",
+                &tunnel.host_key,
+                "Proves it is your server. The command ssh-keyscan and its address shows it.",
+            ));
+            body.push_str("<div>");
+            let (about, label) = if tunnel.private_key.is_empty() {
+                ("None. The password is used.", "Add a key")
+            } else {
+                ("One is stored, and is used instead of the password.", "Change")
+            };
+            body.push_str(&form::row(
+                "Private key",
+                about,
+                &button(label, r#"data-act="server-key""#),
+            ));
+            body.push_str("</div>");
+        }
+        out.push_str(&panel("Server details", "", &body));
+
+        let mut body = form::choice(
+            "Who goes through it",
+            "tunnel.who",
+            &form::word(&tunnel.who),
+            &[("everyone", "Everyone"), ("chosen", "Only devices I choose")],
+        );
+        if tunnel.who == TunnelUse::Chosen {
+            let rows: String = self
+                .snap
+                .devices
+                .iter()
+                .map(|device| {
+                    let on = self.draft.rule_for(&device.mac).is_some_and(|r| r.tunnel);
+                    format!(
+                        r#"<div class="item"><span class="{}">{}</span><span class="grow"><b>{}</b><span class="sub">{}</span></span>{}</div>"#,
+                        blob_of(&device.mac, on),
+                        dom::icon(icon_for(&device.kind)),
+                        dom::esc(&device.name),
+                        dom::esc(&device.ip),
+                        form::switch(
+                            &format!("{} uses the remote server", device.name),
+                            on,
+                            &format!(
+                                r#"data-act="server-device" data-mac="{}""#,
+                                dom::esc(&device.mac)
+                            )
+                        )
+                    )
+                })
+                .collect();
+            body.push_str(&if rows.is_empty() {
+                para("No devices have been seen yet. They appear here as they join the network.")
+            } else {
+                format!(r#"<div class="list">{rows}</div>"#)
+            });
+            body.push_str(&para("A device is known by its hardware address. A phone that uses a private address for your Wi-Fi keeps its place here only while that address stays the same."));
+        }
+        body.push_str("<div>");
+        body.push_str(&form::toggle(
+            "Guest Wi-Fi too",
+            "Guests use the normal way out unless this is on.",
+            "tunnel.guests",
+            tunnel.guests,
+        ));
+        body.push_str("</div>");
+        out.push_str(&panel("Who goes through it", "", &body));
+
+        let mut body = form::choice(
+            "If the server stops answering",
+            "tunnel.fallback",
+            &form::word(&tunnel.fallback),
+            &[
+                ("block", "Stop the internet"),
+                ("direct", "Use the normal way out"),
+            ],
+        );
+        body.push_str(&para(match tunnel.fallback {
+            Fallback::Block => "Nothing leaves with your own address. Devices wait until the server is back.",
+            Fallback::Direct => "The internet keeps working, but websites and your provider see your traffic as usual until the server is back. A little can also slip out while the tunnel starts.",
+        }));
+        body.push_str("<div>");
+        body.push_str(&form::toggle(
+            "Look up names through the server",
+            "Otherwise your DNS servers see your own address, and your provider can see which sites you open. Ad blocking works either way.",
+            "tunnel.dns",
+            tunnel.dns,
+        ));
+        body.push_str("</div>");
+        body.push_str(&para("Devices that use the server get no IPv6 internet, because it would go around the tunnel. The router's own traffic, such as blocklists, always goes out the normal way."));
+        out.push_str(&panel("If the server stops answering", "", &body));
+        out
+    }
+
     fn section_sharing(&self) -> String {
         let qos = &self.draft.qos;
         let mut body = para("When the line is full, one big download can make everything else stutter. With your line's real speeds, Beacon queues traffic itself and shares it fairly, so calls and games stay smooth.");
@@ -855,13 +1155,14 @@ impl App {
             )
         };
         let body = format!(
-            r#"{}<div class="actions">{}{}{}{}{}</div>"#,
+            r#"{}<div class="actions">{}{}{}{}{}{}</div>"#,
             para("Nothing is hidden: these are the files your settings turn into, including changes not applied yet."),
             file("Firewall (nftables)", "nftables"),
             file("Addresses and DNS (dnsmasq)", "dnsmasq"),
             file("Wi-Fi (hostapd)", "hostapd"),
             file("Network ports (systemd-networkd)", "networkd"),
             file("VPN (WireGuard)", "wireguard"),
+            file("Remote server (sing-box)", "tunnel"),
         );
         out.push_str(&panel("What Beacon writes", "", &body));
 
@@ -999,6 +1300,86 @@ impl App {
                 });
             }
             "remove-peer" => self.edit(|draft| draft.vpn.peers.retain(|p| p.id != id)),
+            "server-use" => {
+                let missing = self.draft.tunnel.missing();
+                if let (false, Some(what)) = (self.draft.tunnel.enabled, missing) {
+                    self.say(&format!("Fill in {what} first, or paste a link."));
+                    self.forget_forms();
+                } else {
+                    self.edit(|draft| draft.tunnel.enabled = !draft.tunnel.enabled);
+                }
+            }
+            "server-kind" => {
+                let word = element.get_attribute("data-value").unwrap_or_default();
+                let kind = match word.as_str() {
+                    "websocket" => TunnelKind::Websocket,
+                    "trojan" => TunnelKind::Trojan,
+                    "ssh" => TunnelKind::Ssh,
+                    _ => TunnelKind::Reality,
+                };
+                let was_on = self.draft.tunnel.enabled;
+                self.edit(|draft| {
+                    let tunnel = &mut draft.tunnel;
+                    // The usual port of the kind, unless another was chosen.
+                    let usual = |kind| if kind == TunnelKind::Ssh { 22 } else { 443 };
+                    if tunnel.port == usual(tunnel.kind) {
+                        tunnel.port = usual(kind);
+                    }
+                    tunnel.kind = kind;
+                    // Half filled in, it cannot be used: off until it is.
+                    tunnel.enabled &= tunnel.missing().is_none();
+                });
+                if was_on && !self.draft.tunnel.enabled {
+                    self.say("Switched off until its details are filled in.");
+                }
+            }
+            "server-link" => {
+                let body = r#"<p>Links that start with vless://, trojan:// or ssh:// work. A link is a key to your server: keep it to yourself.</p><label class="field">Link<textarea id="server-link" spellcheck="false" autocomplete="off" required></textarea></label>"#;
+                sheet::ask("Paste a link", body, "Use this link", false, || {
+                    with(|app| {
+                        app.request(ClientMsg::TunnelLink {
+                            link: field("server-link"),
+                        })
+                    });
+                });
+            }
+            "server-setup" => {
+                let sni = &self.draft.tunnel.sni;
+                let sni = if sni.is_empty() { "www.example.com" } else { sni };
+                let body = format!(
+                    r#"<p>Rent a small Debian or Ubuntu server in the place you want to come out. Log in to it and run this:</p><pre class="file wrap" tabindex="0">curl -fsSL https://raw.githubusercontent.com/maxmaster55/hearth/main/scripts/beacon-server.sh | sudo sh -s -- --sni {}</pre><p>Put a website you choose after --sni. That name is what anyone watching the line sees. A well-known site that supports TLS 1.3 and is hosted near your server fits best.</p><p>It installs sing-box, makes keys that exist only on that server, and prints a link. Paste the link here.</p>"#,
+                    dom::esc(sni)
+                );
+                sheet::ask("Set up a new server", &body, "Done", false, || {});
+            }
+            "server-key" => {
+                let body = r#"<p>The whole file, from BEGIN to END. A key with a passphrase does not work. Leave it empty to use the password. Beacon stores it and does not show it again.</p><label class="field">Private key<textarea id="server-key" spellcheck="false" autocomplete="off"></textarea></label>"#;
+                sheet::ask("SSH private key", body, "Save", false, || {
+                    let key = field("server-key");
+                    let key = if key.is_empty() { key } else { key + "\n" };
+                    with(|app| {
+                        app.edit(|draft| {
+                            draft.tunnel.private_key = key;
+                            draft.tunnel.enabled &= draft.tunnel.missing().is_none();
+                        })
+                    });
+                });
+            }
+            "server-test" => {
+                if let Some(what) = self.draft.tunnel.missing() {
+                    self.say(&format!("Fill in {what} first, or paste a link."));
+                } else {
+                    self.say("Trying the server. This takes up to 10 seconds.");
+                    self.request(ClientMsg::TestTunnel);
+                }
+            }
+            "server-device" => {
+                let mac = element.get_attribute("data-mac").unwrap_or_default();
+                self.edit(|draft| {
+                    let rule = draft.rule_mut(&mac);
+                    rule.tunnel = !rule.tunnel;
+                });
+            }
             "add-route" => {
                 let body = r#"<div class="form"><label class="field">Network<input id="route-dest" type="text" placeholder="10.20.0.0/16" autocomplete="off" required></label><label class="field">Through<input id="route-via" type="text" placeholder="192.168.1.2" autocomplete="off" required></label></div>"#;
                 sheet::ask("Add a route", body, "Add", false, || {

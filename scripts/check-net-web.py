@@ -274,6 +274,50 @@ PROBE = r"""
     $('[data-act="discard"]').click();
     await wait(300);
 
+    // The remote server.
+    await go("settings/server");
+    const body2 = () => $("#settings-body").textContent;
+    const tag2 = () => $("#settings-body .panel").textContent;
+    await rep("the remote server starts switched off", $('[data-act="server-use"]').getAttribute("aria-checked") === "false" && /Off/.test(tag2()), body2().slice(0, 200));
+    await rep("it shows what each side sees", /Your provider sees/.test($(".way").textContent) && /Websites see/.test($(".way").textContent), $(".way") && $(".way").textContent);
+    $('[data-act="server-link"]').click();
+    await wait(300);
+    $("#server-link").value = "https://example.com/";
+    $("#sheet-ok").click();
+    await rep("a link of another kind is refused", await until(() => /vless/.test($("#toast-text").textContent)), $("#toast-text").textContent);
+    $('[data-act="server-link"]').click();
+    await wait(300);
+    $("#server-link").value = "trojan://s3cret@198.51.100.9:8443?sni=shop.example.net#Oslo";
+    $("#sheet-ok").click();
+    await rep("a link fills the details in", await until(() => $('[data-path="tunnel.host"]').value === "198.51.100.9" && $('[data-path="tunnel.password"]') && $('[data-path="tunnel.sni"]').value === "shop.example.net" && $('[data-path="tunnel.port"]').value === "8443"), body2().slice(0, 300));
+    $('[data-act="server-kind"][data-value="reality"]').click();
+    await until(() => $('[data-path="tunnel.public_key"]'));
+    $('[data-act="server-kind"][data-value="ssh"]').click();
+    await rep("each kind asks for its own details", await until(() => $('[data-path="tunnel.host_key"]') && !$('[data-path="tunnel.sni"]') && /carries no UDP/.test(body2())), body2().slice(300, 700));
+    type($('[data-path="tunnel.user"]'), "");
+    await until(() => $('[data-path="tunnel.user"]').value === "");
+    $('[data-act="server-use"]').click();
+    await rep("it cannot be switched on half filled in", await until(() => /Fill in/.test($("#toast-text").textContent)) && $('[data-act="server-use"]').getAttribute("aria-checked") === "false", $("#toast-text").textContent);
+    $('[data-act="server-kind"][data-value="trojan"]').click();
+    await until(() => $('[data-path="tunnel.sni"]'));
+    $('[data-act="server-test"]').click();
+    await rep("the server can be tested", await until(() => /Oslo answers/.test($("#toast-text").textContent), 12000), $("#toast-text").textContent);
+    $('[data-set="tunnel.who"][data-value="chosen"]').click();
+    const pick = await until(() => $$('[data-act="server-device"]')[0]);
+    pick.click();
+    await rep("devices can be chosen", await until(() => $('[data-act="server-device"][aria-checked="true"]') && /1 device/.test($(".way").textContent)), $(".way").textContent);
+    $('[data-act="server-use"]').click();
+    await until(() => $('[data-act="server-use"]').getAttribute("aria-checked") === "true");
+    $('[data-act="show-file"][data-file="tunnel"]').click();
+    await rep("the sing-box file hides the password", await until(() => $("#sheet").open && /"trojan"/.test($("#sheet-body").textContent)) && !/s3cret/.test($("#sheet-body").textContent), $("#sheet-body").textContent.slice(0, 200));
+    $("#sheet-ok").click();
+    $('[data-act="apply"]').click();
+    await until(() => /Keep these settings/.test(barText()));
+    $('[data-act="keep"]').click();
+    await rep("once applied it connects", await until(() => /Connected/.test(tag2()), 15000), tag2().slice(0, 200));
+    await go("overview");
+    await rep("the overview shows it", await until(() => /Remote server/.test($("#links").textContent)) && /through the remote server/.test($("#status").textContent), $("#status").textContent);
+
     // Go anywhere, and the dark theme.
     dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
     await wait(200);
@@ -369,6 +413,8 @@ def main():
         ("settings/wifi", (1360, 1300)),
         ("night-settings/dns", (1360, 1500)),
         ("settings/vpn", (1360, 1000)),
+        ("settings/server", (1360, 1900)),
+        ("night-settings/server-400", (400, 900)),
         ("settings/backup", (1360, 1000)),
     ]
     shots = [run(mode, size, args, report_port, args.out) for mode, size in plan if args.only in (None, mode)]

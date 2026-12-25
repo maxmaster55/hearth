@@ -64,7 +64,7 @@ def run(port):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 1
+    check("hello says this is the demo and lists the programs", hello and hello["demo"] and hello["version"] == 2
           and {t["name"] for t in hello["tools"]} >= {"nft", "dnsmasq", "hostapd"}, hello)
     snap = ws.wait(lambda m: m["type"] == "snapshot" and len(m["devices"]) >= 9, 12)
     check("the snapshot lists the network's devices", snap is not None)
@@ -131,6 +131,21 @@ def run(port):
     ws.send({"type": "revisions"})
     revisions = ws.of("revisions")
     check("the kept change is an earlier version", revisions and revisions["list"][0]["note"] == "lgwebostv: internet blocked", revisions)
+
+    # ---- The remote server ---------------------------------------------------
+    ws.send({"type": "tunnel_link", "link": "trojan://remote-s3cret@198.51.100.9:443?sni=shop.example.net#Oslo"})
+    linked = staged(ws, lambda s: s["changes"])
+    check("a link fills in the remote server, switched off", linked and linked["draft"]["tunnel"]["host"] == "198.51.100.9"
+          and linked["draft"]["tunnel"]["sni"] == "shop.example.net", linked and linked["draft"]["tunnel"])
+    ws.send({"type": "tunnel_link", "link": "trojan://x@evil\nserver=6.6.6.6:443"})
+    check("a link that would break out of a settings file is refused", ws.of("error") is not None)
+    staged(ws)
+    ws.of("notice")
+    ws.send({"type": "test_tunnel"})
+    said = ws.wait(lambda m: m["type"] == "notice" and "Oslo" in m["text"], 12)
+    check("the remote server can be tested", said is not None)
+    ws.send({"type": "discard"})
+    staged(ws, lambda s: not s["changes"])
 
     # ---- Devices -------------------------------------------------------------
     ws.send({"type": "rename_device", "mac": TV, "name": "Living-room TV"})
