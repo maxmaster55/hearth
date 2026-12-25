@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Takes the screenshots in docs/screenshots from the real pages, running
-// hearthd and beacond in demo mode so nothing real is touched.
+// hearthd in demo mode so nothing real is touched.
 //
 // Usage, from the project root, after `sh scripts/build-web.sh` and
-// `cargo build --release -p hearthd -p fake-docker -p beacond`:
+// `cargo build --release -p hearthd -p fake-docker`:
 //
 //     node scripts/screenshots.mjs [--out DIR]
 //
@@ -45,17 +45,6 @@ const SERVERS = [
       ["app", "#app/jellyfin", "#app-name"],
       ["store", "#store", "#store-grid .tile"],
       ["storage", "#storage", "#disks"],
-    ],
-  },
-  {
-    name: "beacon",
-    bin: "beacond",
-    web: "web-net",
-    pages: [
-      ["overview", "#overview", "[data-page=overview]"],
-      ["devices", "#devices", "[data-page=devices]"],
-      ["firewall", "#firewall", "[data-page=firewall]"],
-      ["settings", "#settings", "[data-page=settings]"],
     ],
   },
 ];

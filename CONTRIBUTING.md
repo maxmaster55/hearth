@@ -17,7 +17,6 @@ README's *Build and run*).
 ```sh
 TMPDIR=/tmp cargo test --workspace   # hearth-priv tests need a TMPDIR under /tmp
 python3 scripts/check-server.py       # end-to-end, against hearthd --demo and fake-docker
-python3 scripts/check-net-server.py   # the same for the bundled Beacon
 cargo fmt --all --check
 cargo clippy --workspace --all-targets
 ```

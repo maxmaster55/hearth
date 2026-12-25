@@ -312,7 +312,7 @@ async fn run(step: Step) -> Result<(), String> {
             Ok(())
         }
         // Units have no common name prefix (a pool at /DATA is DATA.mount),
-        // so they are told apart by their first line, not kit's sync_units.
+        // so they are told apart by their first line.
         Step::SyncPools { units } => {
             let dir = Path::new(check::UNIT_DIR);
             for (name, text) in &units {

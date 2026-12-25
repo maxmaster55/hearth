@@ -1,7 +1,7 @@
 //! Login: passwords and sessions that survive a restart.
 //!
-//! Who may log in is an app's [`Accounts`]: Beacon has one admin password
-//! ([`OneHash`]), Hearth has named people. Passwords are stored as Argon2
+//! Who may log in is an app's [`Accounts`]: Hearth's are named people.
+//! Passwords are stored as Argon2
 //! hashes. A session is a random token in an HttpOnly cookie; only its
 //! SHA-256 is stored, so the database alone cannot be used to log in.
 //!
@@ -80,9 +80,12 @@ pub trait Accounts: Send + Sync {
     }
 }
 
-/// One admin password, kept in the settings table.
-pub struct OneHash(pub Arc<Db>);
+/// One admin password, kept in the settings table: the simplest accounts,
+/// for the tests.
+#[cfg(test)]
+struct OneHash(Arc<Db>);
 
+#[cfg(test)]
 impl Accounts for OneHash {
     fn has_any(&self) -> bool {
         self.0.get(HASH_KEY).is_some()
@@ -172,7 +175,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 impl Auth {
     /// One admin password.
-    pub fn new(db: Arc<Db>, cookie: &'static str) -> Auth {
+    #[cfg(test)]
+    fn new(db: Arc<Db>, cookie: &'static str) -> Auth {
         let accounts = Arc::new(OneHash(db.clone()));
         Auth::with_accounts(db, cookie, accounts)
     }

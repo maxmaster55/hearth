@@ -3,8 +3,6 @@
 //! Every WebSocket frame is one JSON object: the server sends [`ServerMsg`],
 //! the browser sends [`ClientMsg`].
 
-pub mod net;
-
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
