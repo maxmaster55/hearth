@@ -20,6 +20,7 @@ mod engine;
 mod fileops;
 mod files;
 mod host;
+mod news;
 mod ops;
 mod preflight;
 mod privileged;
@@ -35,13 +36,13 @@ mod ws;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{any, get, post};
 use axum::Router;
-use hearth_proto::{App, AppState, Caps, DiskHealth, Event, Level, ServerMsg, Snapshot};
+use hearth_proto::{App, Caps, DiskHealth, Event, Level, ServerMsg, Snapshot};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 use tower_http::services::ServeDir;
@@ -57,6 +58,8 @@ use sources::Sources;
 
 /// How many events a newly connected browser is shown.
 const EVENT_BACKLOG: usize = 30;
+/// Where the problems that are current, and what was dismissed, are kept.
+const ALERTS_KEY: &str = "alerts";
 const APP_POLL: Duration = Duration::from_secs(3);
 const STATS_POLL: Duration = Duration::from_secs(5);
 const UPDATE_CHECK: Duration = Duration::from_secs(6 * 3600);
@@ -104,6 +107,9 @@ pub struct Shared {
     pub engines: Engines,
     pub jobs: Jobs,
     pub alerts: Alerts,
+    /// Apps just said to have started, or to be gone. That says the end of
+    /// their crash alert too.
+    settled: Mutex<HashSet<String>>,
     pub config: Config,
     /// Docker's containers as of the last poll.
     pub containers: RwLock<Vec<Inspected>>,
@@ -115,11 +121,15 @@ pub struct Shared {
     pub updatable: RwLock<HashSet<String>>,
     /// Managed apps whose store now offers a different compose file.
     pub store_updates: RwLock<HashSet<String>>,
+    /// What the stores call their apps, by [`apps::squashed`] id.
+    pub titles: RwLock<HashMap<String, String>>,
     /// The missing buildx plugin was reported; it is said once.
     pub buildx_reported: std::sync::atomic::AtomicBool,
     pub health: RwLock<HashMap<String, DiskHealth>>,
     /// When listing the containers began to fail, while it does.
     pub engine_failing: RwLock<Option<std::time::Instant>>,
+    /// When the fallback engine stopped answering while it ran apps.
+    pub fallback_failing: RwLock<Option<std::time::Instant>>,
     /// Apps whose last scheduled backup failed, and why.
     pub backup_failures: RwLock<backups::Failures>,
     /// The second place backups are copied to.
@@ -173,6 +183,19 @@ impl Shared {
     /// Every store, the bundled catalog first.
     pub fn catalogs(&self) -> Vec<store::Catalog> {
         sources::catalogs(&self.db, &self.config.catalog, &self.config.data)
+    }
+
+    /// What an app that does not say its own name is called: as a store
+    /// spells it, else after its id.
+    pub fn app_name(&self, id: &str) -> String {
+        let titles = self.titles.read().unwrap();
+        let title = titles.get(&apps::squashed(id)).cloned();
+        title.unwrap_or_else(|| apps::display_name(id))
+    }
+
+    /// Reads what the stores call their apps. Every store is read.
+    pub fn load_titles(&self) {
+        *self.titles.write().unwrap() = store::titles(&self.catalogs());
     }
 
     /// The CLI for one app's engine.
@@ -253,15 +276,18 @@ impl Shared {
         let _one_at_a_time = self.refreshing.lock().await;
         let state = self.engines.refresh().await;
         let mut containers = self.docker().containers().await?;
-        if state.fallback_live {
-            // Docker Engine runs what Kiri refuses. If it stops answering,
-            // its apps drop out of the list until it is back.
-            if let Ok(more) = self.engines.fallback.containers().await {
-                containers.extend(more.into_iter().map(|c| Inspected {
-                    side: Side::Fallback,
-                    ..c
-                }));
-            }
+        if state.main == engine::Kind::Kiri {
+            // Docker Engine runs what Kiri refuses.
+            let listed = match state.fallback_live {
+                true => self.engines.fallback.containers().await.ok(),
+                false => None,
+            };
+            let more = engine::fallback_containers(
+                listed,
+                &self.containers.read().unwrap(),
+                &mut self.fallback_failing.write().unwrap(),
+            );
+            containers.extend(more);
         }
         let stacks = apps::scan_stacks(&self.config.stacks);
         let mut apps = apps::assemble(
@@ -270,6 +296,7 @@ impl Shared {
             &self.usage.read().unwrap(),
             &self.db.pins(),
             &self.updatable.read().unwrap(),
+            |id| self.app_name(id),
         );
         *self.containers.write().unwrap() = containers;
         let store_updates = self.store_updates.read().unwrap().clone();
@@ -293,24 +320,17 @@ impl Shared {
         }
         // The first list after start is not news.
         if !previous.is_empty() {
-            for app in &apps {
-                match previous.iter().find(|p| p.id == app.id) {
-                    Some(old) if old.running() != app.running() => {
-                        let verb = if app.running() { "started" } else { "stopped" };
-                        self.emit(Some(&app.name), format!("{} {verb}", app.name));
-                    }
-                    Some(old) if old.state != app.state && app.state == AppState::Restarting => {
-                        self.emit(Some(&app.name), format!("{} is restarting", app.name));
-                    }
-                    None => self.emit(Some(&app.name), format!("{} was added", app.name)),
-                    _ => {}
+            let containers = self.containers.read().unwrap();
+            // The alert is silent when it is not the first of late.
+            let crashed = |app: &App| {
+                alerts::crash_code(app, &containers).is_some()
+                    && !self.alerts.is_known(&format!("{}{}", alerts::CRASH, app.id))
+            };
+            for (app, change) in news::app_changes(&previous, &apps, crashed) {
+                if matches!(change, news::Change::Started | news::Change::Removed) {
+                    self.settled.lock().unwrap().insert(app.id.clone());
                 }
-            }
-            for old in previous
-                .iter()
-                .filter(|p| !apps.iter().any(|a| a.id == p.id))
-            {
-                self.emit(Some(&old.name), format!("{} was removed", old.name));
+                self.emit(Some(&app.name), change.text(app));
             }
         }
         self.snapshot.send_modify(|s| s.apps = apps);
@@ -319,24 +339,31 @@ impl Shared {
     /// Re-evaluates the alert rules; new and cleared problems become events
     /// and, when an address is set, notifications.
     pub fn refresh_alerts(self: &Arc<Self>) {
+        let settled = std::mem::take(&mut *self.settled.lock().unwrap());
         let (found, hold) = {
             let snapshot = self.snapshot.borrow();
             let mut found = alerts::evaluate(&snapshot, &self.containers.read().unwrap());
             found.extend(alerts::backups(&self.backup_failures.read().unwrap(), &snapshot));
             found.extend(alerts::copies(&self.copies.problem()));
             found.extend(alerts::engine(*self.engine_failing.read().unwrap()));
-            found.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.key.cmp(&b.key)));
+            found.extend(alerts::fallback(*self.fallback_failing.read().unwrap()));
             (found, alerts::hold(&snapshot))
         };
-        let (current, change) = self.alerts.apply(found, now(), hold);
+        let (current, change) = self.alerts.apply(found, now(), hold, |_| 0);
         for alert in &change.raised {
             self.emit(None, alert.text.clone());
             self.notify("Hearth alert", &alert.text, alert.level);
         }
         for alert in &change.resolved {
             let text = format!("Resolved: {}", alert.text);
-            self.emit(None, text.clone());
-            self.notify("Hearth", &text, Level::Info);
+            // A phone hears of the end only of what was urgent.
+            if alert.level == Level::Critical {
+                self.notify("Hearth", &text, Level::Info);
+            }
+            let crashed = alert.key.strip_prefix(alerts::CRASH);
+            if !crashed.is_some_and(|app| settled.contains(app)) {
+                self.emit(None, text);
+            }
         }
         self.snapshot.send_if_modified(|s| {
             let changed = s.alerts != current;
@@ -760,17 +787,26 @@ async fn main() {
     let (wire, _) = broadcast::channel(256);
     let backup_failures = backups::load_failures(&db);
     let copies = copies::State::load(&db);
+    let (updatable, store_updates) = news::load_updates(&db);
+    let alerts = {
+        let stored = db.get(ALERTS_KEY);
+        let db = db.clone();
+        Alerts::new(stored, move |known| {
+            db.set(ALERTS_KEY, known);
+        })
+    };
     let shared = Arc::new(Shared {
         snapshot,
         jobs: {
             let wire = wire.clone();
-            Jobs::new(move |id, title, state, line| {
+            Jobs::new(move |job, line| {
                 // No receivers just means no browser is open.
                 let _ = wire.send(ServerMsg::Job {
-                    id,
-                    title,
-                    state,
+                    id: job.id,
+                    title: job.title.clone(),
+                    state: job.state,
                     line,
+                    quiet: job.quiet,
                 });
             })
         },
@@ -778,7 +814,8 @@ async fn main() {
         db,
         auth,
         engines,
-        alerts: Alerts::default(),
+        alerts,
+        settled: Mutex::default(),
         config: Config {
             demo: args.demo,
             stacks,
@@ -801,11 +838,13 @@ async fn main() {
         containers: RwLock::default(),
         refreshing: tokio::sync::Mutex::default(),
         usage: RwLock::default(),
-        updatable: RwLock::default(),
-        store_updates: RwLock::default(),
+        updatable: RwLock::new(updatable),
+        store_updates: RwLock::new(store_updates),
+        titles: RwLock::default(),
         buildx_reported: Default::default(),
         health: RwLock::default(),
         engine_failing: RwLock::default(),
+        fallback_failing: RwLock::default(),
         backup_failures: RwLock::new(backup_failures),
         copies,
         mounts: disks::staging(),
@@ -891,6 +930,9 @@ fn import_legacy_password(auth: &auth::Auth) {
 
 /// Keeps the app list fresh. Commands also refresh it right away.
 async fn app_loop(shared: Arc<Shared>, mut failing: bool) {
+    // First, so no app is renamed a moment after it is listed.
+    let named = shared.clone();
+    let _ = tokio::task::spawn_blocking(move || named.load_titles()).await;
     loop {
         match shared.refresh_apps().await {
             Ok(()) => {
@@ -950,7 +992,7 @@ async fn source_loop(shared: Arc<Shared>) {
     loop {
         if !shared.db.sources().is_empty() {
             // Already running from a click: this pass is not needed.
-            let _ = ops::refresh_sources(&shared);
+            let _ = ops::refresh_sources(&shared, true);
         }
         tokio::time::sleep(SOURCE_REFRESH).await;
     }

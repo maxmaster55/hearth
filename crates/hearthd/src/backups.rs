@@ -315,7 +315,7 @@ pub fn page(shared: &Shared, id: &str) -> Reply {
 
 pub fn set_schedule(shared: &Arc<Shared>, id: &str, every: BackupEvery) -> Reply {
     managed_file(shared, id)?;
-    let name = find(shared, id).map_or_else(|_| apps::display_name(id), |a| a.name);
+    let name = find(shared, id).map_or_else(|_| shared.app_name(id), |a| a.name);
     if every == every_for(shared, id) {
         // Chosen again, say from another tab: the wait is not started over.
         return Ok(vec![state(shared, id)]);
@@ -386,7 +386,7 @@ pub fn backup(shared: &Arc<Shared>, id: &str, scheduled: bool) -> Result<String,
             problem = done.clone().err();
             done
         };
-        shared.jobs.run_future(title, work).await;
+        shared.jobs.run_future(title, scheduled, work).await;
         prune(&shared.config.backups, &app_id);
         let written = archive.is_file();
         let text = if written && missing.is_empty() {
@@ -575,7 +575,7 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str, copy: &str) -> Reply 
                 "Containers called {id} are running that Hearth does not manage. Remove them, then restore."
             ))
         }
-        Err(_) if fresh => (id.to_owned(), apps::display_name(id), Vec::new()),
+        Err(_) if fresh => (id.to_owned(), shared.app_name(id), Vec::new()),
         app => {
             let app = app?;
             let running = up(&app);
@@ -596,7 +596,7 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str, copy: &str) -> Reply 
     spawn_work(shared, id, move |shared| async move {
         if let Some(copy) = fetch {
             let title = format!("Fetching the backup of {name}");
-            if !shared.jobs.run_future(title, copies::fetch(&shared, &copy)).await {
+            if !shared.jobs.run_future(title, false, copies::fetch(&shared, &copy)).await {
                 shared.emit(Some(&name), format!("Restoring {name} failed; its backup could not be fetched"));
                 return;
             }
@@ -604,7 +604,7 @@ pub fn restore(shared: &Arc<Shared>, id: &str, file: &str, copy: &str) -> Reply 
         let title = format!("Restoring {name}");
         let ok = shared
             .jobs
-            .run_future(title, put_back(&shared, &app_id, &parts, &running))
+            .run_future(title, false, put_back(&shared, &app_id, &parts, &running))
             .await;
         shared.emit(
             Some(&name),
@@ -638,7 +638,7 @@ async fn set_aside(shared: &Shared, docker: &Docker, id: &str, base: &Path) {
             Err(_) => aside,
         };
         shared.emit(
-            Some(&apps::display_name(id)),
+            Some(&shared.app_name(id)),
             format!(
                 "The folder the restore replaced could not be deleted, so it is kept at {}. {e}",
                 place.display()
@@ -900,7 +900,7 @@ pub async fn recover(shared: &Arc<Shared>) {
         let Some(job) = journal_read(&path).ok().and_then(|mut open| open.remove(&id)) else {
             continue;
         };
-        let name = find(shared, &id).map_or_else(|_| apps::display_name(&id), |a| a.name);
+        let name = find(shared, &id).map_or_else(|_| shared.app_name(&id), |a| a.name);
         let text = match recover_one(shared, &id, &job).await {
             Ok(said) => format!("hearthd was stopped while {name} was {}; {said}", doing(&job)),
             Err(e) => format!(

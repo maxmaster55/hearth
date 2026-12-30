@@ -1,5 +1,6 @@
 //! What each command from a browser does.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use crate::docker::{self, Docker, Engine};
 use crate::engine::{self, Side};
 use crate::sources::{self, Sources};
 use crate::{
-    accounts, apps, asroot, backups, cloud, copies, disks, notify, now, preflight, runline, shares, store,
+    accounts, apps, asroot, backups, cloud, copies, disks, news, notify, now, preflight, runline, shares, store,
     update, Shared,
 };
 
@@ -46,6 +47,8 @@ fn docker_verb(msg: &ClientMsg) -> Option<&'static str> {
         | ClientMsg::Power { .. }
         | ClientMsg::SetNotify { .. }
         | ClientMsg::TestNotify
+        | ClientMsg::DismissAlerts { .. }
+        | ClientMsg::RestoreAlerts { .. }
         | ClientMsg::Storage
         | ClientMsg::Mount { .. }
         | ClientMsg::Unmount { .. }
@@ -134,33 +137,22 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 .filter(|a| a.update)
                 .cloned()
                 .collect();
+            // The rest was started by hand, and is updated by hand.
+            let (ours, by_hand): (Vec<App>, Vec<App>) = waiting.into_iter().partition(|a| a.stack);
             let results = {
                 let shared = shared.clone();
                 tokio::task::spawn_blocking(move || {
-                    waiting
-                        .iter()
+                    ours.iter()
                         .map(|app| update(&shared, app))
                         .collect::<Vec<_>>()
                 })
                 .await
                 .map_err(|e| e.to_string())?
             };
-            let mut started = 0;
-            let mut skipped = Vec::new();
-            for result in results {
-                match result {
-                    Ok(()) => started += 1,
-                    Err(reason) => skipped.push(reason),
-                }
-            }
-            let mut text = match (started, skipped.is_empty()) {
-                (0, true) => "Everything is up to date.".to_owned(),
-                _ => format!("Updating {started} {}.", plural(started, "app")),
-            };
-            for reason in skipped {
-                text.push(' ');
-                text.push_str(&reason);
-            }
+            let started = results.iter().filter(|result| result.is_ok()).count();
+            let skipped: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+            let by_hand: Vec<&str> = by_hand.iter().map(|app| app.name.as_str()).collect();
+            let text = updating(started, &by_hand, &skipped);
             Ok(vec![ServerMsg::Notice { text }])
         }
         ClientMsg::CheckUpdates => {
@@ -195,7 +187,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
             if kind == sources::Kind::Zip {
                 // A refresh already running may have read the list before
                 // this row; the timer's next pass picks it up then.
-                let _ = refresh_sources(shared);
+                let _ = refresh_sources(shared, false);
             }
             Ok(vec![store_reply(shared)])
         }
@@ -211,7 +203,7 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
             Ok(vec![store_reply(shared)])
         }
         ClientMsg::RefreshSources => {
-            refresh_sources(shared)?;
+            refresh_sources(shared, false)?;
             Ok(vec![ServerMsg::Notice {
                 text: "Downloading the stores again.".into(),
             }])
@@ -316,6 +308,16 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
             }
             Ok(vec![ServerMsg::Settings { notify_url: url }])
         }
+        ClientMsg::DismissAlerts { keys } => {
+            shared.alerts.dismiss(&keys);
+            shared.refresh_alerts();
+            Ok(Vec::new())
+        }
+        ClientMsg::RestoreAlerts { keys } => {
+            shared.alerts.restore(&keys);
+            shared.refresh_alerts();
+            Ok(Vec::new())
+        }
         ClientMsg::TestNotify => {
             let url = shared
                 .db
@@ -339,6 +341,32 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
             })
         }
     }
+}
+
+/// What an update of everything does: how many apps it `started`, which are
+/// not Hearth's to update, and why others were skipped.
+fn updating(started: usize, by_hand: &[&str], skipped: &[String]) -> String {
+    let mut said = Vec::new();
+    if started > 0 {
+        said.push(format!("Updating {started} {}.", plural(started, "app")));
+    }
+    match by_hand {
+        [] => {}
+        [name] => said.push(not_compose(name)),
+        [first @ .., last] => said.push(format!(
+            "{} and {last} were not created with Compose, so Hearth cannot recreate them. Update them the way you created them.",
+            first.join(", ")
+        )),
+    }
+    said.extend(skipped.iter().cloned());
+    if said.is_empty() {
+        return "Everything is up to date.".into();
+    }
+    said.join(" ")
+}
+
+fn not_compose(name: &str) -> String {
+    format!("{name} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.")
 }
 
 fn plural(count: usize, word: &str) -> String {
@@ -400,7 +428,7 @@ pub fn store_reply(shared: &Shared) -> ServerMsg {
 
 /// Downloads the zip stores as a job, then sends every open page the new
 /// store. Used by the timer, by a click, and after a store is added.
-pub fn refresh_sources(shared: &Arc<Shared>) -> Result<(), String> {
+pub fn refresh_sources(shared: &Arc<Shared>, quiet: bool) -> Result<(), String> {
     const KEY: &str = "store sources";
     drop(
         shared
@@ -416,7 +444,7 @@ pub fn refresh_sources(shared: &Arc<Shared>) -> Result<(), String> {
         let (db, data) = (shared.db.clone(), shared.config.data.clone());
         shared
             .jobs
-            .run_task("Downloading app stores".into(), move |say| {
+            .run_task("Downloading app stores".into(), quiet, move |say| {
                 sources::refresh(&db, &data, say)
             })
             .await;
@@ -431,7 +459,11 @@ pub fn refresh_sources(shared: &Arc<Shared>) -> Result<(), String> {
             let _ = shared.wire.send(reply);
         }
         let checked = shared.clone();
-        let _ = tokio::task::spawn_blocking(move || note_store_updates(&checked)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let new = note_store_updates(&checked);
+            news::updates_found(&checked, &new);
+        })
+        .await;
         let _ = shared.refresh_apps().await;
     });
     Ok(())
@@ -475,7 +507,7 @@ fn spawn_job_with_folders(
             }
             Ok(())
         };
-        let ok = shared.jobs.run_future(made, make).await && shared.jobs.run(title, steps).await;
+        let ok = shared.jobs.run_future(made, false, make).await && shared.jobs.run(title, steps).await;
         then(&shared, ok);
     })
 }
@@ -551,7 +583,7 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
         let containers = shared.containers.read().unwrap();
         let stacks = &shared.config.stacks;
         if apps::compose_path(&app.id, &containers, stacks).is_none() {
-            return Err(format!("{} was not created with Compose, so Hearth cannot recreate it. Update it the way you created it.", app.name));
+            return Err(not_compose(&app.name));
         }
         apps::compose_files(&app.id, &containers, stacks)
             .map_err(|e| format!("{} was not updated: {e}.", app.name))?
@@ -584,7 +616,6 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
                 shared.emit(Some(&name), format!("Updating {name} failed"));
                 return;
             }
-            forget_updates(shared, &id);
             let how = match taken {
                 Some(installed) => {
                     shared.db.set_installed_file(&id, Some(&installed));
@@ -593,6 +624,7 @@ fn update(shared: &Arc<Shared>, app: &App) -> Result<(), String> {
                 }
                 None => "",
             };
+            forget_updates(shared, &id);
             shared.emit(Some(&name), format!("{name} updated{how}"));
         },
     )
@@ -611,6 +643,8 @@ fn forget_updates(shared: &Shared, id: &str) {
             updatable.remove(key);
         }
     }
+    drop(updatable);
+    news::keep_updates(shared);
 }
 
 /// Writes the store's newer compose file over a managed app's, the way an
@@ -662,23 +696,23 @@ fn take_store_file(
 }
 
 /// Finds the managed apps whose store file changed since Hearth installed
-/// them, and tells the admin about new ones. An app installed before
+/// them, and reads what the stores call their apps. An app installed before
 /// Hearth kept a record takes the store's current file as its baseline
 /// when its file still matches it; one that does not is left alone, since
-/// there is no telling which side changed.
-pub fn note_store_updates(shared: &Arc<Shared>) {
+/// there is no telling which side changed. Returns the apps that had no
+/// update until now.
+fn note_store_updates(shared: &Shared) -> HashSet<String> {
+    shared.load_titles();
     let stacks = apps::scan_stacks(&shared.config.stacks);
+    // With no app folders there, such as before their disk is mounted,
+    // nothing was looked at.
+    if stacks.is_empty() {
+        return HashSet::new();
+    }
     let files = store::files(&shared.catalogs(), &stacks);
-    let managed: Vec<String> = shared
-        .snapshot
-        .borrow()
-        .apps
-        .iter()
-        .filter(|a| a.managed)
-        .map(|a| a.id.clone())
-        .collect();
-    let mut found = std::collections::HashSet::new();
-    for id in managed {
+    let mut found = HashSet::new();
+    // The folders and not the app list, which is empty until Docker answers.
+    for id in stacks.into_iter().map(|stack| stack.id) {
         let Some(store_text) = files.get(&id) else {
             continue;
         };
@@ -702,32 +736,20 @@ pub fn note_store_updates(shared: &Arc<Shared>) {
             found.insert(id);
         }
     }
-    let news = {
-        let mut known = shared.store_updates.write().unwrap();
-        let news = found.difference(&known).count();
-        *known = found;
-        news
-    };
-    if news > 0 {
-        shared.emit(
-            None,
-            format!(
-                "The stores have a new compose file for {news} {}",
-                plural(news, "app")
-            ),
-        );
-    }
+    news::take_in(shared, None, Some(found))
 }
 
 /// Compares each image in use with what its registry serves now.
 pub async fn check_updates(shared: &Arc<Shared>) {
-    {
+    let mut new = {
         let shared = shared.clone();
-        let _ = tokio::task::spawn_blocking(move || note_store_updates(&shared)).await;
-    }
+        let noted = tokio::task::spawn_blocking(move || note_store_updates(&shared));
+        noted.await.unwrap_or_default()
+    };
     // The scheduled pass and a click share this. A down or too-old engine
     // is skipped; the next pass asks again.
     if shared.docker().api_version().await.is_err() {
+        news::updates_found(shared, &new);
         let _ = shared.refresh_apps().await;
         return;
     }
@@ -743,7 +765,7 @@ pub async fn check_updates(shared: &Arc<Shared>) {
     images.sort();
     images.dedup();
     let known = shared.updatable.read().unwrap().clone();
-    let mut found = std::collections::HashSet::new();
+    let mut found = HashSet::new();
     // Each registry is asked once per image, however many apps run it.
     let mut served = std::collections::HashMap::new();
     for (side, image, key) in &images {
@@ -787,21 +809,11 @@ pub async fn check_updates(shared: &Arc<Shared>) {
             }
         }
     }
-    let news = {
-        let mut updatable = shared.updatable.write().unwrap();
-        let news = found.difference(&updatable).count();
-        *updatable = found;
-        news
-    };
-    if news > 0 {
-        shared.emit(
-            None,
-            format!(
-                "Newer images are available for {news} {}",
-                plural(news, "image")
-            ),
-        );
+    // With nothing listed, such as before the first look, nothing was checked.
+    if !images.is_empty() {
+        new.extend(news::take_in(shared, Some(found), None));
     }
+    news::updates_found(shared, &new);
     let _ = shared.refresh_apps().await;
 }
 
@@ -938,7 +950,7 @@ fn install_file(shared: &Arc<Shared>, id: String, compose: String, store: Option
         .set_app_engine(&id, Some(state.label(placement.side)));
     let name = apps::Meta::parse(&compose)
         .title
-        .unwrap_or_else(|| apps::display_name(&id));
+        .unwrap_or_else(|| shared.app_name(&id));
     // `--wait` fails the job when a container stays unhealthy or stops,
     // instead of reporting an install that is not really up.
     let steps = vec![shared.compose_on(placement.side, &id, &file, &["up", "--detach", "--wait"])];
@@ -982,7 +994,7 @@ fn save_compose(shared: &Arc<Shared>, id: String, text: String) -> Reply {
     drop(busy);
     let name = find(shared, &id)
         .map(|a| a.name)
-        .unwrap_or_else(|_| apps::display_name(&id));
+        .unwrap_or_else(|_| shared.app_name(&id));
     let steps = vec![shared.compose_up(&id, &file)];
     let title = name.clone();
     spawn_job(
@@ -1073,7 +1085,7 @@ fn remove(shared: &Arc<Shared>, id: String, delete_data: bool) -> Reply {
     let file = managed_file(shared, &id)?;
     let name = find(shared, &id)
         .map(|a| a.name)
-        .unwrap_or_else(|_| apps::display_name(&id));
+        .unwrap_or_else(|_| shared.app_name(&id));
     // Read before `down`, while the file is certainly there: the app's own
     // folder under the data root (`/DATA/AppData/<id>`) goes with its data.
     let app_data = if delete_data {
@@ -1179,4 +1191,22 @@ async fn power(shared: &Arc<Shared>, action: PowerAction) -> Reply {
     Ok(vec![ServerMsg::Notice {
         text: format!("{text}."),
     }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_of_everything_says_what_it_does_and_what_it_leaves() {
+        let busy = ["Gitea is busy.".to_owned()];
+        assert_eq!(updating(0, &[], &[]), "Everything is up to date.");
+        assert_eq!(updating(2, &[], &[]), "Updating 2 apps.");
+        assert_eq!(updating(1, &[], &busy), "Updating 1 app. Gitea is busy.");
+        assert_eq!(updating(0, &["Pi-hole"], &[]), not_compose("Pi-hole"));
+        assert_eq!(
+            updating(0, &["Nextcloud", "Pi-hole", "Plex"], &busy),
+            "Nextcloud, Pi-hole and Plex were not created with Compose, so Hearth cannot recreate them. Update them the way you created them. Gitea is busy."
+        );
+    }
 }

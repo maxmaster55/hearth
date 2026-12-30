@@ -153,7 +153,7 @@ class Socket:
                 return m["state"] != "running"
             return False
 
-        done = self.wait(ended, timeout)
+        self.ended = done = self.wait(ended, timeout)
         # The server frees the app a moment after announcing the end.
         time.sleep(0.2)
         return (done["state"] if done else "timeout"), lines
@@ -837,6 +837,17 @@ def data_backups(ws, data, data_root):
     raised = alerts(lambda found: found)
     check("a scheduled backup that fails is an alert, and leaves no half archive", state == "failed" and raised
           and "Data App" in str(raised) and sorted(os.listdir(folder)) == had, (state, raised, sorted(os.listdir(folder))))
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
+    ws.send({"type": "dismiss_alerts", "keys": ["backup:dataapp"]})
+    put_away = alerts(lambda found: found and found[0]["dismissed"])
+    check("an alert can be dismissed", put_away is not None, raised)
+    ws.pending = [m for m in ws.pending if m["type"] != "snapshot"]
+    time.sleep(5)
+    ws.pending = []
+    after = alerts(lambda found: found)
+    check("and stays dismissed", after and all(a["dismissed"] for a in after if a["key"] == "backup:dataapp"), after)
+    ws.send({"type": "restore_alerts", "keys": ["backup:dataapp"]})
+    check("and can be shown again", alerts(lambda found: found and not found[0]["dismissed"]) is not None)
     running = ws.apps(lambda a: a["dataapp"]["state"] == "running")
     check("the app runs again after a failed backup", running is not None)
     os.unlink(no_image)
@@ -961,8 +972,12 @@ def store_updates(hearthd):
             check("an unchanged store file is not an update", apps and not apps["tiny"]["update"], apps and apps["tiny"])
             write(2)
             ws.send({"type": "check_updates"})
+            ws.send({"type": "check_updates"})
             flagged = ws.apps(lambda a: a.get("tiny", {}).get("update"), 15)
             check("a changed store file makes the app updatable", flagged is not None)
+            ready = lambda m: m["type"] == "event" and "ready for" in m["text"]
+            said = [ws.wait(ready, seconds) for seconds in (10, 3)]
+            check("two looks at once say so once", said[0] and said[1] is None, said)
             ws.send({"type": "update", "id": "tiny"})
             state, _ = ws.job("Updating Tiny")
             done = ws.wait(lambda m: m["type"] == "event" and "store's new compose file" in m["text"], 10)
@@ -980,6 +995,67 @@ def store_updates(hearthd):
             error = ws.of("error")
             check("an edited file is not overwritten by the store's",
                   error and "not the store's file as installed" in error["text"] and open(installed).read() == edited, error)
+            ws.sock.close()
+        # Docker is not up yet when the stores are looked at.
+        down = os.path.join(data, "demo", "docker", "down")
+        open(down, "w").close()
+        with demo_hearthd(hearthd, tmp, env, "Docker is not answering", catalog=True) as (port, _, _):
+            _, _, set_cookie = request(port, "POST", "/api/login", {"password": PASSWORD})
+            ws = Socket(port, (set_cookie or "").split(";")[0])
+            ws.of("hello")
+            ws.send({"type": "refresh_sources"})
+            ws.job("Downloading app stores")
+            ws.of("store")
+            time.sleep(0.5)
+            os.remove(down)
+            flagged = ws.apps(lambda a: a.get("tiny", {}).get("update"), 15)
+            said = ws.wait(ready, 1)
+            check("an update known before a restart still is, and is not news", flagged is not None and said is None, said)
+            ws.sock.close()
+
+
+def crashes(hearthd):
+    """What Activity says of an app that crashes: its alert the first time,
+    and always how it is now."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with demo_hearthd(hearthd, tmp, os.environ.copy(), "open http") as (port, data, _):
+            _, ws = login(port)
+            state_file = os.path.join(data, "demo", "docker", "state.json")
+            ws.apps(lambda a: a.get("immich", {}).get("state") == "running")
+
+            def put(name, running, code=0):
+                state = json.load(open(state_file))
+                for container in state["containers"]:
+                    if container["name"].startswith(name):
+                        container.update(running=running, exit_code=code)
+                with open(state_file + ".new", "w") as handle:
+                    json.dump(state, handle)
+                os.replace(state_file + ".new", state_file)
+
+            def said(name):
+                """The next event about the app, then any that came along."""
+                about = lambda m: m["type"] == "event" and name in m["text"]
+                first = ws.wait(about)
+                return [m["text"] for m in (first, ws.wait(about, 1)) if m]
+
+            one = "immich-server"
+            put(one, False, 1)
+            failed = "Immich stopped with an error (exit code 1)."
+            events = said("Immich")
+            check("a part of an app that crashes is said once", events == [failed], events)
+            put(one, True)
+            events = said("Immich")
+            check("and so is that it runs again", events == ["Resolved: " + failed], events)
+
+            put("jellyfin", False, 1)
+            events = said("Jellyfin")
+            check("an app that crashes is said once", events == ["Jellyfin stopped with an error (exit code 1)."], events)
+            put("jellyfin", True)
+            events = said("Jellyfin")
+            check("and that it runs again is too", events == ["Jellyfin started"], events)
+            put("jellyfin", False, 1)
+            events = said("Jellyfin")
+            check("one that crashes again within the hour is not lost", events == ["Jellyfin stopped"], events)
             ws.sock.close()
 
 
@@ -1261,12 +1337,20 @@ def disks(hearthd):
             check("mounting asks the helper and waits for Keep", staged and staged["type"] == "storage"
                   and seen[-1] == {"op": "mount", "source": "/dev/sdb1", "target": "/mnt/hearth/PHOTOS", "fstype": "exfat"}
                   and "PHOTOS" in staged["change"]["text"], (staged, seen))
+            tab = Socket(port, ws.cookie)
+            waits = tab.of("storage", 5)
+            check("a browser that opens meanwhile is told of it", waits and waits["change"]
+                  and "PHOTOS" in waits["change"]["text"], waits)
+            tab.sock.close()
             ws.send({"type": "unmount", "target": "/mnt/hearth/old"})
             error = ws.of("error")
             check("a second change waits for the first", error and "Keep or undo" in error["text"], error)
             ws.send({"type": "keep_storage", "keep": True})
             kept = ws.wait(lambda m: m["type"] == "storage" and m["change"] is None)
             check("keeping ends the wait", kept is not None and len(seen) == 1)
+            tab = Socket(port, ws.cookie)
+            check("and nobody is told any more", tab.of("storage", 1) is None)
+            tab.sock.close()
 
             ws.send({"type": "unmount", "target": "/"})
             error = ws.of("error")
@@ -2182,7 +2266,9 @@ else:
                 ws.job("Backing up Uptime Kuma")
                 # Choosing a place copies the backup that is there already.
                 ws.send({"type": "set_backup_copies", "to": "folder:" + mount})
+                asked = ws.ended["quiet"]
                 state, lines = ws.job(f"Copying the backup of Uptime Kuma to {mount}")
+                check("copying is marked as nothing a person asked for, a backup by hand is not", ws.ended["quiet"] and not asked, ws.ended)
                 here = sorted(n for n in os.listdir(backups) if n.startswith("uptimekuma-"))
                 there = sorted(os.listdir(os.path.join(top, own)))
                 same = there == here and all(open(os.path.join(backups, n), "rb").read() == open(os.path.join(top, own, n), "rb").read() for n in here)
@@ -2235,7 +2321,7 @@ else:
                 check("an app that is not installed is offered from its newest copy", lost.get("id") == "uptimekuma"
                       and lost["file"] == newest and lost["copy"] == own, gone)
                 ws.send({"type": "restore", "id": "uptimekuma", "file": newest, "copy": own})
-                state, lines = ws.job("Restoring Uptimekuma")
+                state, lines = ws.job("Restoring Uptime Kuma")
                 back = ws.apps(lambda a: a.get("uptimekuma", {}).get("state") == "running")
                 check("it comes back from the copy alone", state == "done" and back is not None and open(compose).read() == original, (state, lines[-1:]))
                 check("and is no longer offered", copies(lambda m: not m["lost"]) is not None)
@@ -2283,6 +2369,7 @@ def main():
     install_checks(args.hearthd)
     custom_install(args.hearthd)
     store_updates(args.hearthd)
+    crashes(args.hearthd)
     privileged_helper(args.hearthd)
     agent_relay(args.hearthd)
     app_names(args.hearthd)
@@ -2341,7 +2428,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 12
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 13
           and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False, "agent": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------
@@ -2352,8 +2439,10 @@ def run(port, tmp, files):
           immich["stack"] and len(immich["containers"]) == 2 and immich["state"] == "running" and immich["port"] == 2283,
           [c["name"] for c in immich["containers"]])
     check("a stopped container is a stopped app", apps["qbittorrent"]["state"] == "stopped")
+    check("an app is called what the store calls it", apps["pihole"]["name"] == "Pi-hole" and apps["qbittorrent"]["name"] == "qBittorrent",
+          (apps["pihole"]["name"], apps["qbittorrent"]["name"]))
     check("names, categories and ports are worked out",
-          (apps["home-assistant"]["name"], apps["jellyfin"]["category"], apps["jellyfin"]["port"]) == ("Home assistant", "Media", 8096))
+          (apps["home-assistant"]["name"], apps["jellyfin"]["category"], apps["jellyfin"]["port"]) == ("Home Assistant", "Media", 8096))
 
     ws.send({"type": "set_app", "id": "jellyfin", "running": False})
     check("stopping an app", ws.apps(lambda a: a["jellyfin"]["state"] == "stopped") is not None)
@@ -2366,7 +2455,7 @@ def run(port, tmp, files):
     ws.send({"type": "set_app", "id": "jellyfin", "running": True})
     check("starting them again", ws.apps(lambda a: a["immich"]["state"] == "running" and a["jellyfin"]["state"] == "running") is not None)
     ws.send({"type": "restart", "id": "pihole"})
-    check("restarting an app is reported", ws.wait(lambda m: m["type"] == "event" and m["text"] == "Pihole restarted") is not None)
+    check("restarting an app is reported", ws.wait(lambda m: m["type"] == "event" and m["text"] == "Pi-hole restarted") is not None)
     ws.send({"type": "set_app", "id": "nope", "running": True})
     error = ws.of("error")
     check("an unknown app is refused with a reason", error and "no longer exists" in error["text"], error)
@@ -2461,6 +2550,14 @@ def run(port, tmp, files):
     ws.send({"type": "update", "id": "uptimekuma"})
     state, lines = ws.job("Updating Uptime Kuma")
     check("updating pulls, then recreates", state == "done" and any(" pull" in l for l in lines) and any("Pulled" in l for l in lines), lines[:3])
+
+    ws.send({"type": "check_updates"})
+    flagged = ws.apps(lambda a: a["pihole"]["update"] and a["nextcloud"]["update"])
+    check("apps with a newer image are marked", flagged is not None)
+    ws.send({"type": "update_all"})
+    said = ws.wait(lambda m: m["type"] == "notice" and "Compose" in m["text"])
+    check("updating everything names the apps Hearth cannot update, once", said and said["text"]
+          == "Nextcloud and Pi-hole were not created with Compose, so Hearth cannot recreate them. Update them the way you created them.", said)
 
     ws.send({"type": "backup", "id": "uptimekuma"})
     state, lines = ws.job("Backing up Uptime Kuma")
@@ -2703,6 +2800,7 @@ def after_restart(port):
           and any("was restored from" in t for t in texts), texts[-3:])
     apps = ws.apps(lambda a: len(a) >= 8)
     check("pins survive a restart", apps and apps["jellyfin"]["pinned"])
+    check("so does which apps have an update", apps and apps["pihole"]["update"] and apps["nextcloud"]["update"])
     ws.sock.close()
 
 

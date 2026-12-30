@@ -3,7 +3,7 @@
 //! Hearth ships a small one (`--catalog`); `sources.rs` adds more, and the
 //! store lists all of them as one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use hearth_proto::StoreApp;
@@ -408,6 +408,18 @@ pub fn list(
     list
 }
 
+/// What the stores call their apps, by [`apps::squashed`] id.
+pub fn titles(catalogs: &[Catalog]) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    for entry in entries(catalogs) {
+        let Some(title) = entry.meta.title else { continue };
+        for id in [Some(entry.id), entry.legacy_id].into_iter().flatten() {
+            titles.entry(apps::squashed(&id)).or_insert_with(|| title.clone());
+        }
+    }
+    titles
+}
+
 /// The compose text of one catalog entry.
 pub fn compose(catalogs: &[Catalog], id: &str) -> Option<String> {
     entry(catalogs, id).map(|found| found.text)
@@ -464,6 +476,16 @@ mod tests {
             .contains("services"));
         assert!(check_compose("image: nginx").is_err());
         assert!(check_compose("a: [b").unwrap_err().contains("YAML"));
+    }
+
+    #[test]
+    fn a_store_names_an_app_however_its_id_is_written() {
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog");
+        let titles = titles(&one(&bundled));
+        for (id, title) in [("pihole", "Pi-hole"), ("home-assistant", "Home Assistant"), ("qBittorrent", "qBittorrent")] {
+            assert_eq!(titles.get(&apps::squashed(id)).map(String::as_str), Some(title), "{id}");
+        }
+        assert!(!titles.contains_key("pihole2"));
     }
 
     #[test]

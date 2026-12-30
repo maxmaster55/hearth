@@ -23,6 +23,9 @@ use serde_json::{json, Value};
 use crate::privileged::ask;
 use crate::Shared;
 
+/// Where the last release that was said to be out is kept.
+const SAID_KEY: &str = "release_said";
+
 /// This repository's releases.
 const RELEASES: &str = "https://api.github.com/repos/maxmaster55/hearth/releases";
 /// How often a running install looks for a new release.
@@ -293,8 +296,11 @@ pub async fn check_now(shared: &Arc<Shared>) -> Result<Vec<ServerMsg>, String> {
         .await
         .map_err(|_| "The server was interrupted.".to_owned())?;
     *shared.release.sum.lock().unwrap() = sum;
-    if found.ready && !shared.release.known.lock().unwrap().ready {
-        shared.emit(None, format!("Hearth {} is out.", found.latest.clone().unwrap_or_default()));
+    let version = found.latest.clone().unwrap_or_default();
+    // Said once, not after each restart until it is installed.
+    if found.ready && shared.db.get(SAID_KEY).as_ref() != Some(&version) {
+        shared.db.set(SAID_KEY, &version);
+        shared.emit(None, format!("Hearth {version} is out."));
     }
     *shared.release.known.lock().unwrap() = found.clone();
     let _ = shared.wire.send(ServerMsg::HearthRelease(found));

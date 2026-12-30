@@ -702,7 +702,7 @@ def check_updates(ws, docker, env, image, app_id):
     found = ws.wait(
         lambda message: (
             message["type"] == "error"
-            or message["type"] == "event" and "Newer images" in message.get("text", "")
+            or message["type"] == "event" and "ready for" in message.get("text", "")
             or message["type"] == "snapshot" and any(app["id"] == app_id and app["update"] for app in message["apps"])
         ),
         8,

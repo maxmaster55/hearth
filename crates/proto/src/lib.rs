@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -28,8 +28,15 @@ pub struct Snapshot {
     pub net_down: f64,
     pub net_up: f64,
     pub apps: Vec<App>,
-    /// Problems that are true right now, worst first.
+    /// Problems that are true right now, worst first, dismissed ones too.
     pub alerts: Vec<Alert>,
+}
+
+impl Snapshot {
+    /// The problems nobody has dismissed, worst first.
+    pub fn open_alerts(&self) -> impl Iterator<Item = &Alert> {
+        self.alerts.iter().filter(|alert| !alert.dismissed)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -171,6 +178,10 @@ pub struct Alert {
     pub text: String,
     /// Seconds since the Unix epoch.
     pub since: u64,
+    /// Someone put it out of sight. It is sent all the same, so the page can
+    /// offer it back; it returns by itself when it gets worse.
+    #[serde(default)]
+    pub dismissed: bool,
 }
 
 /// Something that happened, shown in the activity list.
@@ -198,6 +209,10 @@ pub struct Job {
     pub title: String,
     pub state: JobState,
     pub lines: Vec<String>,
+    /// Hearth started it by itself. The page shows it only while it runs:
+    /// how it went is an alert, or on the page it is about.
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 /// A span of history to chart.
@@ -572,6 +587,9 @@ pub enum ServerMsg {
         title: String,
         state: JobState,
         line: Option<String>,
+        /// As in [`Job::quiet`].
+        #[serde(default)]
+        quiet: bool,
     },
     History {
         range: Range,
@@ -778,6 +796,14 @@ pub enum ClientMsg {
     UpdateAll,
     /// Ask the registries now instead of waiting for the next check.
     CheckUpdates,
+    /// Put these problems, by key, out of sight.
+    DismissAlerts {
+        keys: Vec<String>,
+    },
+    /// Show dismissed problems again.
+    RestoreAlerts {
+        keys: Vec<String>,
+    },
     History {
         range: Range,
     },

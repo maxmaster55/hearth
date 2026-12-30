@@ -2,6 +2,8 @@
 //! current state; [`Alerts`] remembers what was already raised so each
 //! problem is announced once and announced again when it clears.
 
+use std::time::{Duration, Instant};
+
 use hearth_proto::{Alert, App, AppState, Level, Snapshot};
 
 use crate::docker::Inspected;
@@ -15,7 +17,8 @@ const MEMORY_WARN: f64 = 0.95;
 /// the two signals `docker stop` sends.
 const DELIBERATE_EXITS: [i32; 3] = [0, 137, 143];
 
-/// Every problem the state shows, worst first. `since` is filled in later.
+/// Every problem the state shows. [`Alerts`] puts them in order and fills in
+/// `since`.
 pub fn evaluate(snapshot: &Snapshot, containers: &[Inspected]) -> Vec<Alert> {
     let mut alerts = Vec::new();
     let mut raise = |key: String, level: Level, text: String| {
@@ -24,6 +27,7 @@ pub fn evaluate(snapshot: &Snapshot, containers: &[Inspected]) -> Vec<Alert> {
             level,
             text,
             since: 0,
+            dismissed: false,
         })
     };
 
@@ -80,28 +84,42 @@ pub fn evaluate(snapshot: &Snapshot, containers: &[Inspected]) -> Vec<Alert> {
             );
         } else if let Some(code) = crash_code(app, containers) {
             raise(
-                format!("crash:{}", app.id),
+                format!("{CRASH}{}", app.id),
                 Level::Warn,
                 format!("{} stopped with an error (exit code {code}).", app.name),
             );
         }
     }
-    alerts.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.key.cmp(&b.key)));
     alerts
 }
 
+/// What the keys of crashed apps start with.
+pub const CRASH: &str = "crash:";
+
 /// How long the engine may be away before it is worth an alert: an upgrade
 /// or a restart of Docker takes a few seconds.
-const ENGINE_AWAY: std::time::Duration = std::time::Duration::from_secs(30);
+const ENGINE_AWAY: Duration = Duration::from_secs(30);
 
 /// The engine stopped answering, so the app list is as it last was.
-pub fn engine(failing: Option<std::time::Instant>) -> Option<Alert> {
+pub fn engine(failing: Option<Instant>) -> Option<Alert> {
+    away("engine", failing, "Docker is not answering, so the apps shown may be out of date.")
+}
+
+/// Beside Kiri, Docker Engine stopped answering, so its apps are as they last
+/// were.
+pub fn fallback(failing: Option<Instant>) -> Option<Alert> {
+    let text = "Docker Engine is not answering, so the apps it runs may be out of date.";
+    away("engine:docker", failing, text)
+}
+
+fn away(key: &str, failing: Option<Instant>, text: &str) -> Option<Alert> {
     failing.filter(|since| since.elapsed() >= ENGINE_AWAY)?;
     Some(Alert {
-        key: "engine".into(),
+        key: key.into(),
         level: Level::Critical,
-        text: "Docker is not answering, so the apps shown may be out of date.".into(),
+        text: text.into(),
         since: 0,
+        dismissed: false,
     })
 }
 
@@ -120,6 +138,7 @@ pub fn backups(failures: &crate::backups::Failures, snapshot: &Snapshot) -> Vec<
                 level: Level::Warn,
                 text: format!("The scheduled backup of {name} failed: {reason}"),
                 since: 0,
+                dismissed: false,
             }
         })
         .collect()
@@ -132,6 +151,7 @@ pub fn copies(problem: &str) -> Option<Alert> {
         level: Level::Warn,
         text: format!("Backups are not being copied to their second place: {problem}"),
         since: 0,
+        dismissed: false,
     })
 }
 
@@ -157,7 +177,8 @@ pub fn hold(snapshot: &Snapshot) -> impl Fn(&Alert) -> u64 {
 
 const HOLD: u64 = 90;
 
-fn crash_code(app: &App, containers: &[Inspected]) -> Option<i32> {
+/// The exit code of an app that ended by itself, with an error.
+pub fn crash_code(app: &App, containers: &[Inspected]) -> Option<i32> {
     app.containers
         .iter()
         .filter_map(|member| containers.iter().find(|c| c.id == member.id))
@@ -214,14 +235,14 @@ mod tests {
         assert_eq!(
             keys,
             [
+                ("disk:/", Level::Warn),
                 ("disk:/data", Level::Critical),
                 ("smart:sda1", Level::Critical),
                 ("temp", Level::Critical),
-                ("disk:/", Level::Warn),
                 ("memory", Level::Warn),
             ]
         );
-        assert_eq!(alerts[3].text, "/ is 92% full.");
+        assert_eq!(alerts[0].text, "/ is 92% full.");
     }
 
     #[test]
@@ -252,33 +273,42 @@ mod tests {
         };
         let alerts = evaluate(&snapshot, &[exited("crashed", 1), exited("stopped", 143)]);
         let keys: Vec<&str> = alerts.iter().map(|a| a.key.as_str()).collect();
-        assert_eq!(keys, ["loop:looping", "crash:crashed"]);
+        assert_eq!(keys, ["crash:crashed", "loop:looping"]);
+    }
+
+    #[test]
+    fn an_engine_away_for_a_moment_is_no_problem() {
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        assert!(fallback(None).is_none() && fallback(ago(5)).is_none());
+        assert_eq!(fallback(ago(31)).unwrap().key, "engine:docker");
+        assert_eq!(engine(ago(31)).unwrap().key, "engine");
     }
 
     #[test]
     fn each_problem_is_raised_once_and_resolved_once() {
         let alerts = Alerts::default();
-        let none = |_: &Alert| 0;
+        let none: fn(&Alert) -> u64 = |_| 0;
         let warn = |level| {
             vec![Alert {
                 key: "disk:/".into(),
                 level,
                 text: "full".into(),
                 since: 0,
+                dismissed: false,
             }]
         };
-        let (current, change) = alerts.apply(warn(Level::Warn), 10, none);
+        let (current, change) = alerts.apply(warn(Level::Warn), 10, none, none);
         assert_eq!(
             (current[0].since, change.raised.len(), change.resolved.len()),
             (10, 1, 0)
         );
         // Still true later: nothing new, and the start time is kept.
-        let (current, change) = alerts.apply(warn(Level::Warn), 20, none);
+        let (current, change) = alerts.apply(warn(Level::Warn), 20, none, none);
         assert_eq!((current[0].since, change), (10, Change::default()));
         // Getting worse is announced again.
-        let (_, change) = alerts.apply(warn(Level::Critical), 30, none);
+        let (_, change) = alerts.apply(warn(Level::Critical), 30, none, none);
         assert_eq!(change.raised.len(), 1);
-        let (current, change) = alerts.apply(Vec::new(), 40, none);
+        let (current, change) = alerts.apply(Vec::new(), 40, none, none);
         assert!(current.is_empty());
         assert_eq!((change.raised.len(), change.resolved.len()), (0, 1));
     }

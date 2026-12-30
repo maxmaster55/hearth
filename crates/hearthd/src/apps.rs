@@ -377,13 +377,15 @@ fn state_of(containers: &[&Inspected]) -> AppState {
     }
 }
 
-/// Builds the app list. Pure, so the grouping rules can be tested.
+/// Builds the app list. Pure, so the grouping rules can be tested. `name_of`
+/// names an app that does not say its own name.
 pub fn assemble(
     containers: &[Inspected],
     stacks: &[Stack],
     usage: &HashMap<String, Usage>,
     pins: &HashSet<String>,
     updatable: &HashSet<String>,
+    name_of: impl Fn(&str) -> String,
 ) -> Vec<App> {
     let mut groups: BTreeMap<String, Vec<&Inspected>> = BTreeMap::new();
     for container in containers {
@@ -418,7 +420,7 @@ pub fn assemble(
             let scheme = meta.scheme_or_http();
             let index = meta.index.clone().unwrap_or_default();
             App {
-                name: meta.title.unwrap_or_else(|| display_name(&id)),
+                name: meta.title.unwrap_or_else(|| name_of(&id)),
                 category: meta.category.unwrap_or_else(|| category(&hint).to_owned()),
                 // CasaOS puts the icon on the container as a label.
                 icon: meta.icon.or_else(|| {
@@ -548,14 +550,26 @@ pub fn detail(id: &str, containers: &[Inspected], stacks_dir: &Path) -> AppDetai
     }
 }
 
-/// "home-assistant" becomes "Home assistant"; other names keep their spelling.
+/// "home-assistant" becomes "Home Assistant"; other letters keep their case.
 pub fn display_name(raw: &str) -> String {
-    let spaced = raw.replace(['-', '_'], " ");
-    let mut chars = spaced.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => "Unnamed".into(),
+    let words = raw.split(['-', '_', ' ']).filter(|word| !word.is_empty());
+    let raised = words.map(|word| {
+        let mut chars = word.chars();
+        let first = chars.next().into_iter().flat_map(char::to_uppercase);
+        first.chain(chars).collect::<String>()
+    });
+    let name = raised.collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        "Unnamed".into()
+    } else {
+        name
     }
+}
+
+/// An id as it is compared with a store's: "pihole" is its "Pi-hole".
+pub fn squashed(id: &str) -> String {
+    let kept = id.chars().filter(|c| !matches!(c, '-' | '_' | ' '));
+    kept.flat_map(char::to_lowercase).collect()
 }
 
 /// A guess at what kind of app this is, from its name and images.
@@ -688,7 +702,7 @@ mod tests {
         let mut old = container("b", "redis:7", "running", Some("b"));
         old.image_id = "sha256:old".into();
         let updatable = HashSet::from(["sha256:old".to_owned()]);
-        let apps = assemble(&[new, old], &[], &HashMap::new(), &HashSet::new(), &updatable);
+        let apps = assemble(&[new, old], &[], &HashMap::new(), &HashSet::new(), &updatable, display_name);
         assert_eq!(
             apps.iter().map(|a| a.update).collect::<Vec<_>>(),
             [false, true]
@@ -713,7 +727,7 @@ mod tests {
         ]);
         let pins = HashSet::from(["pihole".to_owned()]);
         let updatable = HashSet::from(["postgres:16".to_owned()]);
-        let apps = assemble(&containers, &[], &usage, &pins, &updatable);
+        let apps = assemble(&containers, &[], &usage, &pins, &updatable, display_name);
         assert_eq!(apps.len(), 2);
         let immich = &apps[0];
         assert_eq!(
@@ -751,6 +765,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &HashSet::new(),
+            display_name,
         );
         assert_eq!(apps.len(), 1);
         assert_eq!(
@@ -758,6 +773,22 @@ mod tests {
             (AppState::Stopped, true, Some(8096))
         );
         assert!(apps[0].containers.is_empty() && !apps[0].running());
+    }
+
+    #[test]
+    fn names_are_made_from_ids() {
+        for (id, name) in [
+            ("home-assistant", "Home Assistant"),
+            ("uptime_kuma", "Uptime Kuma"),
+            ("qBittorrent", "QBittorrent"),
+            ("élan--vital-", "Élan Vital"),
+            ("", "Unnamed"),
+            ("--", "Unnamed"),
+        ] {
+            assert_eq!(display_name(id), name, "{id}");
+        }
+        assert_eq!(squashed("Home-Assistant"), squashed("homeassistant"));
+        assert_ne!(squashed("pihole"), squashed("pihole2"));
     }
 
     #[test]
@@ -769,6 +800,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &HashSet::new(),
+            display_name,
         );
         assert_eq!(apps[0].state, AppState::Restarting);
     }
@@ -920,6 +952,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &HashSet::new(),
+            display_name,
         );
         assert_eq!(
             (

@@ -190,6 +190,11 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
     }
     let mut watch: Option<Watch> = None;
     let (commands, mut replies) = run_commands(shared.clone(), headers.clone());
+    // A disk change that waits for Keep is undone soon, whatever page is
+    // open. While one is being made its lock is held, and it tells everyone.
+    if shared.mounts.try_lock().is_ok_and(|staged| staged.waiting().is_some()) {
+        let _ = commands.send(ClientMsg::Storage).await;
+    }
 
     loop {
         tokio::select! {
@@ -224,7 +229,7 @@ async fn client(mut socket: WebSocket, shared: Arc<Shared>, headers: HeaderMap) 
                 // the page, so say where each one stands.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     for job in shared.jobs.snapshot() {
-                        let msg = ServerMsg::Job { id: job.id, title: job.title, state: job.state, line: None };
+                        let msg = ServerMsg::Job { id: job.id, title: job.title, state: job.state, line: None, quiet: job.quiet };
                         if !send_live(&mut socket, &shared, &headers, &msg).await {
                             return;
                         }
