@@ -18,9 +18,9 @@ mod term;
 mod tiles;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use hearth_proto::{Caps, ClientMsg, Event as LogEvent, ServerMsg, Snapshot};
+use hearth_proto::{Caps, ClientMsg, Event as LogEvent, Job, ServerMsg, Snapshot};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use weaver_charts::{AnimatedChart, Chart};
@@ -46,6 +46,10 @@ const PAGES: [&str; 10] = [
 ];
 /// CPU use above which the mascot looks busy.
 const BUSY_CPU: f32 = 70.0;
+/// How long without a connection before the page says so.
+const AWAY_MS: i32 = 3000;
+/// How many rows up a repeated event may be to count as "again".
+const AGAIN: usize = 5;
 /// Temperature from which the status line stops calling the server chill.
 const HOT_C: f32 = 80.0;
 
@@ -120,6 +124,9 @@ impl Mood {
     }
 }
 
+/// The app a toast can put back, and the state to put it in.
+type Undo = Option<(String, bool)>;
+
 struct DiskRow {
     name: String,
     root: HtmlElement,
@@ -137,6 +144,9 @@ pub(crate) struct Ui {
     /// True once a server has answered at least once.
     ever_online: bool,
     pub(crate) online: bool,
+    /// The connection has been gone long enough to say so.
+    away: bool,
+    away_timer: i32,
     pub(crate) entered: bool,
     /// Which page is showing: one of `PAGES`.
     pub(crate) page: String,
@@ -152,6 +162,10 @@ pub(crate) struct Ui {
     pub(crate) copies: hearth_proto::BackupCopies,
     /// Why a compose file was last asked for.
     pub(crate) compose_for: Option<store::Purpose>,
+    /// The list of problems on Home is unfolded.
+    pub(crate) alerts_open: bool,
+    /// The problems of the last snapshot, by key. `None` before the first.
+    pub(crate) alerts_known: Option<HashMap<String, hearth_proto::Level>>,
     pub(crate) hist: home::History,
     pub(crate) app_page: app::Page,
     pub(crate) store: store::State,
@@ -183,7 +197,9 @@ pub(crate) struct Ui {
     spark_theme: weaver_charts::Theme,
     spark_live: bool,
     // Toast.
-    toast_undo: Option<(String, bool)>,
+    toast_undo: Undo,
+    /// What a toast had to say while a sheet was in front of it.
+    toast_held: Option<(String, Undo)>,
 }
 
 impl Ui {
@@ -248,6 +264,8 @@ impl Ui {
             retries: 0,
             ever_online: false,
             online: false,
+            away: false,
+            away_timer: 0,
             entered: false,
             page: "home".into(),
             arg: String::new(),
@@ -258,6 +276,8 @@ impl Ui {
             notify_url: String::new(),
             copies: Default::default(),
             compose_for: None,
+            alerts_open: false,
+            alerts_known: None,
             hist: home::History::default(),
             app_page: app::Page::default(),
             store: store::State::default(),
@@ -286,6 +306,7 @@ impl Ui {
             spark_theme,
             spark_live: false,
             toast_undo: None,
+            toast_held: None,
         }
     }
 
@@ -360,11 +381,16 @@ impl Ui {
                 // A reconnect starts a fresh session on the server: whatever
                 // this page was following has to be asked for again.
                 self.enter_page();
+                // A storage change may be waiting for its Keep on any page.
+                if caps.mount && self.page != "storage" {
+                    self.load(ClientMsg::Storage);
+                }
                 dom::id("demo").set_hidden(!demo);
                 dom::id("events").set_inner_html("");
                 dom::id("events-recent").set_inner_html("");
-                let skip = events.len().saturating_sub(SHOWN_EVENTS);
-                for event in events.iter().skip(skip) {
+                // The lists trim themselves: folded repeats leave them room
+                // for more than `SHOWN_EVENTS` events.
+                for event in &events {
                     self.add_event(event, false);
                 }
             }
@@ -389,7 +415,8 @@ impl Ui {
                 title,
                 state,
                 line,
-            } => self.on_job(id, title, state, line),
+                quiet,
+            } => self.on_job(Job { id, title, state, lines: Vec::new(), quiet }, line),
             ServerMsg::History { range, points } => self.on_history(range, points),
             ServerMsg::Store { apps, sources } => self.on_store(apps, sources),
             ServerMsg::Compose { id, text, path } => self.on_compose(id, text, path),
@@ -498,7 +525,7 @@ impl Ui {
 
     fn tell_story(&mut self) {
         let (mut headline, mut status, mut mood);
-        if !self.online {
+        if self.away {
             mood = if self.ever_online {
                 Mood::Lost
             } else {
@@ -546,8 +573,7 @@ impl Ui {
             status = format!("{apps} {feeling}");
             let critical: Vec<&hearth_proto::Alert> = self
                 .snap
-                .alerts
-                .iter()
+                .open_alerts()
                 .filter(|a| a.level == hearth_proto::Level::Critical)
                 .collect();
             if let Some(worst) = critical.first() {
@@ -559,21 +585,17 @@ impl Ui {
                 headline = "Something needs you.".to_owned();
                 status = match critical.len() {
                     1 => worst.text.clone(),
-                    more => format!(
-                        "{} And {} more below.",
-                        worst.text,
-                        fmt::plural(more - 1, "problem")
-                    ),
+                    2 => format!("{} And 1 more problem.", worst.text),
+                    more => format!("{} And {} more problems.", worst.text, more - 1),
                 };
             } else if self
                 .snap
-                .alerts
-                .iter()
+                .open_alerts()
                 .any(|a| a.level == hearth_proto::Level::Warn)
             {
                 mood = Mood::Uneasy;
                 // Not "all good" above a list of things that are not.
-                headline = match self.snap.alerts.len() {
+                headline = match self.snap.open_alerts().count() {
                     1 => "One thing to look at.".to_owned(),
                     more => format!("{more} things to look at."),
                 };
@@ -655,6 +677,7 @@ impl Ui {
                 }
             }
         }
+        self.show_away();
         self.enter_page();
         if page_changed {
             dom::window().scroll_to_with_x_and_y(0.0, 0.0);
@@ -761,6 +784,8 @@ impl Ui {
             );
             let full = fmt::fraction(disk.used, disk.total);
             dom::toggle_class(&row.root, "tight", full >= DISK_TIGHT);
+            let failing = disk.health.as_ref().is_some_and(|h| !h.passed);
+            dom::toggle_class(&row.root, "failing", failing);
             row.percent
                 .set_inner_html(&format!("{:.0}<small>% full</small>", full * 100.0));
             let mut about = vec![format!(
@@ -768,12 +793,22 @@ impl Ui {
                 fmt::size(disk.total.saturating_sub(disk.used))
             )];
             if let Some(health) = &disk.health {
-                about.push(if health.passed { "Healthy" } else { "Failing" }.to_owned());
+                if health.passed {
+                    about.push("healthy".to_owned());
+                }
                 if let Some(celsius) = health.temp_c {
                     about.push(format!("{celsius:.0} °C"));
                 }
             }
-            dom::text(&row.foot, &about.join(" · "));
+            let about = about.join(" · ");
+            if failing {
+                row.foot.set_inner_html(&format!(
+                    r#"<span class="badge bad">Failing</span> {}"#,
+                    dom::esc(&about)
+                ));
+            } else {
+                dom::text(&row.foot, &about);
+            }
             self.anim.to(row.bar, full);
         }
     }
@@ -846,9 +881,9 @@ impl Ui {
         }
         self.tiles = kept;
         let mut changed = false;
-        for (index, app) in apps.iter().enumerate() {
+        for app in &apps {
             if !self.tiles.iter().any(|t| t.id == app.id) {
-                let tile = Tile::new(&mut self.anim, app, index);
+                let tile = Tile::new(&mut self.anim, app);
                 // Tiles that arrive after the entrance get their own.
                 if self.entered {
                     rise(&mut self.anim, tile.root.clone(), 0.0);
@@ -944,36 +979,38 @@ impl Ui {
         self.add_event_to("events-recent", RECENT_EVENTS, event, animate);
     }
 
+    /// Puts an event at the top of a list. One that repeats a row of the same
+    /// day, a few rows up at most, moves that row to the top and counts it.
     fn add_event_to(&mut self, list_id: &str, keep: usize, event: &LogEvent, animate: bool) {
         let list = dom::id(list_id);
-        let row = dom::el("div", "event");
-        let mark = dom::el("span", "event-mark");
-        dom::attr(&mark, "aria-hidden", "true");
-        match event.app.as_deref() {
-            Some(app) => dom::text(&mark, &tiles::initials(app)),
-            // About the server itself, not one app.
-            None => mark.set_inner_html(&dom::icon("server")),
-        }
-        let text = dom::el("span", "event-text");
-        dom::text(&text, &event.text);
-        let time = dom::el("span", "event-time");
         let by_day = list_id == "events";
+        let day = fmt::day(event.time);
+        let again = latest_events(&list)
+            .into_iter()
+            .find(|row| row.get_attribute("data-day").as_deref() == Some(&day)
+                && dom::within(row, ".event-what").text_content().as_deref() == Some(&event.text));
+        let fresh = again.is_none();
+        let row = again.unwrap_or_else(|| event_row(event, &day));
+        let times = row.get_attribute("data-times").and_then(|n| n.parse().ok()).unwrap_or(0) + 1;
+        dom::attr(&row, "data-times", &times.to_string());
+        let count = dom::within(&row, ".event-times");
+        count.set_hidden(times < 2);
+        if times > 1 {
+            dom::text(&count, &format!("{times} times"));
+        }
         dom::text(
-            &time,
+            &dom::within(&row, ".event-time"),
             &if by_day {
                 fmt::clock(event.time)
             } else {
                 fmt::when(event.time)
             },
         );
-        let _ = row.append_child(&mark);
-        let _ = row.append_child(&text);
-        let _ = row.append_child(&time);
+        row.remove();
         // Newest first.
         let mut before = list.first_child();
         if by_day {
             // The full list is under one heading a day.
-            let day = fmt::day(event.time);
             let heading = list.first_element_child();
             if heading.as_ref().and_then(|h| h.text_content()).as_deref() != Some(&day) {
                 let heading = dom::el("h2", "event-day");
@@ -1000,7 +1037,7 @@ impl Ui {
             }
         }
         dom::id(&format!("{list_id}-empty")).set_hidden(true);
-        if animate && self.entered {
+        if animate && self.entered && fresh {
             rise(&mut self.anim, row, 0.0);
         }
     }
@@ -1009,10 +1046,22 @@ impl Ui {
 
     /// Shows a message. With `undo`, the button sends that app back to the
     /// given state; without, it just dismisses.
-    pub(crate) fn say(&mut self, text: &str, undo: Option<(String, bool)>) {
+    pub(crate) fn say(&mut self, text: &str, undo: Undo) {
+        // Behind a sheet it could be neither read nor pressed.
+        if sheet::is_open() {
+            self.toast_held = Some((text.to_owned(), undo));
+            return;
+        }
         let button = if undo.is_some() { "Undo" } else { "Dismiss" };
         self.toast_undo = undo;
         self.toast.say(&mut self.anim, text, button);
+    }
+
+    /// The sheet has closed: says what was held back meanwhile.
+    fn say_held(&mut self) {
+        if let Some((text, undo)) = self.toast_held.take() {
+            self.say(&text, undo);
+        }
     }
 
     fn hide_toast(&mut self) {
@@ -1074,21 +1123,65 @@ impl Ui {
     pub(crate) fn set_online(&mut self, online: bool) {
         self.online = online;
         if online {
+            dom::window().clear_timeout_with_handle(self.away_timer);
+            self.away_timer = 0;
             self.ever_online = true;
             self.retries = 0;
+            self.set_away(false);
+        } else if !self.away && self.away_timer == 0 {
+            // Most losses are over in a second, as when a phone wakes up. This
+            // runs again for each retry that fails, so the first one counts.
+            self.away_timer = dom::after(AWAY_MS, || with(|ui| ui.set_away(true)));
         }
+    }
+
+    fn set_away(&mut self, away: bool) {
+        self.away = away;
         dom::toggle_class(
             &dom::doc().document_element().expect("has a root"),
             "offline",
-            !online,
+            away,
         );
-        if !online {
+        self.show_away();
+        if away {
             self.tell_story();
         }
+    }
+
+    /// Says on the pages without a headline that their figures are old.
+    fn show_away(&self) {
+        dom::id("offline").set_hidden(!(self.away && self.ever_online && self.page != "home"));
     }
 }
 
 // ---- Shared pieces -------------------------------------------------------
+
+/// The newest rows of a list of events, where a repeat is looked for.
+fn latest_events(list: &HtmlElement) -> Vec<HtmlElement> {
+    let Ok(rows) = list.query_selector_all(".event") else {
+        return Vec::new();
+    };
+    (0..rows.length().min(AGAIN as u32))
+        .filter_map(|i| rows.item(i))
+        .map(|row| row.unchecked_into())
+        .collect()
+}
+
+/// A row for an event, without its time and count.
+fn event_row(event: &LogEvent, day: &str) -> HtmlElement {
+    let row = dom::el("div", "event");
+    dom::attr(&row, "data-day", day);
+    let mark = match event.app.as_deref() {
+        Some(app) => dom::esc(&tiles::initials(app)),
+        // About the server itself, not one app.
+        None => dom::icon("server"),
+    };
+    row.set_inner_html(&format!(
+        r#"<span class="event-mark" aria-hidden="true">{mark}</span><span class="event-text"><span class="event-what">{}</span> <span class="event-times badge" hidden></span></span><span class="event-time"></span>"#,
+        dom::esc(&event.text),
+    ));
+    row
+}
 
 // ---- Page wiring ----------------------------------------------------------
 
@@ -1098,7 +1191,7 @@ fn wire_page() {
 
     // Icons come from weaver-icons, by name.
     dom::fill_icons(&doc.document_element().expect("has a root"));
-    sheet::wire();
+    sheet::wire(|| with(|ui| ui.say_held()));
     jobs::wire();
     home::wire();
     agent::wire();
@@ -1151,7 +1244,9 @@ fn wire_page() {
         }
     });
 
-    hearth_ui::theme::wire("hearth-theme", "th-op");
+    hearth_ui::theme::wire("hearth-theme", "th-op", || {
+        with(|ui| ui.repaint_history())
+    });
 
     // Point the Beacon rail button at the sibling beacon.<domain> host when
     // Hearth is reached by hostname, keeping the default href otherwise.

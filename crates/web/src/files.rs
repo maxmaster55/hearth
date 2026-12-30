@@ -31,6 +31,18 @@ pub(crate) struct State {
     names: Vec<String>,
     /// The shared root's full path on the server.
     root: String,
+    /// Counts what was asked for, listings and searches alike: only the
+    /// answer to the latest is shown.
+    asked: u64,
+    /// The number of the latest listing among those.
+    listing: u64,
+}
+
+/// Whether the answer to this request is still the one to show.
+fn is_latest(asked: u64) -> bool {
+    let mut latest = false;
+    with(|ui| latest = ui.page == "files" && ui.files.asked == asked);
+    latest
 }
 
 /// `name` inside the folder `path`.
@@ -174,6 +186,10 @@ impl Ui {
         }
         self.files.path = path.clone();
         dom::input("files-search").set_value("");
+        dom::id("files-clear").set_hidden(true);
+        self.files.asked += 1;
+        self.files.listing = self.files.asked;
+        let asked = self.files.asked;
         spawn_local(async move {
             let reply = api(
                 "GET",
@@ -182,7 +198,8 @@ impl Ui {
             )
             .await;
             match reply {
-                Ok((200, listing)) => with(|ui| ui.render_files(&path, &listing)),
+                Ok((200, listing)) => with(|ui| ui.render_files(&path, &listing, asked)),
+                _ if !is_latest(asked) => {}
                 other => {
                     report(other, "That folder could not be opened.");
                     // A folder that vanished: go back to the top.
@@ -194,9 +211,9 @@ impl Ui {
         });
     }
 
-    fn render_files(&mut self, path: &str, listing: &Value) {
+    fn render_files(&mut self, path: &str, listing: &Value, asked: u64) {
         // The page may have moved on while the request was out.
-        if self.page != "files" || self.files.path != path {
+        if self.page != "files" || self.files.path != path || self.files.listing != asked {
             return;
         }
         let root = listing["root"].as_str().unwrap_or("Files");
@@ -214,6 +231,13 @@ impl Ui {
             ));
         }
         self.html("files-crumbs", crumbs);
+        // On a phone the path is one line that scrolls: show its end.
+        let path_line = dom::id("files-crumbs");
+        path_line.set_scroll_left(path_line.scroll_width());
+        // A search asked for since then fills the list instead.
+        if self.files.asked != asked {
+            return;
+        }
 
         let entries = listing["entries"].as_array().cloned().unwrap_or_default();
         self.files.names = entries
@@ -249,11 +273,20 @@ impl Ui {
         self.show_picked();
     }
 
-    /// Shows the bar of actions for the ticked names, or hides it.
+    /// Says how many names are ticked, and offers what can be done to them.
     fn show_picked(&self) {
         let count = self.files.picked.len();
-        dom::id("files-picked").set_hidden(count == 0);
-        dom::text(&dom::id("files-picked-count"), &format!("{count} selected"));
+        // The bar stays while there is something to tick, so ticking moves nothing.
+        dom::id("files-picked").set_hidden(self.files.names.is_empty());
+        dom::id("files-acts").set_hidden(count == 0);
+        dom::text(
+            &dom::id("files-picked-count"),
+            &if count == 0 {
+                "Select all".to_owned()
+            } else {
+                format!("{count} selected")
+            },
+        );
         let all = dom::input("files-all");
         all.set_checked(count > 0 && count == self.files.names.len());
         all.set_indeterminate(count > 0 && count < self.files.names.len());
@@ -288,6 +321,8 @@ impl Ui {
     /// Searches names under the folder showing and lists what matched.
     fn search_files(&mut self, query: String) {
         let path = self.files.path.clone();
+        self.files.asked += 1;
+        let asked = self.files.asked;
         spawn_local(async move {
             let url = at(format!(
                 "/api/files/search?q={}&path={}",
@@ -295,14 +330,15 @@ impl Ui {
                 encode(&path)
             ));
             let reply = api("GET", &url, Body::None).await;
+            // The box may have been emptied while the search ran.
+            if !is_latest(asked) {
+                return;
+            }
             let Ok((200, found)) = reply else {
                 report(reply, "The search failed.");
                 return;
             };
             with(|ui| {
-                if ui.page != "files" || ui.files.path != path {
-                    return;
-                }
                 ui.files.picked.clear();
                 ui.files.names.clear();
                 let results = found["results"].as_array().cloned().unwrap_or_default();
@@ -371,7 +407,7 @@ fn row(
     };
     let pick = match picked {
         Some(on) => format!(
-            r#"<input type="checkbox" data-pick="{}" aria-label="Select {}"{}>"#,
+            r#"<label class="pick"><input type="checkbox" data-pick="{}" aria-label="Select {}"{}></label>"#,
             dom::esc(name),
             dom::esc(name),
             if on { " checked" } else { "" }
@@ -381,7 +417,7 @@ fn row(
     // Links and network shares are for the shared folder, not a cloud drive.
     let share = if place().is_empty() {
         format!(
-            r#"<button class="icon-btn" data-share="{path}"{dir} aria-label="Share {attr}" type="button">{}</button>"#,
+            r#"<button class="icon-btn" data-share="{path}"{dir} aria-label="Share {attr}" type="button">{}<span class="word">Share</span></button>"#,
             dom::icon("link"),
             attr = dom::esc(name),
             path = dom::esc(&full),
@@ -391,9 +427,10 @@ fn row(
         String::new()
     };
     format!(
-        r#"<div class="file">{pick}<span class="icon" aria-hidden="true">{}</span>{link}<span class="meta">{size}</span><span class="meta">{}</span><span>{share}<button class="icon-btn" data-rename="{path}" aria-label="Rename {attr}" type="button">{}</button><button class="icon-btn" data-delete="{path}" aria-label="Delete {attr}" type="button">{}</button></span></div>"#,
+        r#"<div class="file">{pick}<span class="icon" aria-hidden="true">{}</span>{link}<span class="meta size">{size}</span><span class="meta when">{}</span><button class="icon-btn file-more" data-more aria-expanded="false" aria-label="What to do with {attr}" type="button">{}</button><span class="file-acts">{share}<button class="icon-btn" data-rename="{path}" aria-label="Rename {attr}" type="button">{}<span class="word">Rename</span></button><button class="icon-btn" data-delete="{path}" aria-label="Delete {attr}" type="button">{}<span class="word">Delete</span></button></span></div>"#,
         dom::icon(icon),
         dom::esc(when),
+        dom::icon("ellipsis"),
         dom::icon("pencil"),
         dom::icon("trash-2"),
         attr = dom::esc(name),
@@ -465,10 +502,10 @@ fn open(path: String) {
     let raw = dom::esc(&at(format!("/api/files/raw?path={}", encode(&path))));
     if is_image(&name) {
         let body = format!(
-            r#"<img class="preview" src="{raw}" alt="{}"><p><a href="{raw}" download>Download</a></p>"#,
+            r#"<img class="preview" src="{raw}" alt="{}"><p><a class="more" href="{raw}" download>Download</a></p>"#,
             dom::esc(&name)
         );
-        return sheet::ask(&name, &body, "Close", false, || {});
+        return sheet::show(&name, &body, "Close");
     }
     spawn_local(async move {
         let url = at(format!("/api/files/text?path={}", encode(&path)));
@@ -569,11 +606,18 @@ fn share(path: String, is_dir: bool) {
                     dom::esc(&fmt::day_time(expires)),
                     dom::esc(&url)
                 );
-                sheet::ask("Link made", &body, "Copy and close", false, move || {
-                    let clipboard = dom::window().navigator().clipboard();
-                    let _ = clipboard.write_text(&url);
-                    with(|ui| ui.say("Link copied", None));
-                });
+                sheet::show_with(
+                    "Link made",
+                    &body,
+                    "Copy and close",
+                    Some("Close"),
+                    false,
+                    move || {
+                        let clipboard = dom::window().navigator().clipboard();
+                        let _ = clipboard.write_text(&url);
+                        with(|ui| ui.say("Link copied", None));
+                    },
+                );
                 let field = dom::input("share-url");
                 let _ = field.focus();
                 field.select();
@@ -581,6 +625,8 @@ fn share(path: String, is_dir: bool) {
         },
     );
 }
+
+const NO_LINKS: &str = "<p>No links are live. Share a file or folder from its row.</p>";
 
 /// Lists the live links, each with a button to revoke it.
 fn show_links() {
@@ -592,7 +638,7 @@ fn show_links() {
         };
         let shares = listing["shares"].as_array().cloned().unwrap_or_default();
         let body = if shares.is_empty() {
-            "<p>No links are live. Share a file or folder from its row.</p>".to_owned()
+            NO_LINKS.to_owned()
         } else {
             let rows: String = shares
                 .iter()
@@ -609,7 +655,7 @@ fn show_links() {
                 .collect();
             format!(r#"<div class="shares">{rows}</div>"#)
         };
-        sheet::ask("Shared links", &body, "Done", false, || {});
+        sheet::show("Shared links", &body, "Done");
     });
 }
 
@@ -698,6 +744,12 @@ pub(crate) fn wire() {
             share(path, is_dir);
         } else if let Some(path) = named("data-open") {
             open(path);
+        } else if let Some(button) = dom::hit(&e, "[data-more]") {
+            // On a phone the row's buttons wait behind this one.
+            if let Some(row) = button.closest(".file").ok().flatten() {
+                let on = row.class_list().toggle("open").unwrap_or(false);
+                dom::attr(&button, "aria-expanded", if on { "true" } else { "false" });
+            }
         } else if let Some(name) = named("data-size") {
             let Some(button) = dom::hit(&e, "[data-size]") else {
                 return;
@@ -798,6 +850,13 @@ pub(crate) fn wire() {
                 if let Some(row) = button.closest(".share").ok().flatten() {
                     row.remove();
                 }
+                let left = dom::id("sheet-body")
+                    .query_selector(".share")
+                    .ok()
+                    .flatten();
+                if left.is_none() {
+                    dom::id("sheet-body").set_inner_html(NO_LINKS);
+                }
                 with(|ui| ui.say("Link revoked", None));
             }
         });
@@ -856,6 +915,18 @@ pub(crate) fn wire() {
     });
     dom::listen_forever(&dom::id("files-links"), "click", |_: web_sys::Event| {
         show_links()
+    });
+    // An emptied box shows the folder again, without Enter.
+    dom::listen_forever(&dom::id("files-search"), "input", |_: web_sys::Event| {
+        let empty = dom::input("files-search").value().is_empty();
+        dom::id("files-clear").set_hidden(empty);
+        if empty {
+            with(|ui| ui.open_files());
+        }
+    });
+    dom::listen_forever(&dom::id("files-clear"), "click", |_: web_sys::Event| {
+        with(|ui| ui.open_files());
+        let _ = dom::input("files-search").focus();
     });
     dom::listen_forever(&dom::id("files-find"), "submit", |e: web_sys::Event| {
         e.prevent_default();

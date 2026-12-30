@@ -56,7 +56,7 @@ async function open(element, container) {
     cursorBlink: true,
     fontFamily: 'ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace',
     fontSize: 14,
-    theme: { background: "#0f1416", foreground: "#dee3e5", cursor: color("--pc") || "#a9edff" },
+    theme: { background: color("--term") || "#0f1416", foreground: "#dee3e5", cursor: color("--cursor") || "#a9edff", cursorAccent: color("--term") || "#0f1416" },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);

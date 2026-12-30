@@ -177,7 +177,151 @@ pub fn set_html(name: &str, markup: String) {
     });
 }
 
+thread_local! {
+    /// The children last put in each list, each with the markup it was made from.
+    static LISTS: std::cell::RefCell<std::collections::HashMap<String, Vec<(String, HtmlElement)>>> = std::cell::RefCell::default();
+}
+
+/// Which rows can stay while the others move around them: the longest run that
+/// is in order already, and always the row at `held`. `was` says where each
+/// row, in the order now wanted, stood before; a new one stood nowhere.
+fn steady(was: &[Option<usize>], held: Option<usize>) -> Vec<bool> {
+    let old: Vec<usize> = was.iter().copied().flatten().collect();
+    if old.is_sorted() {
+        return was.iter().map(Option::is_some).collect();
+    }
+    // The best run that ends at each row: its weight, and the row before it.
+    let mut runs: Vec<(usize, Option<usize>)> = Vec::new();
+    for (i, place) in was.iter().enumerate() {
+        let weight = if held == Some(i) { was.len() + 1 } else { 1 };
+        let mut run = (0, None);
+        for (j, &(before, _)) in runs.iter().enumerate() {
+            if was[j].is_some() && was[j] < *place && before > run.0 {
+                run = (before, Some(j));
+            }
+        }
+        runs.push((run.0 + weight, run.1));
+    }
+    let mut last = None;
+    for i in (0..was.len()).filter(|&i| was[i].is_some()) {
+        if last.is_none_or(|l: usize| runs[i].0 > runs[l].0) {
+            last = Some(i);
+        }
+    }
+    let mut stays = vec![false; was.len()];
+    while let Some(i) = last {
+        stays[i] = true;
+        last = runs[i].1;
+    }
+    stays
+}
+
+/// Like [`set_html`] for a list. Each item is the markup of one element, and
+/// one whose markup is already in the list stays as it is, with its loaded
+/// pictures. When the order changes, only rows that changed place are moved,
+/// and never the one with the focus: a move would take away its focus and
+/// scroll position. Returns the elements in order, for what changes too often
+/// to be in the markup.
+/// Everything interpolated into `items` must be escaped.
+pub fn set_list(name: &str, items: Vec<String>) -> Vec<HtmlElement> {
+    LISTS.with(|lists| {
+        let mut lists = lists.borrow_mut();
+        let host = id(name);
+        let old = lists.remove(name).unwrap_or_else(|| {
+            host.set_inner_html("");
+            Vec::new()
+        });
+        let mut left = std::collections::HashMap::new();
+        for (place, (markup, row)) in old.into_iter().enumerate() {
+            if let Some((_, twin)) = left.insert(markup, (place, row)) {
+                twin.remove();
+            }
+        }
+        let mut was = Vec::new();
+        let drawn: Vec<(String, HtmlElement)> = items
+            .into_iter()
+            .map(|markup| {
+                let (place, row) = match left.remove(&markup) {
+                    Some((place, row)) => (Some(place), row),
+                    None => (None, from_markup(&markup)),
+                };
+                was.push(place);
+                (markup, row)
+            })
+            .collect();
+        for (_, row) in left.values() {
+            row.remove();
+        }
+        let focus = doc().active_element();
+        let held = drawn
+            .iter()
+            .position(|(_, row)| focus.is_some() && row.contains(focus.as_deref()));
+        let mut after: Option<&web_sys::Node> = None;
+        for ((_, row), stays) in drawn.iter().zip(steady(&was, held)).rev() {
+            if !stays {
+                let _ = host.insert_before(row, after);
+            }
+            after = Some(row);
+        }
+        let rows = drawn.iter().map(|(_, row)| row.clone()).collect();
+        lists.insert(name.to_owned(), drawn);
+        rows
+    })
+}
+
+/// The one element that `markup` describes.
+fn from_markup(markup: &str) -> HtmlElement {
+    let holder = el("div", "");
+    holder.set_inner_html(markup);
+    let element = holder.first_element_child().expect("one element's markup");
+    element.remove();
+    element.unchecked_into()
+}
+
+/// The first element inside `root` that matches, for markup just made.
+pub fn within(root: &Element, selector: &str) -> HtmlElement {
+    root.query_selector(selector)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("no {selector} in the markup"))
+        .unchecked_into()
+}
+
+/// Whether the page is as narrow as the stylesheet's phone layout.
+pub fn phone() -> bool {
+    window()
+        .match_media("(max-width:700px)")
+        .ok()
+        .flatten()
+        .is_some_and(|query| query.matches())
+}
+
 /// Makes the next [`set_html`] of this element write, whatever it holds.
 pub fn forget_html(name: &str) {
     HTML.with(|cache| cache.borrow_mut().remove(name));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::steady;
+
+    #[test]
+    fn only_rows_that_changed_place_are_moved() {
+        let old = |places: &[usize]| places.iter().map(|&p| Some(p)).collect::<Vec<_>>();
+        // The first of three went last: the other two stay.
+        assert_eq!(steady(&old(&[1, 2, 0]), None), [true, true, false]);
+        // The last went first.
+        assert_eq!(steady(&old(&[2, 0, 1]), None), [false, true, true]);
+        // Of two that changed places, the one with the focus stays.
+        assert_eq!(steady(&old(&[1, 0]), Some(0)), [true, false]);
+        assert_eq!(steady(&old(&[1, 0]), Some(1)), [false, true]);
+        assert_eq!(steady(&old(&[1, 2, 0]), Some(2)), [false, false, true]);
+    }
+
+    #[test]
+    fn new_rows_go_between_the_old() {
+        assert_eq!(steady(&[None, Some(0), None, Some(3)], None), [false, true, false, true]);
+        assert_eq!(steady(&[None, Some(1), Some(0)], None), [false, true, false]);
+        assert_eq!(steady(&[], None), [false; 0]);
+    }
 }

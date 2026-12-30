@@ -193,8 +193,8 @@ pub(crate) fn wire() {
         );
     });
     dom::listen_forever(&dom::id("account-add"), "click", |_: web_sys::Event| {
-        let body = r#"<label class="field">Name<input id="account-name" type="text" maxlength="31" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
-<label class="field">Password (8 characters or more)<input id="account-password" type="password" autocomplete="new-password" required></label>
+        let body = r#"<label class="field">Name<input id="account-name" type="text" maxlength="31" autocomplete="off" autocapitalize="none" spellcheck="false" pattern="\s*[A-Za-z][A-Za-z0-9_\-]*\s*" title="Letters, digits, - and _, starting with a letter" required></label>
+<label class="field">Password (8 characters or more)<input id="account-password" type="password" autocomplete="new-password" minlength="8" required></label>
 <p>They can do everything you can. Names are lowercase letters, digits, - and _.</p>"#;
         sheet::ask("Add a person", body, "Add", false, || {
             let name = dom::input("account-name").value().trim().to_lowercase();

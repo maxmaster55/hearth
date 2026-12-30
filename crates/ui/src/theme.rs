@@ -50,8 +50,9 @@ fn buttons() -> Vec<Element> {
 
 /// Applies the saved theme and wires the `.theme` buttons. `key` is where
 /// the choice is stored; `light` is the theme used when the system is not
-/// asking for dark.
-pub fn wire(key: &'static str, light: &'static str) {
+/// asking for dark. `changed` runs after a new theme is applied, to repaint
+/// what is not drawn by the stylesheet.
+pub fn wire(key: &'static str, light: &'static str, changed: fn()) {
     let window = dom::window();
     let storage = window.local_storage().ok().flatten();
     let saved = storage
@@ -73,6 +74,7 @@ pub fn wire(key: &'static str, light: &'static str) {
         let storage = storage.clone();
         dom::listen_forever(&button, "click", move |_: web_sys::Event| {
             apply(&name);
+            changed();
             if let Some(storage) = &storage {
                 let _ = storage.set_item(key, &name);
             }

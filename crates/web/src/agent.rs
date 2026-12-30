@@ -2,12 +2,15 @@
 //! `hearthd` relays (`/api/agent`). Everything the agent or a command says
 //! is put on the page as text, never as markup.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use hearth_ui::mascot::{Mascot, State as Pose};
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{Element, EventSource, HtmlElement, HtmlTextAreaElement};
+use web_sys::{Element, EventSource, HtmlElement, HtmlTextAreaElement, ResizeObserver};
 
 use crate::gate::{api, Body};
 use crate::parts::Orb;
@@ -145,6 +148,32 @@ fn add<T>(change: impl FnOnce(&HtmlElement) -> T) -> T {
         log.set_scroll_top(log.scroll_height());
     }
     made
+}
+
+/// Keeps the newest line in view when the conversation gets less room, as
+/// when a job card appears below it. Only its last scroll says whether it was
+/// at the end, since a smaller log is not scrolled.
+fn follow_log() {
+    let log = dom::id("agent-log");
+    let end = Rc::new(Cell::new(true));
+    dom::listen_forever(&log, "scroll", {
+        let (log, end) = (log.clone(), end.clone());
+        move |_: web_sys::Event| {
+            end.set(log.scroll_height() - log.scroll_top() - log.client_height() < 80);
+        }
+    });
+    let resized = Closure::<dyn Fn()>::new({
+        let log = log.clone();
+        move || {
+            if end.get() {
+                log.set_scroll_top(log.scroll_height());
+            }
+        }
+    });
+    if let Ok(observer) = ResizeObserver::new(resized.as_ref().unchecked_ref()) {
+        observer.observe(&log);
+    }
+    resized.forget();
 }
 
 /// The why and the command from an approval's description, which the agent's
@@ -609,6 +638,7 @@ pub(crate) fn wire() {
             with(|ui| ui.send_to_agent(&text));
         }
     });
+    follow_log();
     dom::listen_forever(&dom::id("agent-log"), "click", |e: web_sys::Event| {
         let Some(button) = dom::hit(&e, "[data-answer]") else {
             return;

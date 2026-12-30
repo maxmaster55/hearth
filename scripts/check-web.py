@@ -193,7 +193,7 @@ PROBE = r"""
     await wait(500);
     await rep("Back returns to the previous page", visible($("#grid")) && location.hash === "#apps", location.hash);
 
-    // A switch: the knob is a spring from 20px to 0.
+    // A switch: the knob is a spring from 18px to 0.
     const jelly = tileOf("Jellyfin");
     $(".switch", jelly).click();
     let xs = await sample(900, () => knobX(jelly));
@@ -207,7 +207,7 @@ PROBE = r"""
     // Undo from the toast sends it back.
     $("#toast-btn").click();
     await wait(900);
-    await rep("undo restarts the app", $(".switch", jelly).getAttribute("aria-checked") === "true" && Math.abs(knobX(jelly) - 20) < 0.5, knobX(jelly));
+    await rep("undo restarts the app", $(".switch", jelly).getAttribute("aria-checked") === "true" && Math.abs(knobX(jelly) - 18) < 0.5, knobX(jelly));
 
     // Reversed mid-flight: the knob must turn around, not jump.
     $(".switch", jelly).click();
@@ -222,7 +222,12 @@ PROBE = r"""
     const second = await sample(900, () => knobX(jelly));
     xs = first.concat(second);
     const lowest = Math.min(...xs);
-    await rep("interrupted switch reverses without a jump", maxStep(xs) < 7 && lowest > 1 && lowest < 19.5 && Math.abs(xs[xs.length - 1] - 20) < 0.3, `lowest ${lowest.toFixed(1)}px, largest step ${maxStep(xs).toFixed(2)}px`);
+    await rep("interrupted switch reverses without a jump", maxStep(xs) < 7 && lowest > 1 && lowest < 17.5 && Math.abs(xs[xs.length - 1] - 18) < 0.3, `lowest ${lowest.toFixed(1)}px, largest step ${maxStep(xs).toFixed(2)}px`);
+
+    // Off and on twice is two lines with a count, not four.
+    await wait(400);
+    const lines = $$("#events .event").map((e) => e.textContent).filter((t) => /Jellyfin (stopped|started)/.test(t));
+    await rep("the same news twice is one line with a count", lines.length === 2 && lines.every((t) => /2 times/.test(t)), lines.join(" | "));
 
     // Hover: the avatar turns a quarter and its outline morphs.
     const immich = tileOf("Immich");
@@ -311,11 +316,14 @@ PROBE = r"""
     await wait(500);
     $("#check-updates").click();
     location.hash = "#home";
-    await until(() => !$("#update-all").hidden, 20000);
-    await rep("updates found are offered on Home", $("#update-all").textContent === "Update 2 apps", $("#update-all").textContent);
+    await until(() => !$(".badge", tileOf("Pi-hole")).hidden, 20000);
+    await rep("Home does not offer an update Hearth cannot do", $("#update-all").hidden);
     location.hash = "#apps";
     await wait(500);
-    await rep("apps with an update carry a badge", !$(".badge", tileOf("Pihole")).hidden && $(".badge", tileOf("Jellyfin")).hidden);
+    await rep("apps with an update carry a badge", !$(".badge", tileOf("Pi-hole")).hidden && $(".badge", tileOf("Jellyfin")).hidden);
+    location.hash = "#app/pihole";
+    await until(() => /newer version/.test($("#app-sub").textContent));
+    await rep("the page of an app made by hand says how to update it", /not created with Compose/.test($("#app-sub").textContent) && !/update/.test(acts()), $("#app-sub").textContent);
 
     // ---- Store: install, edit, remove ---------------------------------------------
     location.hash = "#store";
@@ -335,10 +343,19 @@ PROBE = r"""
     $('[data-install="uptimekuma"]').click();
     await until(() => $("#sheet").open);
     await rep("installing first shows the compose file", $("#sheet").open && /louislam\/uptime-kuma/.test($("#sheet-compose").value) && $("#sheet-title").textContent === "Install Uptime Kuma", $("#sheet-title").textContent);
+    const [ok, cancel] = ["#sheet-ok", "#sheet-cancel"].map((s) => $(s).getBoundingClientRect());
+    await rep("the accept button is as large as Cancel", Math.abs(ok.width - cancel.width) < 1 && Math.abs(ok.height - cancel.height) < 1 && ok.height >= 40, `${ok.width}x${ok.height} and ${cancel.width}x${cancel.height}`);
     if (MODE === "probe") {
       $("#sheet-ok").click();
       await until(() => /Installing Uptime Kuma/.test($("#jobs").textContent));
       await rep("the install shows as a running job", /Installing Uptime Kuma/.test($("#jobs").textContent) && /Running/.test($("#jobs").textContent));
+      $("[data-job-hide]").click();
+      await wait(100);
+      const tucked = $("#jobs-more").textContent;
+      await rep("a running job can be hidden behind a small button", !$("#jobs .job") && visible($("#jobs-more")) && /1 job running/.test(tucked), tucked);
+      $("#jobs-more").click();
+      await wait(50);
+      await rep("and brought back", /Installing Uptime Kuma/.test($("#jobs").textContent), $("#jobs").textContent.slice(0, 60));
       const toggle = $("[data-job-toggle]"), firstLine = $("#jobs .job-line").textContent;
       await until(() => $("#jobs .job-line").textContent !== firstLine);
       await rep("a new output line keeps the same buttons", $("#jobs .job-line").textContent !== firstLine && $("[data-job-toggle]") === toggle, `${firstLine} -> ${$("#jobs .job-line").textContent}`);
@@ -347,11 +364,13 @@ PROBE = r"""
       await rep("the job's own output is one click away", /compose .*up --detach/.test($("#jobs pre").textContent) && /Started/.test($("#jobs pre").textContent), $("#jobs pre").textContent.slice(0, 60));
       await until(() => /Installed/.test($("#store-grid").textContent));
       await rep("the store marks it installed", /Installed/.test($("#store-grid").textContent));
+      await until(() => tileOf("Uptime Kuma"));
       location.hash = "#app/uptimekuma";
-      await until(() => $("#app-name").textContent === "Uptime Kuma" && /Running/.test($("#app-sub").textContent));
-      await rep("the installed app has its page, icon and managed actions", acts() === "restart,pin,terminal,edit,clone,backup,remove" && !!$("#app-avatar img"), acts());
+      await until(() => $("#app-name").textContent === "Uptime Kuma" && /Running/.test($("#app-sub").textContent) && /edit/.test(acts()));
+      await rep("the installed app has its page, icon and managed actions", acts() === "restart,pin,terminal,edit,clone,backup,remove" && !!$("#app-avatar img"), `${acts()} | ${$("#app-name").textContent} | ${$("#app-sub").textContent}`);
       $('[data-act="edit"]').click();
       await until(() => $("#sheet").open);
+      if (!$("#sheet-compose")) await rep("the edit sheet opened", false, `${location.hash} ${$("#sheet").open} ${$("#sheet-title").textContent} toast ${toast()}`);
       await rep("its compose file opens in the editor", /3001:3001/.test($("#sheet-compose").value) && /stacks\/uptimekuma\/compose.yaml/.test($("#sheet-body").textContent));
       $("#sheet-compose").value = $("#sheet-compose").value.replace('"3001:3001"', '"3002:3001"');
       $("#sheet-ok").click();
@@ -411,10 +430,10 @@ PROBE = r"""
 
     // Ticking a name shows what can be done with it.
     $('[data-pick="readme.txt"]').click();
-    await until(() => !$("#files-picked").hidden);
+    await until(() => !$("#files-acts").hidden);
     await rep("ticking a name shows the selection bar", $("#files-picked-count").textContent === "1 selected", $("#files-picked-count").textContent);
     $('#files-picked [data-op="clear"]').click();
-    await until(() => $("#files-picked").hidden);
+    await until(() => $("#files-acts").hidden);
 
     // A name search lists matches from below the folder.
     $("#files-search").value = "READ";
@@ -424,6 +443,17 @@ PROBE = r"""
     $("#files-search").value = "";
     $("#files-find").requestSubmit();
     await until(() => $$("#files-list .file").length === 2);
+
+    // A search that is cleared while it still runs does not come back.
+    const fetched = window.fetch;
+    window.fetch = async (...args) => { if (/files\/search/.test(args[0].url || args[0])) await wait(600); return fetched(...args); };
+    $("#files-search").value = "READ";
+    $("#files-find").requestSubmit();
+    await wait(100);
+    $("#files-clear").click();
+    await wait(1200);
+    window.fetch = fetched;
+    await rep("a search that was cleared does not come back", $$("#files-list .file").length === 2 && !$("#files-picked").hidden, `${$$("#files-list .file").length} rows`);
 
     // A share link works without a login, and revoking it ends it.
     $('[data-share="readme.txt"]').click();
@@ -452,6 +482,10 @@ PROBE = r"""
     await wait(500);
     $("#notify-url").value = "ftp://example.org/topic";
     $("#notify-form").requestSubmit();
+    $('[data-power="restart"]').click();
+    await wait(900);
+    await rep("news waits while a sheet is open", $("#sheet").open && !/https:\/\//.test(toast()), toast());
+    $("#sheet").close("cancel");
     await until(() => /https:\/\//.test(toast()));
     await rep("a bad notification address is explained", /https:\/\//.test(toast()), toast());
     await rep("settings say what is switched on", /The terminal is on/.test($("#about-text").textContent) && /simulated/.test($("#about-text").textContent) && !$("#power-actions").hidden, $("#about-text").textContent);
@@ -461,8 +495,15 @@ PROBE = r"""
     $("#sheet").close("cancel");
 
     // ---- Go-to palette ----------------------------------------------------------------
-    dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
+    const palette = () => dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
+    palette();
     await wait(200);
+    $("#palette-input").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp" }));
+    const reached = $("#palette-list").scrollTop;
+    $("#palette").close();
+    palette();
+    await wait(200);
+    await rep("the palette opens at its first row, wherever it was left", reached > 0 && $("#palette-list").scrollTop === 0 && $("#palette-list .pal").getAttribute("aria-selected") === "true", `${reached} then ${$("#palette-list").scrollTop}`);
     $("#palette-input").value = "imm";
     $("#palette-input").dispatchEvent(new Event("input"));
     await wait(100);
@@ -496,7 +537,7 @@ PROBE = r"""
     $('.nav[href="#apps"]').click();
     await wait(600);
     tileOf("Nextcloud").dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
-    $(".switch", tileOf("Pihole")).click();
+    $(".switch", tileOf("Pi-hole")).click();
     await wait(900);
     await rep("no errors during interaction", errors.length === 0, errors.join("; "));
     await send("done", {});
@@ -514,6 +555,16 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def wait_for(port, seconds=20):
+    """Waits until the server answers on the port."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.1)
 
 
 class Reports(http.server.BaseHTTPRequestHandler):
@@ -577,7 +628,7 @@ def run(mode, size, args, report_port, out):
             env=dict(os.environ, HEARTH_PRIV_SOCKET=os.path.join(tmp, "no-helper.sock")),
         )
         try:
-            time.sleep(0.5)
+            wait_for(port)
             profile = os.path.join(tmp, "profile")
             os.makedirs(profile)
             shot = os.path.join(out, f"{mode}-{size[0]}.png")
@@ -586,6 +637,9 @@ def run(mode, size, args, report_port, out):
                  f"--window-size={size[0]},{size[1]}", "--screenshot", shot, f"http://127.0.0.1:{port}/"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=200, check=False,
             )
+            # The modes that only take a picture report nothing else.
+            if not Reports.done.is_set():
+                Reports.results.append({"name": f"the {mode} page ran to the end", "ok": False, "detail": f"{size[0]} px"})
             return shot if os.path.exists(shot) else None
         finally:
             server.terminate()
@@ -632,15 +686,15 @@ def main():
         ("agent", (400, 900)),
     ]
     shots = [run(mode, size, args, report_port, args.out) for mode, size in plan if args.only in (None, mode)]
+    if not shots:
+        sys.exit(f"check-web: there is no mode called {args.only}")
     failed = 0
     for r in Reports.results:
         failed += not r["ok"]
         print(("ok    " if r["ok"] else "FAIL  ") + r["name"] + (f"  [{r['detail']}]" if r["detail"] else ""))
-    if not Reports.results:
-        print("FAIL  the probe never reported; the page may not have loaded")
-        failed += 1
     for shot in shots:
         print("screenshot", shot or "missing")
+        failed += shot is None
     sys.exit(1 if failed else 0)
 
 

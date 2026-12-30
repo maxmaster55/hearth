@@ -135,16 +135,17 @@ impl Ui {
             self.store.filter = "All".into();
         }
 
-        // Category chips, the current one swollen so the row reads as one control.
-        let chip = |name: &str, on: bool| {
+        // Category chips. Which one is in force is not in the markup, so the
+        // one just pressed stays, and keeps the focus.
+        let chip = |name: &str| {
             format!(
-                r#"<button class="filter" data-filter="{0}" aria-pressed="{on}">{0}</button>"#,
+                r#"<button class="filter" data-filter="{0}" type="button">{0}</button>"#,
                 dom::esc(name)
             )
         };
-        let mut chips = chip("All", self.store.filter == "All");
+        let mut chips = chip("All");
         for category in &categories {
-            chips.push_str(&chip(category, self.store.filter == *category));
+            chips.push_str(&chip(category));
         }
         self.html(
             "store-filters",
@@ -154,6 +155,7 @@ impl Ui {
                 String::new()
             },
         );
+        dom::press_only(&dom::id("store-filters"), "data-filter", &self.store.filter);
 
         // Store pills, each with how many apps it offers.
         let names = self.store_names();
@@ -162,14 +164,14 @@ impl Ui {
             self.store.store = "All".into();
         }
         let pills = if names.len() > 1 {
-            let pill = |label: &str, value: &str, on: bool| {
+            let pill = |label: &str, value: &str| {
                 format!(
-                    r#"<button class="filter pill" data-store="{0}" aria-pressed="{on}">{1}</button>"#,
+                    r#"<button class="filter" data-store="{0}" type="button">{1}</button>"#,
                     dom::esc(value),
                     dom::esc(label)
                 )
             };
-            let mut markup = pill("All stores", "All", self.store.store == "All");
+            let mut markup = pill("All stores", "All");
             for name in &names {
                 let count = self
                     .store
@@ -177,23 +179,19 @@ impl Ui {
                     .iter()
                     .filter(|a| a.sources.iter().any(|s| s == name))
                     .count();
-                markup.push_str(&pill(
-                    &format!("{name}  {count}"),
-                    name,
-                    self.store.store == *name,
-                ));
+                markup.push_str(&pill(&format!("{name}  {count}"), name));
             }
             markup
         } else {
             String::new()
         };
         self.html("store-pills", pills);
+        dom::press_only(&dom::id("store-pills"), "data-store", &self.store.store);
 
         // The apps that survive the search, the store pill and the category chip.
         let query = self.store.query.trim().to_lowercase();
-        let mut cards = String::new();
-        let mut shown = 0usize;
-        for (index, app) in self.store.apps.iter().enumerate() {
+        let mut cards = Vec::new();
+        for app in &self.store.apps {
             if self.store.filter != "All" && app.category != self.store.filter {
                 continue;
             }
@@ -203,29 +201,19 @@ impl Ui {
             if !query.is_empty() && !answers(app, &query) {
                 continue;
             }
-            shown += 1;
 
-            let mut about = dom::esc(&app.tagline);
-            if app.sources.len() > 1 {
-                about.push_str(&format!("<br>From {}", dom::esc(&app.sources.join(", "))));
-            }
             let recommended = if app.recommended {
                 r#"<span class="badge rec">Recommended</span>"#.to_owned()
             } else {
                 String::new()
             };
-            // Which store it is from only says something when there are several.
-            let from = app
+            // Which stores have it only says something when there are several.
+            let from: String = app
                 .sources
-                .first()
+                .iter()
                 .filter(|_| self.store.sources.len() > 1)
-                .map(|s| {
-                    format!(
-                        r#"<span class="badge from">{}</span>"#,
-                        dom::esc(s)
-                    )
-                })
-                .unwrap_or_default();
+                .map(|s| format!(r#"<span class="badge from">{}</span>"#, dom::esc(s)))
+                .collect();
             let installed = if app.installed {
                 format!(
                     r##"<a class="more" href="#app/{}">Installed</a>"##,
@@ -235,30 +223,31 @@ impl Ui {
                 String::new()
             };
             let action = if !app.unavailable.is_empty() {
-                format!("{installed}<p>{}</p>", dom::esc(&app.unavailable))
+                format!(r#"<p class="note">{}</p>{installed}"#, dom::esc(&app.unavailable))
             } else if app.installed {
                 installed
             } else {
                 let note = if app.engine_note.is_empty() {
                     String::new()
                 } else {
-                    format!("<p>{}</p>", dom::esc(&app.engine_note))
+                    format!(r#"<p class="note">{}</p>"#, dom::esc(&app.engine_note))
                 };
                 format!(
                     r#"{note}<button class="primary small" data-install="{}" type="button">Install</button>"#,
                     dom::esc(&app.id)
                 )
             };
-            cards.push_str(&format!(
+            cards.push(format!(
                 r#"<article class="tile"><div class="tile-top"><span class="mini t{}" aria-hidden="true">{}</span><span class="state">{}</span></div><div class="tile-body"><div class="tile-name">{}</div><p>{}</p></div><div class="tile-foot">{from}{recommended}</div>{action}</article>"#,
-                index % 4,
+                tiles::tone(&app.id),
                 tiles::mark(&app.name, app.icon.as_deref()),
                 dom::esc(&app.category),
                 dom::esc(&app.name),
-                about,
+                dom::esc(&app.tagline),
             ));
         }
-        self.html("store-grid", cards);
+        let shown = cards.len();
+        dom::set_list("store-grid", cards);
 
         // What the search left, in words.
         let total = self.store.apps.len();
@@ -282,12 +271,13 @@ impl Ui {
         dom::id("store-empty").set_hidden(!empty);
         if empty {
             let text = if total == 0 {
-                "The catalog is empty. Point hearthd at a store with Add a store."
+                "There are no apps here yet. Add a store to fill this page."
             } else {
                 "No apps match that search."
             };
             self.html("store-empty-text", text.to_owned());
             dom::id("store-empty-clear").set_hidden(total == 0);
+            dom::id("store-empty-add").set_hidden(total != 0);
         }
         dom::id("store-clear").set_hidden(self.store.query.is_empty());
     }
@@ -419,15 +409,17 @@ pub(crate) fn wire() {
     dom::listen_forever(&dom::id("store-custom"), "click", |_: web_sys::Event| {
         ask_custom()
     });
-    dom::listen_forever(&dom::id("store-add"), "click", |_: web_sys::Event| {
-        sheet::ask_text(
-            "Add a store",
-            "The https:// URL of a store zip, such as a CasaOS app store, or the full path of a folder on the server",
-            "",
-            "Add",
-            |location| with(|ui| ui.request(ClientMsg::AddSource { location })),
-        );
-    });
+    for button in ["store-add", "store-empty-add"] {
+        dom::listen_forever(&dom::id(button), "click", |_: web_sys::Event| {
+            sheet::ask_text(
+                "Add a store",
+                "The https:// URL of a store zip, such as a CasaOS app store, or the full path of a folder on the server",
+                "",
+                "Add",
+                |location| with(|ui| ui.request(ClientMsg::AddSource { location })),
+            );
+        });
+    }
     dom::listen_forever(&dom::id("store-refresh"), "click", |_: web_sys::Event| {
         with(|ui| ui.request(ClientMsg::RefreshSources));
     });
