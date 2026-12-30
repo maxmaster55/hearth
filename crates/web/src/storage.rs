@@ -11,6 +11,9 @@ use wasm_bindgen::JsCast;
 use crate::files::provider_title;
 use crate::{with, Ui};
 
+/// How long the server waits for Keep.
+const KEEP_SECS: f64 = 60.0;
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) storage: Option<Storage>,
@@ -48,8 +51,9 @@ fn device_row(device: &BlockDev, pool: &[String], whole: bool) -> String {
     };
     let mut about = vec![match (device.fstype.is_empty(), device.mounts.is_empty()) {
         (false, _) => device.fstype.clone(),
-        (true, true) => "no file system".to_owned(),
-        (true, false) => "unknown file system".to_owned(),
+        (true, true) if whole => "Empty: no partitions or file system".to_owned(),
+        (true, true) => "No file system".to_owned(),
+        (true, false) => "Unknown file system".to_owned(),
     }];
     if !whole {
         about.push(fmt::size(device.size));
@@ -115,9 +119,9 @@ impl Ui {
         let mut rows = String::new();
         for drive in &drives {
             let (state, toggle) = if drive.mounted {
-                (format!("Mounted at {}", drive.path), "Unmount")
+                (format!("mounted at {}", drive.path), "Unmount")
             } else {
-                ("Not mounted".to_owned(), "Mount")
+                ("not mounted".to_owned(), "Mount")
             };
             rows.push_str(&format!(
                 r#"<div class="source"><div><div class="device-name">{name}</div><p>{} · {}</p></div><span class="device-actions"><button class="more" data-cloud-mount="{name}" data-on="{}" type="button">{toggle}</button><button class="more danger" data-cloud-remove="{name}" type="button">Remove</button></span></div>"#,
@@ -151,27 +155,28 @@ impl Ui {
             } else {
                 format!("{} ({})", disk.model, disk.path)
             };
-            let usb = if disk.usb {
-                r#" <span class="badge">USB</span>"#
-            } else {
-                ""
-            };
             rows.push_str(&format!(
-                r#"<div class="device"><div class="tile-name">{}{usb}</div><p class="device-size">{}</p>"#,
+                r#"<div class="device"><div class="tile-name">{}</div><p class="device-size">{}{}</p>"#,
                 dom::esc(&model),
                 dom::esc(&fmt::size(disk.size)),
+                if disk.usb { " · USB" } else { "" },
             ));
             // The disk itself, when it holds a file system rather than
             // partitions, then everything on it.
             if !disk.fstype.is_empty() || !disk.mounts.is_empty() {
                 rows.push_str(&device_row(disk, &storage.pool, true));
             }
+            let mut parts = 0;
             for part in storage
                 .devices
                 .iter()
                 .filter(|d| on_disk(&storage, d, &disk.path))
             {
                 rows.push_str(&device_row(part, &storage.pool, false));
+                parts += 1;
+            }
+            if parts == 0 && disk.fstype.is_empty() && disk.mounts.is_empty() {
+                rows.push_str(&device_row(disk, &storage.pool, true));
             }
             rows.push_str("</div>");
         }
@@ -285,14 +290,14 @@ impl Ui {
             let target = dom::esc(&remote.target);
             let (state, buttons) = if remote.connected {
                 (
-                    format!("connected at {target}"),
+                    format!("Connected at {target}"),
                     format!(
                         r#"<button class="more" data-unmount="{target}" type="button">Disconnect</button>"#
                     ),
                 )
             } else {
                 (
-                    format!("not connected (goes at {target})"),
+                    format!("Not connected. It mounts at {target}"),
                     format!(
                         r#"<button class="more" data-remote-connect="{target}" type="button">Connect</button><button class="more danger" data-remote-forget="{target}" type="button">Forget</button>"#
                     ),
@@ -316,31 +321,35 @@ impl Ui {
         self.html("remotes", rows);
     }
 
-    /// Shows the Keep banner while a change waits, counting down.
+    /// Shows the Keep bar while a change waits, counting down. It is on every
+    /// page: the change is undone wherever the person went meanwhile.
     fn sync_keep(&mut self) {
         let change = self.storage.storage.as_ref().and_then(|s| s.change.clone());
-        let banner = dom::id("storage-keep");
+        let bar = dom::id("storage-keep");
         let Some(change) = change else {
-            banner.set_hidden(true);
+            bar.set_hidden(true);
+            dom::text(&dom::id("storage-keep-news"), "");
             return;
         };
-        let left = ((self.storage.deadline - js_sys::Date::now()) / 1000.0).ceil();
+        let left = ((self.storage.deadline - js_sys::Date::now()) / 1000.0)
+            .ceil()
+            .max(0.0);
+        bar.set_hidden(false);
+        dom::text(&dom::id("storage-keep-what"), &format!("{}. ", change.text));
+        dom::text(&dom::id("storage-keep-text"), &keep_text(left as u64));
+        dom::text(
+            &dom::id("storage-keep-news"),
+            &keep_news(&change.text, left as u64),
+        );
+        // The ring empties as the time runs out.
+        dom::style(
+            &dom::within(&bar, ".ring"),
+            "--left",
+            &format!("{:.0}%", (left / KEEP_SECS * 100.0).min(100.0)),
+        );
         if left <= 0.0 {
-            dom::text(
-                &dom::id("storage-keep-text"),
-                &format!("{}. Undoing…", change.text),
-            );
             return;
         }
-        banner.set_hidden(false);
-        dom::text(
-            &dom::id("storage-keep-text"),
-            &format!(
-                "{}. Keep it within {}, or it is undone.",
-                change.text,
-                fmt::plural(left as usize, "second")
-            ),
-        );
         if !self.storage.ticking {
             self.storage.ticking = true;
             dom::after(1000, || {
@@ -350,6 +359,24 @@ impl Ui {
                 })
             });
         }
+    }
+}
+
+/// What the Keep bar says with `left` seconds to go.
+fn keep_text(left: u64) -> String {
+    match left {
+        0 => "Undoing it now.".to_owned(),
+        left => format!("Keep it? It is undone in {left} s."),
+    }
+}
+
+/// What a screen reader says of that: not every second.
+fn keep_news(change: &str, left: u64) -> String {
+    match left {
+        0 => format!("{change}. Undoing it now."),
+        1..=10 => "10 seconds left to press Keep.".to_owned(),
+        11..=30 => "30 seconds left to press Keep.".to_owned(),
+        _ => format!("{change}. Press Keep within a minute, or it is undone."),
     }
 }
 
@@ -441,12 +468,12 @@ fn share_sheet(existing: Option<SmbShare>, path: String) {
     for person in &people {
         let on = share.users.contains(&person.name);
         let hint = if person.samba {
-            "Samba password (leave empty to keep it)"
+            "Leave empty to keep it"
         } else {
-            "Samba password (needed the first time)"
+            "Needed the first time"
         };
         picks.push_str(&format!(
-            r#"<div class="share-person"><label class="check"><input type="checkbox" name="smb-user" value="{name}"{}>{name}</label><input type="password" data-pass="{name}" placeholder="{hint}" aria-label="{name}: {hint}" autocomplete="new-password"></div>"#,
+            r#"<div class="share-person"><label class="check"><input type="checkbox" name="smb-user" value="{name}"{}>{name}</label><input type="password" data-pass="{name}" placeholder="{hint}" aria-label="Samba password for {name}. {hint}" autocomplete="new-password"></div>"#,
             if on { " checked" } else { "" },
             name = dom::esc(&person.name),
         ));
@@ -550,7 +577,7 @@ fn cloud_sheet() {
     }
     let body = format!(
         r#"<label class="field">Provider<select id="cloud-provider">{options}</select></label>
-<label class="field">Name (lowercase letters, digits, - and _)<input id="cloud-name" type="text" maxlength="31" autocomplete="off" spellcheck="false" required></label>
+<label class="field">Name (lowercase letters, digits, - and _)<input id="cloud-name" type="text" maxlength="31" autocomplete="off" spellcheck="false" pattern="\s*[A-Za-z][A-Za-z0-9_\-]*\s*" title="Letters, digits, - and _, starting with a letter" required></label>
 <p>Make an app in the provider's developer console, and give it this return address:</p>
 <p><code id="cloud-redirect">{0}/api/cloud/dropbox/callback</code></p>
 <label class="field">Client id<input id="cloud-id" type="text" autocomplete="off" spellcheck="false" required></label>

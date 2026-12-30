@@ -100,7 +100,7 @@ snake_case.
 On connect the server sends `hello`, then `snapshot` every couple of seconds:
 
 ```json
-{"type":"hello","version":12,"demo":false,"events":[...],
+{"type":"hello","version":13,"demo":false,"events":[...],
  "caps":{"terminal":false,"files":true,"power":false,"mount":true},
  "app_domain":"","notify_url":"","jobs":[...]}
 ```
@@ -109,10 +109,20 @@ On connect the server sends `hello`, then `snapshot` every couple of seconds:
 `caps` says which optional features the server was started with
 (`--allow-terminal`, `--files DIR`, `--allow-power`, mounting).
 
+While a disk, pool or share change waits for `keep_storage`, a `storage` follows
+the first `snapshot`.
+
 `snapshot`: `host, uptime_secs, cpu, cores, temp_c, mem_used, mem_total,
 disks[], net_down, net_up, apps[], alerts[]`. Each app: `id, name, category,
 icon, state, port, scheme, index, engine, containers[], stack, managed,
-update, cpu, mem, pinned`.
+update, cpu, mem, pinned`. Each alert: `key, level` (`info`/`warn`/`critical`),
+`text, since, dismissed`. A dismissed alert is still true, but was put away: a
+client hides it, and nothing is pushed about it until it gets worse, or goes
+away for an hour and happens again. One that was not dismissed and comes back
+within the hour is in the list again, but is an `event` and pushed only when it
+is worse than before, or once it has lasted for five minutes. What is known
+outlives a restart. That a problem ended is an `event`, and is pushed when it
+was `critical`.
 
 ### Server → client (`ServerMsg`)
 
@@ -125,7 +135,7 @@ update, cpu, mem, pinned`.
 | `notice`          | `text` — the last command worked                |
 | `app_detail`      | `id, containers[], compose_path` (while watched)|
 | `log`             | `id, lines[]` (while watched)                   |
-| `job`             | `id, title, state` (`running`/`done`/`failed`), `line` |
+| `job`             | `id, title, state` (`running`/`done`/`failed`), `line, quiet` |
 | `history`         | `range` (`hour`/`day`/`week`), `points[]`       |
 | `store`           | `apps[], sources[]`                             |
 | `compose`         | `id, text, path`                                |
@@ -137,6 +147,10 @@ update, cpu, mem, pinned`.
 | `cloud_authorize` | `url` to open for an OAuth login                |
 | `backups`         | `id, every, files[]`                            |
 | `backup_copies`   | `to, folder, places[], problem, lost[]`         |
+
+A `quiet` job is one Hearth started by itself, such as a scheduled backup. A
+client shows it only while it runs: how it went is an alert, or on the page
+it is about.
 
 ### Client → server (`ClientMsg`)
 
@@ -156,7 +170,8 @@ only in the second place), `backup_copies`, `set_backup_copies {to}` (a
 place's `key`, or empty).
 
 System: `power {action}` (`restart` or `shut_down`, needs `caps.power`),
-`set_notify {url}`, `test_notify`, `hearth_release`, `check_hearth`,
+`set_notify {url}`, `test_notify`, `dismiss_alerts {keys}`,
+`restore_alerts {keys}`, `hearth_release`, `check_hearth`,
 `update_hearth`.
 
 Storage: `storage`, `mount {device, target}`, `unmount {target}`,

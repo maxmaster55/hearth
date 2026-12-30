@@ -709,7 +709,7 @@ async fn copy_new(shared: &Arc<Shared>, place: &Place) -> Result<(), String> {
         if list.contains(&want) {
             continue;
         }
-        let name = crate::ops::find(shared, id).map_or_else(|_| apps::display_name(id), |a| a.name);
+        let name = crate::ops::find(shared, id).map_or_else(|_| shared.app_name(id), |a| a.name);
         let mut failed = None;
         let work = async {
             // Its data first: an archive that is listed there is whole.
@@ -724,7 +724,7 @@ async fn copy_new(shared: &Arc<Shared>, place: &Place) -> Result<(), String> {
             put
         };
         let title = format!("Copying the backup of {name} to {}", place.name());
-        shared.jobs.run_future(title, work).await;
+        shared.jobs.run_future(title, true, work).await;
         if let Some(reason) = failed {
             problem = Err(reason);
             continue;

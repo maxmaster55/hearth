@@ -9,7 +9,8 @@ use web_sys::{HtmlDialogElement, KeyboardEvent};
 
 use crate::dom;
 
-const SHOWN: usize = 8;
+/// More than fits, so the list scrolls; enough for every app of a full server.
+const SHOWN: usize = 60;
 
 /// A place to go: its label, what kind of thing it is, and its hash.
 pub type Item = (String, &'static str, String);
@@ -52,6 +53,8 @@ fn filter() {
         state.selected = 0;
         state.render();
     });
+    // The first one is selected, so it is the one to see.
+    dom::id("palette-list").set_scroll_top(0);
 }
 
 impl State {
@@ -120,6 +123,12 @@ pub fn wire(source: fn() -> Vec<Item>) {
                 state.render();
             }
         });
+        if let Ok(Some(row)) = dom::id("palette-list").query_selector(r#"[aria-selected="true"]"#) {
+            let nearest = web_sys::ScrollIntoViewOptions::new();
+            nearest.set_block(web_sys::ScrollLogicalPosition::Nearest);
+            nearest.set_behavior(web_sys::ScrollBehavior::Instant);
+            row.scroll_into_view_with_scroll_into_view_options(&nearest);
+        }
     });
     dom::listen_forever(&dom::id("palette-list"), "click", |e: web_sys::Event| {
         let index = dom::hit(&e, "[data-index]")

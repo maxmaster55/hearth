@@ -13,8 +13,9 @@ impl Ui {
         self.settle_mascot();
     }
 
-    pub(crate) fn on_job(&mut self, id: u64, title: String, state: JobState, line: Option<String>) {
-        if hearth_ui::jobs::on_job(id, title, state, line) {
+    pub(crate) fn on_job(&mut self, news: Job, line: Option<String>) {
+        let state = news.state;
+        if hearth_ui::jobs::on_job(news, line) {
             // A catalog page or app page may now be out of date.
             self.after_job();
             // The mascot shows how it went for a moment, then settles.

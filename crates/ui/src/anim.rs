@@ -166,8 +166,9 @@ pub fn rise(anim: &mut Anim, element: HtmlElement, delay: f64) {
     anim.once(0.0, 1.0, "default", delay, move |v| {
         dom::style(&element, "opacity", &format!("{:.3}", v.clamp(0.0, 1.0)));
         if v > 0.995 {
-            dom::style(&element, "transform", "none");
-            dom::style(&element, "filter", "none");
+            // Back to the stylesheet, so a hover may move it.
+            dom::style(&element, "transform", "");
+            dom::style(&element, "filter", "");
         } else {
             dom::style(
                 &element,
@@ -193,13 +194,14 @@ pub fn number_spring(anim: &mut Anim, id: &str) -> u32 {
     })
 }
 
-/// A meter fill, drawn by scaling so it never triggers layout.
+/// A meter fill, slid into its track so its end keeps its shape and nothing
+/// is laid out again.
 pub fn bar_spring(anim: &mut Anim, fill: HtmlElement) -> u32 {
     anim.spring(0.0, "default", move |v| {
         dom::style(
             &fill,
             "transform",
-            &format!("scaleX({:.4})", v.clamp(0.0, 1.0)),
+            &format!("translateX({:.2}%)", (v.clamp(0.0, 1.0) - 1.0) * 100.0),
         )
     })
 }

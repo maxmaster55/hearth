@@ -20,6 +20,9 @@ weaver-icons = { git = "https://github.com/maxmaster55/weaver-icons", default-fe
 [dependencies.web-sys]
 version = "0.3"
 features = [
+    "ScrollBehavior",
+    "ScrollIntoViewOptions",
+    "ScrollLogicalPosition",
     "CanvasRenderingContext2d", "CloseEvent", "CssStyleDeclaration", "Document", "DomRect", "DomTokenList", "Element",
     "Event", "EventTarget", "File", "FileList", "Blob", "Headers", "HtmlCanvasElement", "HtmlCollection", "ImageData",
     "HtmlDialogElement", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "KeyboardEvent", "Location",

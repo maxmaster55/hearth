@@ -67,15 +67,19 @@
 
 <main>
 
+  <!-- Home says so in its headline. -->
+  <div class="notice" id="offline" role="status" hidden><span class="icon" data-icon="triangle-alert" aria-hidden="true"></span><span>Can't reach the server, so these figures are old. Trying again.</span></div>
+
   <div class="page" data-page="home">
+    <section class="alerts" id="alerts" aria-label="Problems" hidden></section>
+
     <div class="row">
       <section class="hero">
         <div class="hero-text">
           <div class="chips">
-            <span class="chip solid"><span class="live" aria-hidden="true"></span><span id="host">Hearth</span></span>
+            <span class="chip solid"><span class="orb" id="orb" role="img" aria-label="Working" hidden></span><span class="live" aria-hidden="true"></span><span id="host">Hearth</span></span>
             <span class="chip" id="uptime" hidden></span>
             <span class="chip" id="demo" hidden>Simulated apps</span>
-            <span class="orb" id="orb" role="img" aria-label="Working" hidden></span>
           </div>
           <h1 id="headline">Waking up…</h1>
           <p id="status">Connecting to the server.</p>
@@ -93,8 +97,6 @@
         <div class="cpu-foot"><div class="cpu-num"><span id="cpu-num">0</span><small>%</small></div><div class="cores" id="cores" aria-hidden="true"></div></div>
       </section>
     </div>
-
-    <section class="alerts" id="alerts" aria-label="Problems" hidden></section>
 
     <section class="pinned" id="pinned" aria-label="Pinned apps" hidden></section>
 
@@ -182,7 +184,7 @@
   </div>
 
   <div class="page" data-page="app" hidden>
-    <a class="back" href="#apps"><span class="icon" data-icon="arrow-left"></span>Apps</a>
+    <a class="more back" href="#apps"><span class="icon" data-icon="arrow-left"></span>Apps</a>
     <section class="app-hero" data-enter>
       <span class="avatar big" id="app-avatar" aria-hidden="true"></span>
       <div class="app-title">
@@ -201,7 +203,7 @@
     </section>
     <div class="row">
       <section class="panel app-wide" aria-label="Containers" data-enter>
-        <h2 id="app-containers-title">Containers</h2>
+        <div class="panel-head"><h2>Containers</h2></div>
         <div class="containers" id="app-containers"></div>
       </section>
       <section class="panel app-side" aria-label="Backups" id="app-backups-panel" data-enter hidden>
@@ -234,24 +236,21 @@
     </div>
     <div class="store-pills" id="store-pills" role="group" aria-label="Filter by store"></div>
     <div class="filters" id="store-filters" role="group" aria-label="Filter the store by category"></div>
-    <div class="grid store" id="store-grid"><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span></div>
+    <div class="grid store" id="store-grid"><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span><span class="mosaic"></span></div>
     <div class="store-empty" id="store-empty" hidden>
       <span class="icon" data-icon="search" aria-hidden="true"></span>
       <p id="store-empty-text">No apps match that search.</p>
       <button class="more" id="store-empty-clear" type="button">Clear filters</button>
+      <button class="primary small" id="store-empty-add" type="button" hidden>Add a store</button>
     </div>
     <section class="panel" aria-label="Stores" data-enter>
-      <div class="panel-head"><h2>Stores</h2><span><button class="more" id="store-refresh" type="button">Refresh</button><button class="more" id="store-add" type="button">Add a store</button></span></div>
+      <div class="panel-head"><h2>Stores</h2><span class="actions"><button class="more" id="store-refresh" type="button">Refresh</button><button class="more" id="store-add" type="button">Add a store</button></span></div>
       <div class="sources" id="store-sources"></div>
     </section>
   </div>
 
   <div class="page" data-page="storage" hidden>
     <h1 data-enter>Storage</h1>
-    <div class="keep" id="storage-keep" role="status" hidden>
-      <span id="storage-keep-text"></span>
-      <span class="keep-actions"><button class="primary small" id="storage-keep-yes" type="button">Keep</button><button class="more" id="storage-keep-no" type="button">Undo now</button></span>
-    </div>
     <section class="panel" aria-label="Disks" data-enter>
       <div class="disks" id="disks"></div>
     </section>
@@ -266,10 +265,10 @@
         <button class="more" id="pool-edit" type="button">Choose disks</button>
       </div>
       <div class="devices" id="devices"></div>
-      <p class="empty" id="devices-off" hidden>Disk controls are off. Start hearthd with --allow-mount to list, mount and unmount disks here.</p>
+      <p class="empty" id="devices-off" hidden>Disk controls are off. Start hearthd with <code class="flag">--allow-mount</code> to list, mount and unmount disks here.</p>
     </section>
     <section class="panel" aria-label="Shares" id="shares-panel" data-enter hidden>
-      <div class="panel-head"><h2>Shares</h2><span><button class="more" id="share-import" type="button" hidden>Import from CasaOS</button><button class="more" id="share-add" type="button">Share a folder</button></span></div>
+      <div class="panel-head"><h2>Shares</h2><span class="actions"><button class="more" id="share-import" type="button" hidden>Import from CasaOS</button><button class="more" id="share-add" type="button">Share a folder</button></span></div>
       <p class="empty" id="shares-note" hidden></p>
       <div class="source" id="mac-row" hidden>
         <div><div class="device-name">Mac clients</div><p>Adds the options Finder wants (SMB2 or newer, Apple metadata) to every share.</p></div>
@@ -297,9 +296,9 @@
     <div class="apps-head" data-enter>
       <h1>Files</h1>
       <div class="actions">
-        <button class="more" id="files-links" type="button">Shared links</button>
-        <button class="more" id="files-mkdir" type="button">New folder</button>
-        <button class="more" id="files-new" type="button">New file</button>
+        <button class="more" id="files-links" type="button"><span class="icon" data-icon="link" aria-hidden="true"></span><span class="word">Shared links</span></button>
+        <button class="more" id="files-mkdir" type="button"><span class="icon" data-icon="folder-plus" aria-hidden="true"></span><span class="word">New folder</span></button>
+        <button class="more" id="files-new" type="button"><span class="icon" data-icon="file-plus" aria-hidden="true"></span><span class="word">New file</span></button>
         <label class="primary small" for="files-input">Upload</label>
         <input id="files-input" type="file" multiple hidden>
       </div>
@@ -307,12 +306,12 @@
     <div class="files-bar" data-enter>
       <select id="files-place" aria-label="Which files" hidden></select>
       <nav class="crumbs" id="files-crumbs" aria-label="Folder"></nav>
-      <form class="files-find" id="files-find" role="search"><span class="icon" data-icon="search" aria-hidden="true"></span><input id="files-search" type="search" placeholder="Find by name in this folder" aria-label="Find by name in this folder" autocomplete="off" spellcheck="false"></form>
+      <form class="files-find" id="files-find" role="search"><span class="icon" data-icon="search" aria-hidden="true"></span><input id="files-search" type="search" placeholder="Find by name in this folder" aria-label="Find by name in this folder" autocomplete="off" spellcheck="false"><button class="store-clear" id="files-clear" type="button" aria-label="Clear the search" hidden><span class="icon" data-icon="x" aria-hidden="true"></span></button></form>
     </div>
     <section class="panel" data-enter>
       <div class="picked" id="files-picked" hidden>
-        <label class="check"><input type="checkbox" id="files-all" aria-label="Select all"><span id="files-picked-count"></span></label>
-        <span class="actions">
+        <label class="check"><input type="checkbox" id="files-all"><span id="files-picked-count">Select all</span></label>
+        <span class="actions" id="files-acts" hidden>
           <button class="more" data-op="zip" type="button">Download</button>
           <button class="more" data-op="copy" type="button">Copy to</button>
           <button class="more" data-op="move" type="button">Move to</button>
@@ -344,6 +343,11 @@
         <div class="actions"><button class="primary small" type="submit">Save</button><button class="more" id="notify-test" type="button">Send a test</button></div>
       </form>
     </section>
+    <section class="panel" id="dismissed-panel" hidden>
+      <h2 class="with-icon"><span class="icon" data-icon="bell-off" aria-hidden="true"></span>Dismissed</h2>
+      <p>Still true, but out of sight. Each comes back by itself if it gets worse, or if it goes away and happens again later.</p>
+      <div class="sources" id="dismissed"></div>
+    </section>
     <section class="panel" data-enter>
       <h2 class="with-icon"><span class="icon" data-icon="download" aria-hidden="true"></span>Updates</h2>
       <p>Hearth compares each app's image with its registry every six hours. Nothing is downloaded until you update an app.</p>
@@ -352,7 +356,7 @@
     <section class="panel" data-enter>
       <h2 class="with-icon"><span class="icon" data-icon="house" aria-hidden="true"></span>Hearth</h2>
       <p id="hearth-release-text"></p>
-      <div class="actions"><button class="more" id="check-hearth" type="button">Look for a new Hearth</button><button class="primary small" id="update-hearth" type="button" hidden>Update Hearth</button></div>
+      <div class="actions"><button class="primary small" id="update-hearth" type="button" hidden>Update Hearth</button><button class="more" id="check-hearth" type="button">Look for a new Hearth</button></div>
     </section>
     <section class="panel" data-enter aria-label="Second copy of backups">
       <h2 class="with-icon"><span class="icon" data-icon="archive" aria-hidden="true"></span>Second copy of backups</h2>
@@ -390,11 +394,33 @@
     </section>
   </div>
 
-  <div class="jobs" id="jobs" aria-live="polite"></div>
+  <!-- What a screen reader reads out: news, not every line or second. -->
+  <p class="sr" id="alerts-news" role="alert"></p>
+  <p class="sr" id="jobs-news" role="status"></p>
+  <p class="sr" id="storage-keep-news" role="alert"></p>
 
-  <div class="toast-anchor" aria-live="polite">
-    <div class="toast" id="toast" inert><span id="toast-text"></span><button id="toast-btn">Dismiss</button></div>
+  <!-- One stack at the bottom, so nothing in it covers anything else. -->
+  <div class="dock">
+    <div class="toast-anchor" aria-live="polite">
+      <div class="toast" id="toast" inert hidden><span id="toast-text"></span><button id="toast-btn" type="button">Dismiss</button></div>
+    </div>
+    <div class="dock-stay" id="dock-stay">
+      <div class="jobs" id="jobs"></div>
+      <button class="jobs-more" id="jobs-more" type="button" hidden><span class="live" aria-hidden="true"></span><span class="word"></span></button>
+      <div class="keep" id="storage-keep" role="group" aria-label="Keep the change?" hidden>
+        <span class="ring" aria-hidden="true"></span>
+        <span class="keep-text"><span id="storage-keep-what"></span><span id="storage-keep-text"></span></span>
+        <span class="keep-actions"><button class="more" id="storage-keep-no" type="button">Undo now</button><button class="primary small" id="storage-keep-yes" type="button">Keep</button></span>
+      </div>
+    </div>
   </div>
+  <script>
+    // The page leaves room at its end for what stays in the stack.
+    new ResizeObserver(([stay]) => {
+      const height = stay.contentRect.height;
+      document.documentElement.style.setProperty("--dock", height ? `${height + 12}px` : "0px");
+    }).observe(document.getElementById("dock-stay"));
+  </script>
 
 </main>
 </div>
@@ -403,7 +429,7 @@
   <form method="dialog" id="sheet-form">
     <h2 id="sheet-title"></h2>
     <div id="sheet-body"></div>
-    <div class="actions end"><button class="more" value="cancel" formnovalidate>Cancel</button><button class="primary small" id="sheet-ok" value="ok"></button></div>
+    <div class="actions end"><button class="more" id="sheet-cancel" value="cancel" formnovalidate>Cancel</button><button class="primary small" id="sheet-ok" value="ok"></button></div>
   </form>
 </dialog>
 

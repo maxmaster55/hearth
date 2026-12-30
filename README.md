@@ -117,8 +117,8 @@ Run it from the project root, or pass `--web`. To try it without touching
 anything real, add `--demo`: Hearth simulates Docker.
 
 The first visit sets a password. From another machine it also asks for the
-six-digit setup code the server prints at start. There are four themes,
-Night being the dark one; until you pick, the page follows your system's
+six-digit setup code the server prints at start. There are six themes,
+OP Night and Night being the dark ones; until you pick, the page follows your system's
 light or dark setting.
 
 ## What it does
@@ -152,7 +152,8 @@ light or dark setting.
   a copy alone, also on a reinstalled server.
 - **Alerts.** A disk filling up, a failing drive, high temperature, an app
   that crashed. Shown on Home and, if you give an address, pushed through
-  ntfy or a webhook.
+  ntfy or a webhook. One you dismiss stays away until it gets worse or
+  happens again later; Settings can show it again.
 - **Storage.** Every disk, with SMART health when `smartctl` can read it.
   With `--allow-mount`: mount, pool, format, SMB shares for named people or
   guests, shares on other machines, and Dropbox, Google Drive or OneDrive

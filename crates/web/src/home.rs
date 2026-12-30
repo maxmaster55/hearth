@@ -1,11 +1,11 @@
 //! The parts of the home page that came after the first dashboard: alerts,
 //! pinned apps, the update button and the history chart.
 
-use hearth_proto::{ClientMsg, HistoryPoint, Level, Range};
+use std::collections::HashMap;
+
+use hearth_proto::{App, ClientMsg, HistoryPoint, Level, Range};
 use hearth_ui::chart::theme as chart_theme;
-use wasm_bindgen::JsCast;
 use weaver_charts::{AnimatedChart, Chart};
-use web_sys::Element;
 
 use crate::{dom, fmt, tiles, Ui};
 
@@ -54,58 +54,138 @@ fn alert_link(key: &str) -> String {
     )
 }
 
+/// The markup of one line in the list of problems. What can change while the
+/// problem lasts is not in here, and is put in by [`fill_alert`].
+fn alert_row(key: &str, actions: &str) -> String {
+    format!(
+        r#"<div class="alert" data-key="{}"><span class="icon" aria-hidden="true"></span><span class="alert-text"></span><span class="actions">{actions}</span></div>"#,
+        dom::esc(key),
+    )
+}
+
+fn fill_alert(row: &web_sys::Element, level: Level, icon: &str, text: &str) {
+    dom::toggle_class(row, "critical", level == Level::Critical);
+    dom::toggle_class(row, "info", level == Level::Info);
+    if row.get_attribute("data-look").as_deref() != Some(icon) {
+        dom::attr(row, "data-look", icon);
+        dom::within(row, ".icon").set_inner_html(&dom::icon(icon));
+    }
+    dom::text(&dom::within(row, ".alert-text"), text);
+}
+
 impl Ui {
+    /// Problems, worst first. Several fold into one line until asked for, so
+    /// a bad day does not push the rest of the page off the screen.
     pub(crate) fn render_alerts(&mut self) {
-        let mut markup = String::new();
-        for alert in &self.snap.alerts {
-            let (class, icon) = match alert.level {
-                Level::Critical => ("alert critical", "octagon-alert"),
-                _ => ("alert", "triangle-alert"),
-            };
-            markup.push_str(&format!(
-                r#"<div class="{class}" role="alert"><span class="icon">{}</span><span class="alert-text">{}</span>{}</div>"#,
-                dom::icon(icon),
-                dom::esc(&alert.text),
-                alert_link(&alert.key)
+        let mut rows = Vec::new();
+        let mut looks = Vec::new();
+        let open = self.snap.open_alerts().count();
+        if open > 1 {
+            let critical = self.snap.open_alerts().any(|a| a.level == Level::Critical);
+            let level = if critical { Level::Critical } else { Level::Warn };
+            rows.push(alert_row(
+                "",
+                r#"<button class="more" data-unfold-alerts type="button"></button><button class="more" data-dismiss-all type="button">Dismiss all</button>"#,
             ));
+            looks.push((level, "bell", format!("{open} things to look at.")));
         }
-        dom::id("alerts").set_hidden(markup.is_empty());
-        self.html("alerts", markup);
+        let listed = open == 1 || self.alerts_open;
+        for alert in self.snap.open_alerts().filter(|_| listed) {
+            let icon = match alert.level {
+                Level::Critical => "octagon-alert",
+                Level::Warn => "triangle-alert",
+                Level::Info => "info",
+            };
+            rows.push(alert_row(
+                &alert.key,
+                &format!(
+                    r#"{}<button class="more" data-dismiss-alert="{}" type="button">Dismiss</button>"#,
+                    alert_link(&alert.key),
+                    dom::esc(&alert.key)
+                ),
+            ));
+            looks.push((alert.level, icon, alert.text.clone()));
+        }
+        dom::id("alerts").set_hidden(rows.is_empty());
+        for (row, (level, icon, text)) in dom::set_list("alerts", rows).iter().zip(&looks) {
+            fill_alert(row, *level, icon, text);
+        }
+        if open > 1 {
+            let unfold = dom::within(&dom::id("alerts"), "[data-unfold-alerts]");
+            dom::attr(&unfold, "aria-expanded", if self.alerts_open { "true" } else { "false" });
+            dom::text(&unfold, if self.alerts_open { "Show fewer" } else { "Show all" });
+        }
+        self.announce_alerts();
+        self.render_dismissed();
+    }
+
+    /// Reads out a problem that is new, or worse, since the last look, on any
+    /// page. Those that were there when the page opened are not news.
+    fn announce_alerts(&mut self) {
+        let now: HashMap<String, Level> =
+            self.snap.open_alerts().map(|a| (a.key.clone(), a.level)).collect();
+        if let Some(before) = self.alerts_known.as_ref().filter(|before| **before != now) {
+            let fresh: Vec<&str> = self
+                .snap
+                .open_alerts()
+                .filter(|a| before.get(&a.key).is_none_or(|was| a.level > *was))
+                .map(|a| a.text.as_str())
+                .collect();
+            // Empty when something only ended or eased, so that the same words
+            // are news again when it comes back.
+            dom::text(&dom::id("alerts-news"), &fresh.join(" "));
+        }
+        self.alerts_known = Some(now);
+    }
+
+    /// Settings: problems that are still there and were dismissed.
+    fn render_dismissed(&mut self) {
+        let dismissed = || self.snap.alerts.iter().filter(|a| a.dismissed);
+        let rows: Vec<String> = dismissed()
+            .map(|alert| {
+                format!(
+                    r#"<div class="source"><p></p><button class="more" data-restore-alert="{}" type="button">Show again</button></div>"#,
+                    dom::esc(&alert.key)
+                )
+            })
+            .collect();
+        dom::id("dismissed-panel").set_hidden(rows.is_empty());
+        for (row, alert) in dom::set_list("dismissed", rows).iter().zip(dismissed()) {
+            dom::text(&dom::within(row, "p"), &alert.text);
+        }
     }
 
     pub(crate) fn render_pinned(&mut self) {
-        let mut markup = String::new();
-        for app in self.snap.apps.iter().filter(|a| a.pinned) {
-            markup.push_str(&format!(
-                r##"<a class="pin{}" href="#app/{}"><span class="mini" aria-hidden="true">{}</span><span class="pin-text"><span class="pin-name">{}</span><span class="pin-use" data-use="{}" aria-hidden="true"></span></span><span class="dot" aria-hidden="true"></span><span class="sr">{}</span></a>"##,
-                if app.running() { "" } else { " off" },
-                dom::esc(&app.id),
-                tiles::mark(&app.name, app.icon.as_deref()),
-                dom::esc(&app.name),
-                dom::esc(&app.id),
-                if app.running() { "running" } else { "stopped" },
-            ));
-        }
-        dom::id("pinned").set_hidden(markup.is_empty());
-        self.html("pinned", markup);
+        let pinned: Vec<&App> = self.snap.apps.iter().filter(|a| a.pinned).collect();
+        let rows = pinned
+            .iter()
+            .map(|app| {
+                format!(
+                    r##"<a class="pin" href="#app/{}"><span class="mini t{}" aria-hidden="true">{}</span><span class="pin-text"><span class="pin-name">{}</span><span class="pin-use" aria-hidden="true"></span></span><span class="dot" aria-hidden="true"></span><span class="sr"></span></a>"##,
+                    dom::esc(&app.id),
+                    tiles::tone(&app.id),
+                    tiles::mark(&app.name, app.icon.as_deref()),
+                    dom::esc(&app.name),
+                )
+            })
+            .collect();
+        dom::id("pinned").set_hidden(pinned.is_empty());
         // Filled in afterwards: these move all the time, and markup that
-        // changed would load every icon again.
-        let uses = dom::id("pinned").query_selector_all("[data-use]");
-        for app in self.snap.apps.iter().filter(|a| a.pinned) {
-            let Ok(uses) = &uses else { break };
-            for i in 0..uses.length() {
-                let Some(slot) = uses.item(i).and_then(|n| n.dyn_into::<Element>().ok()) else {
-                    continue;
-                };
-                if slot.get_attribute("data-use").as_deref() == Some(&app.id) {
-                    dom::text(&slot, &tiles::usage(app));
-                }
-            }
+        // changed would load the icon again.
+        for (pin, app) in dom::set_list("pinned", rows).iter().zip(&pinned) {
+            dom::toggle_class(pin, "off", !app.running());
+            dom::text(&dom::within(pin, ".pin-use"), &tiles::usage(app));
+            dom::text(
+                &dom::within(pin, ".sr"),
+                if app.running() { "running" } else { "stopped" },
+            );
         }
     }
 
     pub(crate) fn render_update_all(&mut self) {
-        let waiting = self.snap.apps.iter().filter(|a| a.update).count();
+        // Only what Hearth can recreate: an app made without Compose is updated
+        // the way it was made.
+        let waiting = self.snap.apps.iter().filter(|a| a.update && a.stack).count();
         let button = dom::id("update-all");
         button.set_hidden(waiting == 0);
         dom::text(&button, &format!("Update {}", fmt::plural(waiting, "app")));
@@ -231,6 +311,12 @@ impl Ui {
         crate::kick();
     }
 
+    /// Draws the chart again in the colours of the theme just picked.
+    pub(crate) fn repaint_history(&mut self) {
+        self.hist.live = self.hist.chart.is_some();
+        crate::kick();
+    }
+
     /// One animation frame of the chart. Returns whether it is still moving.
     pub(crate) fn draw_history(&mut self, dt: f64) -> bool {
         let Some(chart) = &mut self.hist.chart else {
@@ -271,6 +357,37 @@ pub(crate) fn wire() {
             ui.hist.range = range;
             ui.refresh_history(true);
         });
+    });
+    dom::listen_forever(&dom::id("alerts"), "click", |e: web_sys::Event| {
+        crate::with(|ui| {
+            if dom::hit(&e, "[data-unfold-alerts]").is_some() {
+                ui.alerts_open = !ui.alerts_open;
+                ui.render_alerts();
+                return;
+            }
+            let keys: Vec<String> = if dom::hit(&e, "[data-dismiss-all]").is_some() {
+                ui.snap.open_alerts().map(|a| a.key.clone()).collect()
+            } else {
+                dom::hit(&e, "[data-dismiss-alert]")
+                    .and_then(|b| b.get_attribute("data-dismiss-alert"))
+                    .into_iter()
+                    .collect()
+            };
+            if keys.is_empty() {
+                return;
+            }
+            if ui.send(&ClientMsg::DismissAlerts { keys }) {
+                ui.say("Dismissed. It comes back only if it gets worse or happens again later.", None);
+            } else {
+                ui.say("Not connected, so nothing changed. Try again in a moment.", None);
+            }
+        });
+    });
+    dom::listen_forever(&dom::id("dismissed"), "click", |e: web_sys::Event| {
+        let Some(key) = dom::hit(&e, "[data-restore-alert]").and_then(|b| b.get_attribute("data-restore-alert")) else {
+            return;
+        };
+        crate::with(|ui| ui.request(ClientMsg::RestoreAlerts { keys: vec![key] }));
     });
     dom::listen_forever(&dom::id("update-all"), "click", |_: web_sys::Event| {
         crate::with(|ui| ui.request(ClientMsg::UpdateAll));

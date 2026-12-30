@@ -586,7 +586,7 @@ pub async fn format(
         let request = json!({ "op": "mkfs_ext4", "device": device, "confirm": confirm.trim() });
         let ok = shared
             .jobs
-            .run_future(format!("Formatting {device}"), async {
+            .run_future(format!("Formatting {device}"), false, async {
                 ask(request).await.map(drop)
             })
             .await;

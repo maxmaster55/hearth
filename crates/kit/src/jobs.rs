@@ -22,11 +22,12 @@ pub struct Jobs {
     list: Mutex<VecDeque<Job>>,
     /// Apps with a job in flight; a second one must wait.
     busy: Arc<Mutex<HashSet<String>>>,
-    /// Told about every change: the job's id, title, state and new line.
+    /// Told about every change: the job, and its new line. Called with the
+    /// list locked.
     tell: Tell,
 }
 
-type Tell = Box<dyn Fn(u64, String, JobState, Option<String>) + Send + Sync>;
+type Tell = Box<dyn Fn(&Job, Option<String>) + Send + Sync>;
 
 /// Held while a job runs on an app. Dropping it frees the app. It owns its
 /// share of the list, so it can move into a task that outlives the caller.
@@ -42,9 +43,7 @@ impl Drop for Claim {
 }
 
 impl Jobs {
-    pub fn new(
-        tell: impl Fn(u64, String, JobState, Option<String>) + Send + Sync + 'static,
-    ) -> Jobs {
+    pub fn new(tell: impl Fn(&Job, Option<String>) + Send + Sync + 'static) -> Jobs {
         Jobs {
             next: AtomicU64::new(1),
             list: Mutex::new(VecDeque::new()),
@@ -81,29 +80,30 @@ impl Jobs {
             }
             job.lines.push(line.clone());
         }
-        (self.tell)(id, job.title.clone(), state, line);
+        (self.tell)(job, line);
     }
 
-    /// Starts a job in the list and tells every browser; returns its id.
-    fn begin(&self, title: String) -> u64 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut list = self.list.lock().unwrap();
-            while list.len() >= KEEP_JOBS {
-                // Drop the oldest finished job; running ones are never dropped.
-                match list.iter().position(|j| j.state != JobState::Running) {
-                    Some(index) => list.remove(index),
-                    None => break,
-                };
-            }
-            list.push_back(Job {
-                id,
-                title: title.clone(),
-                state: JobState::Running,
-                lines: Vec::new(),
-            });
+    /// Starts a job in the list and tells every browser; returns its id. A
+    /// `quiet` one was not asked for by a person.
+    fn begin(&self, title: String, quiet: bool) -> u64 {
+        let job = Job {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            title,
+            state: JobState::Running,
+            lines: Vec::new(),
+            quiet,
+        };
+        let id = job.id;
+        let mut list = self.list.lock().unwrap();
+        while list.len() >= KEEP_JOBS {
+            // Drop the oldest finished job; running ones are never dropped.
+            match list.iter().position(|j| j.state != JobState::Running) {
+                Some(index) => list.remove(index),
+                None => break,
+            };
         }
-        (self.tell)(id, title, JobState::Running, None);
+        (self.tell)(&job, None);
+        list.push_back(job);
         id
     }
 
@@ -113,9 +113,10 @@ impl Jobs {
     pub async fn run_task(
         &self,
         title: String,
+        quiet: bool,
         task: impl FnOnce(&dyn Fn(String)) -> Result<(), String> + Send + 'static,
     ) -> bool {
-        let id = self.begin(title);
+        let id = self.begin(title, quiet);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let work = tokio::task::spawn_blocking(move || {
             let say = |line: String| {
@@ -148,9 +149,10 @@ impl Jobs {
     pub async fn run_future(
         &self,
         title: String,
+        quiet: bool,
         work: impl std::future::Future<Output = Result<(), String>>,
     ) -> bool {
-        let id = self.begin(title);
+        let id = self.begin(title, quiet);
         match work.await {
             Ok(()) => {
                 self.update(id, JobState::Done, None);
@@ -166,7 +168,7 @@ impl Jobs {
     /// Runs `steps` in order as one job and returns whether all succeeded.
     /// The first failure stops it.
     pub async fn run(&self, title: String, steps: Vec<Command>) -> bool {
-        let id = self.begin(title);
+        let id = self.begin(title, false);
         for mut step in steps {
             let shown = describe(&step);
             self.update(id, JobState::Running, Some(format!("$ {shown}")));
@@ -257,7 +259,7 @@ mod tests {
     async fn output_is_kept_and_success_reported() {
         let told = std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = told.clone();
-        let jobs = Jobs::new(move |_, _, state, line| sink.lock().unwrap().push((state, line)));
+        let jobs = Jobs::new(move |job, line| sink.lock().unwrap().push((job.state, line)));
         assert!(
             jobs.run("Echo".into(), vec![sh("echo one; echo two >&2")])
                 .await
@@ -272,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_step_stops_the_job() {
-        let jobs = Jobs::new(|_, _, _, _| {});
+        let jobs = Jobs::new(|_, _| {});
         assert!(
             !jobs
                 .run("Fail".into(), vec![sh("exit 3"), sh("echo never")])
@@ -285,7 +287,7 @@ mod tests {
 
     #[test]
     fn one_job_per_app_at_a_time() {
-        let jobs = Jobs::new(|_, _, _, _| {});
+        let jobs = Jobs::new(|_, _| {});
         let claim = jobs.claim("jellyfin").unwrap();
         assert!(jobs.claim("jellyfin").is_err());
         assert!(jobs.claim("immich").is_ok());
@@ -295,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_claim_moved_into_a_task_keeps_the_app_until_it_ends() {
-        let jobs = Jobs::new(|_, _, _, _| {});
+        let jobs = Jobs::new(|_, _| {});
         let claim = jobs.claim("jellyfin").unwrap();
         let (release, wait) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -308,5 +310,17 @@ mod tests {
         release.send(()).unwrap();
         task.await.unwrap();
         assert!(jobs.claim("jellyfin").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_job_no_one_asked_for_says_so() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let jobs = Jobs::new(move |job, _| sink.lock().unwrap().push((job.quiet, job.state)));
+        assert!(!jobs.run_future("Copying".into(), true, async { Err("Full.".into()) }).await);
+        assert_eq!(*told.lock().unwrap(), [(true, JobState::Running), (true, JobState::Failed)]);
+        assert!(jobs.run_future("Fetching".into(), false, async { Ok(()) }).await);
+        let kept: Vec<bool> = jobs.snapshot().iter().map(|job| job.quiet).collect();
+        assert_eq!(kept, [true, false]);
     }
 }

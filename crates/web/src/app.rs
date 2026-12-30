@@ -28,6 +28,17 @@ fn state_text(app: &App) -> &'static str {
     }
 }
 
+/// Docker's word for how a container is, as the page says it.
+fn state_word(raw: &str) -> &str {
+    match raw {
+        "running" => "Running",
+        "restarting" => "Restarting",
+        "paused" => "Paused",
+        "created" | "exited" | "dead" => "Stopped",
+        other => other,
+    }
+}
+
 fn container_markup(c: &ContainerDetail) -> String {
     let list = |items: Vec<String>| {
         if items.is_empty() {
@@ -85,11 +96,12 @@ fn container_markup(c: &ContainerDetail) -> String {
         extra.push_str(&format!("<dt>Exit code</dt><dd>{}</dd>", c.exit_code));
     }
     format!(
-        r#"<div class="container"><h3>{name}<span class="state {state_class}">{state}</span></h3>
+        r#"<div class="container"><h3>{name}<span class="state {state_class}" title="{raw}">{state}</span></h3>
 <dl class="facts"><dt>Image</dt><dd><code>{image}</code></dd><dt>Ports</dt><dd>{ports}</dd><dt>Storage</dt><dd>{mounts}</dd><dt>Restart policy</dt><dd>{policy}</dd><dt>Networks</dt><dd>{networks}</dd>{extra}</dl>
 <details class="env"><summary>Environment ({count})</summary><dl class="facts">{env}</dl></details></div>"#,
         name = dom::esc(&c.name),
-        state = dom::esc(&c.state),
+        state = dom::esc(state_word(&c.state)),
+        raw = dom::esc(&c.state),
         image = dom::esc(&c.image),
         policy = dom::esc(if c.restart_policy.is_empty() {
             "no"
@@ -172,7 +184,9 @@ impl Ui {
                 self.load(ClientMsg::Backups { id: app.id.clone() });
             }
             let outline = shapes::Morph::new(&shapes::cookie(), &shapes::cookie()).points(0.0);
-            dom::id("app-avatar").set_inner_html(&format!(
+            let avatar = dom::id("app-avatar");
+            avatar.set_class_name(&format!("avatar big t{}", tiles::tone(&app.id)));
+            avatar.set_inner_html(&format!(
                 r#"<svg viewBox="-0.08 -0.08 1.16 1.16"><polygon points="{outline}"></polygon></svg><b>{}</b>"#,
                 tiles::mark(&app.name, app.icon.as_deref())
             ));
@@ -203,9 +217,15 @@ impl Ui {
             Some(host) => format!(" At {host}."),
             None => String::new(),
         };
+        // The badge on its tile leads here, so say why there is no button.
+        let by_hand = if app.update && !app.stack {
+            " A newer version is ready. This app was not created with Compose, so update it the way you created it."
+        } else {
+            ""
+        };
         dom::text(
             &dom::id("app-sub"),
-            &format!("{}. {kind}.{engine}{named}", state_text(&app)),
+            &format!("{}. {kind}.{engine}{named}{by_hand}", state_text(&app)),
         );
 
         // The tile holds what the person last asked for, which may be ahead
@@ -223,15 +243,8 @@ impl Ui {
             &format!("{} {}", if on { "Stop" } else { "Start" }, app.name),
         );
         let knob = *self.app_page.knob.get_or_insert_with(|| {
-            let element = dom::id("app-knob");
-            self.anim.spring(0.0, "expressive", move |v| {
-                let value = format!(
-                    "translateX({:.2}px) scale({:.3})",
-                    v * 20.0,
-                    0.67 + 0.33 * v.clamp(-0.2, 1.2)
-                );
-                dom::style(&element, "transform", &value);
-            })
+            self.anim
+                .spring(0.0, "expressive", tiles::slide(dom::id("app-knob")))
         });
         self.anim.to(knob, if on { 1.0 } else { 0.0 });
 
@@ -299,7 +312,8 @@ impl Ui {
                 r#"<button class="{class}" data-act="{name}" type="button"><span class="icon" aria-hidden="true">{icon}</span>{label}</button>"#
             ));
         };
-        if app.update {
+        // Hearth can only update the apps it can create again.
+        if app.update && app.stack {
             action("update", "Update", "");
         }
         if on {

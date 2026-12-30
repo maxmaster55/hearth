@@ -19,10 +19,11 @@
 //! would leave a half-started app behind.
 
 use std::sync::RwLock;
+use std::time::Instant;
 
 use serde_yaml_ng::Value;
 
-use crate::docker::Docker;
+use crate::docker::{Docker, Inspected};
 
 /// What answers on a socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -176,6 +177,28 @@ impl Engines {
     }
 }
 
+/// What the fallback engine runs: what it `listed`, or while it does not
+/// answer what it `last` ran, so that one missed answer does not remove its
+/// apps and add them again. `failing` is set while its apps are old news.
+pub fn fallback_containers(
+    listed: Option<Vec<Inspected>>,
+    last: &[Inspected],
+    failing: &mut Option<Instant>,
+) -> Vec<Inspected> {
+    if let Some(mut listed) = listed {
+        *failing = None;
+        for container in &mut listed {
+            container.side = Side::Fallback;
+        }
+        return listed;
+    }
+    let kept: Vec<Inspected> = last.iter().filter(|c| c.side == Side::Fallback).cloned().collect();
+    if !kept.is_empty() {
+        failing.get_or_insert_with(Instant::now);
+    }
+    kept
+}
+
 /// Classifies the `Server` part of `docker version --format '{{json .}}'`.
 ///
 /// Kiri's docs publish no identity field, so this goes by what each engine
@@ -315,6 +338,32 @@ mod tests {
 
     fn app(body: &str) -> String {
         format!("services:\n  app:\n    image: example/app\n{body}")
+    }
+
+    #[test]
+    fn a_missed_answer_does_not_remove_the_fallback_apps() {
+        let on = |id: &str, side| Inspected {
+            id: id.into(),
+            side,
+            ..Inspected::default()
+        };
+        let ids = |list: &[Inspected]| list.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let mut failing = None;
+        let listed = fallback_containers(Some(vec![on("gpu", Side::Main)]), &[], &mut failing);
+        assert_eq!((listed[0].side, failing), (Side::Fallback, None));
+
+        let last = [on("plain", Side::Main), on("gpu", Side::Fallback)];
+        assert_eq!(ids(&fallback_containers(None, &last, &mut failing)), ["gpu"]);
+        // It has been away since the first miss, not the last.
+        let since = failing.expect("noted");
+        fallback_containers(None, &last, &mut failing);
+        assert_eq!(failing, Some(since));
+        // Its answer is what counts, even when that is nothing.
+        assert!(fallback_containers(Some(Vec::new()), &last, &mut failing).is_empty());
+        assert_eq!(failing, None);
+        // Away with nothing on it is no problem.
+        fallback_containers(None, &last[..1], &mut failing);
+        assert_eq!(failing, None);
     }
 
     #[test]

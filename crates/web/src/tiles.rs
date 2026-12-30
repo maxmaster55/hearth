@@ -12,6 +12,10 @@ use crate::anim::Anim;
 use crate::shapes::{self, Morph};
 use crate::{dom, fmt, with};
 
+/// How far a switch's knob slides, in pixels: the track less its padding and
+/// the knob.
+const KNOB_TRAVEL: f64 = 18.0;
+
 /// The address the Open link points at, for an app with a port: its own
 /// name under `domain` (`--app-domain`) when it has one, else its port on
 /// the host the page was opened from.
@@ -89,14 +93,14 @@ pub(crate) struct Tile {
 }
 
 impl Tile {
-    pub fn new(anim: &mut Anim, app: &App, index: usize) -> Tile {
+    pub fn new(anim: &mut Anim, app: &App) -> Tile {
         let root = dom::el("article", "tile");
         dom::attr(&root, "data-id", &app.id);
         // Until its entrance runs, a new tile is not shown.
         dom::style(&root, "opacity", "0");
 
         let top = dom::el("div", "tile-top");
-        let wrap = dom::el("span", &format!("avatar t{}", index % 4));
+        let wrap = dom::el("span", &format!("avatar t{}", tone(&app.id)));
         dom::attr(&wrap, "aria-hidden", "true");
         let svg = dom::svg("svg");
         // Morph points come back in the unit box; leave a margin for the stroke-free edge.
@@ -146,7 +150,7 @@ impl Tile {
         let avatar = Rc::new(Avatar {
             hover: Cell::new(0.0),
             sleep: Cell::new(0.0),
-            morph: Morph::new(&shapes::avatar(index), &shapes::cookie()),
+            morph: Morph::new(&shapes::avatar(tone(&app.id) as usize), &shapes::cookie()),
             outline,
             wrap,
             letters,
@@ -167,15 +171,7 @@ impl Tile {
             })
         };
         let start_on = if app.running() { 1.0 } else { 0.0 };
-        let knob = anim.spring(start_on, "expressive", move |v| {
-            // Off, the knob is smaller and sits left; on, it grows and slides.
-            let value = format!(
-                "translateX({:.2}px) scale({:.3})",
-                v * 20.0,
-                0.67 + 0.33 * v.clamp(-0.2, 1.2)
-            );
-            dom::style(&knob_el, "transform", &value);
-        });
+        let knob = anim.spring(start_on, "expressive", slide(knob_el));
 
         // Only a mouse hovers. On touch, hover would stick after a tap.
         let enter = dom::listen(&root, "pointerenter", move |e: PointerEvent| {
@@ -272,6 +268,27 @@ impl Tile {
         anim.release(self.sleep);
         self.root.remove();
     }
+}
+
+/// Moves a switch's knob: 0 is off, at the left, and 1 is on.
+pub(crate) fn slide(knob: HtmlElement) -> impl FnMut(f64) {
+    move |v| {
+        dom::style(
+            &knob,
+            "transform",
+            &format!("translateX({:.2}px)", v * KNOB_TRAVEL),
+        )
+    }
+}
+
+/// Which of the four tones an app wears. It comes from the id, so the app
+/// has the same one on every page.
+pub(crate) fn tone(id: &str) -> u32 {
+    // FNV-1a.
+    let hash = id.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    hash % 4
 }
 
 /// Two letters that stand for a name: "Home Assistant" gives "HA",
