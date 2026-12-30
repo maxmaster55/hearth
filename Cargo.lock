@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "fake-docker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hearth-kit",
  "serde",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-kit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "axum",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-priv"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hearth-kit",
  "hearth-proto",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hearth-proto",
  "js-sys",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-web"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hearth-proto",
  "hearth-ui",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "hearthd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "futures-util",
