@@ -80,7 +80,7 @@ fn in_the_way(setup: &Setup, beside: bool) -> String {
     let problems: Vec<&Setting> = settings(setup).filter(|s| !s.problem.is_empty()).collect();
     match problems.as_slice() {
         [] => setup.problem.clone(),
-        [_] if beside => "1 setting needs a change before this can be installed.".to_owned(),
+        [one] if beside && !one.fixed => "1 setting needs a change before this can be installed.".to_owned(),
         // Most name the port or the folder themselves.
         [one] if one.problem.contains(&one.value) && !one.value.is_empty() => one.problem.clone(),
         [one] => format!("{}: {}", title(one), one.problem),
@@ -144,10 +144,10 @@ fn form(services: &[ServiceSetup]) -> String {
 }
 
 fn field(setting: &Setting, index: usize) -> String {
-    let name = dom::esc(&title(setting));
     let name = match setting.kind {
-        SettingKind::Port => name,
-        _ => format!("<code>{name}</code>"),
+        // Which port the web page is on can change with a key press.
+        SettingKind::Port => format!(r#"<span id="setting-{index}-name"></span>"#),
+        _ => format!("<code>{}</code>", dom::esc(&title(setting))),
     };
     let about = match setting.about.as_str() {
         "" => String::new(),
@@ -274,6 +274,7 @@ impl Ui {
         // What was typed is kept, over the store's file as it is now.
         if page.base == page.original {
             page.base.clone_from(&offer.setup.text);
+            page.text_led = false;
         }
         page.original.clone_from(&offer.setup.text);
         page.installing = false;
@@ -294,20 +295,44 @@ impl Ui {
         if self.page != "offer" || setup.id != self.offer.id || setup.seq != self.offer.seq {
             return;
         }
+        // A setting the store has since taken out of its file has no place
+        // here to be shown or undone, and would stop every install.
+        let mut gone = Vec::new();
+        if !setup.services.is_empty() {
+            self.offer.changes.retain(|change| {
+                let there = settings(&setup).any(|setting| setting.key == change.key);
+                if !there {
+                    gone.push(change.key.splitn(3, '/').last().unwrap_or_default().to_owned());
+                }
+                there
+            });
+        }
         if let Some(offer) = &mut self.offer.offer {
             offer.setup = setup;
             self.render_setup();
         }
+        if !gone.is_empty() {
+            self.say(&format!("No longer in the store's file, so not changed: {}.", gone.join(", ")), None);
+        }
     }
 
-    /// The server refused something. If that was the app, it is in no store.
-    pub(crate) fn offer_refused(&mut self) {
-        if self.page != "offer" {
+    /// The app is in no store.
+    pub(crate) fn on_no_offer(&mut self, id: &str, text: &str) {
+        if self.page != "offer" || id != self.offer.id {
             return;
         }
+        self.offer.installing = false;
         if self.offer.offer.is_none() {
-            dom::go("store");
-        } else if self.offer.installing {
+            // In the place of this page, so that Back does not return to it.
+            let _ = dom::window().location().replace("#store");
+        }
+        self.render_buttons();
+        self.say(text, None);
+    }
+
+    /// The server refused something, which may have been the install.
+    pub(crate) fn offer_refused(&mut self) {
+        if self.page == "offer" && self.offer.installing {
             self.offer.installing = false;
             self.render_setup();
         }
@@ -355,25 +380,44 @@ impl Ui {
         dom::text(&dom::id("offer-tagline"), &app.tagline);
         dom::set_html("offer-about", prose::markup(&app.description));
         self.cut_about();
+        let bare = app.description.trim().is_empty() && offer.is_none_or(|offer| offer.screenshots.is_empty());
+        dom::id("offer-about-panel").set_hidden(bare);
         let tips = prose::markup(&app.tips);
         dom::id("offer-tips-panel").set_hidden(tips.is_empty());
         dom::set_html("offer-tips", tips);
-        dom::set_html("offer-facts", facts(app, offer));
+        if offer.is_none() {
+            self.render_facts();
+        }
         dom::set_html("offer-shots", offer.map(shots).unwrap_or_default());
         dom::set_html("offer-links", offer.map(links).unwrap_or_default());
-        let reach = offer.map(|offer| reach(&offer.setup.services)).unwrap_or_default();
-        dom::id("offer-reach-part").set_hidden(reach.is_empty());
-        dom::set_html("offer-reach", reach);
 
         let open = dom::id("offer-app");
         open.set_hidden(!app.installed);
         dom::attr(&open, "href", &format!("#app/{}", app.id));
         let can = !app.installed && app.unavailable.is_empty();
+        let active = dom::doc().active_element();
         for button in ["install", "settings"].into_iter().flat_map(buttons) {
             button.set_hidden(!can);
+            // The keyboard was on Install, and the app is there now.
+            if app.installed && active.as_ref() == Some(button.as_ref()) {
+                let _ = open.focus();
+            }
         }
         dom::id("offer-setup").set_hidden(!can || offer.is_none());
         self.render_setup();
+    }
+
+    /// What the file as it is now says of itself.
+    fn render_facts(&self) {
+        let page = &self.offer;
+        let offer = page.offer.as_ref();
+        let Some(app) = offer.map(|offer| &offer.app).or_else(|| self.store.app(&page.id)) else {
+            return;
+        };
+        dom::set_html("offer-facts", facts(app, offer));
+        let reach = offer.map(|offer| reach(&offer.setup.services)).unwrap_or_default();
+        dom::id("offer-reach-part").set_hidden(reach.is_empty());
+        dom::set_html("offer-reach", reach);
     }
 
     fn cut_about(&self) {
@@ -390,6 +434,11 @@ impl Ui {
         self.render_buttons();
         let page = &self.offer;
         let Some(setup) = page.setup() else { return };
+        // Nothing can be told from a file that is broken for now, as in the
+        // middle of typing: what was said last stays.
+        if !setup.services.is_empty() {
+            self.render_facts();
+        }
         dom::set_html("offer-fields", form(&setup.services));
         for (i, setting) in settings(setup).enumerate() {
             let input = dom::input(&format!("setting-{i}"));
@@ -397,7 +446,10 @@ impl Ui {
             let wrong = !setting.problem.is_empty();
             dom::attr(&input, "aria-invalid", if wrong { "true" } else { "false" });
             if setting.kind == SettingKind::Port {
-                dom::attr(&input, "placeholder", "Any free port");
+                // Only a port the file leaves open can be left empty.
+                let any = setting.value.is_empty() && !wrong;
+                dom::attr(&input, "placeholder", if any { "Any free port" } else { "" });
+                dom::text(&dom::id(&format!("setting-{i}-name")), &title(setting));
             }
             let note = if wrong { &setting.problem } else { &setting.note };
             dom::text(&dom::id(&format!("setting-{i}-note")), note);
@@ -408,7 +460,7 @@ impl Ui {
             dom::attr(&instead, "data-value", &setting.instead);
             dom::text(&instead, &format!("Use {}", setting.instead));
         }
-        let none = settings(setup).next().is_none();
+        let none = !setup.services.is_empty() && settings(setup).next().is_none();
         dom::id("offer-none").set_hidden(!none || page.as_text);
         dom::text(&dom::id("offer-path"), &setup.path);
         let area = text_area();
@@ -433,7 +485,9 @@ impl Ui {
         }
         for button in buttons("install") {
             dom::text(&button, if page.installing { "Installing…" } else { "Install" });
-            let _ = button.toggle_attribute_with_force("disabled", page.installing || page.offer.is_none());
+            // A button that is disabled loses the keyboard's place.
+            dom::attr(&button, "aria-disabled", if page.installing { "true" } else { "false" });
+            let _ = button.toggle_attribute_with_force("disabled", page.offer.is_none());
         }
         let app = page.offer.as_ref().map(|offer| &offer.app).or_else(|| self.store.app(&page.id));
         let (mut wrong, mut beside, mut note) = (String::new(), String::new(), String::new());
@@ -476,10 +530,15 @@ impl Ui {
     /// The button beside a setting that cannot stay as it is.
     fn use_instead(&mut self, button: &Element) {
         let field = button.closest("[data-setting]").ok().flatten();
-        let key = field.and_then(|field| field.get_attribute("data-setting"));
-        let (Some(key), Some(value)) = (key, button.get_attribute("data-value")) else {
+        let key = field.as_ref().and_then(|field| field.get_attribute("data-setting"));
+        let (Some(field), Some(key), Some(value)) = (field, key, button.get_attribute("data-value")) else {
             return;
         };
+        // The button goes away. A finger does not need the place, and would
+        // get a keyboard on the screen for it.
+        if button.matches(":focus-visible").unwrap_or(false) {
+            let _ = dom::within(&field, "input").focus();
+        }
         self.offer.change(key, value);
         self.ask_setup();
         self.render_setup();
@@ -507,7 +566,7 @@ impl Ui {
         // A known problem is shown instead of being asked about, and looked
         // at again: what was in the way may be gone.
         if !page.waiting() && !in_the_way(setup, false).is_empty() {
-            let at = settings(setup).position(|setting| !setting.problem.is_empty());
+            let at = settings(setup).position(|setting| !setting.problem.is_empty() && !setting.fixed);
             let line = match at.filter(|_| !page.as_text) {
                 Some(i) => dom::id(&format!("setting-{i}")),
                 None => dom::id("offer-problem"),
@@ -539,6 +598,20 @@ pub(crate) fn wire() {
     dom::listen_forever(&page, "input", |e: web_sys::Event| {
         if let Some(target) = e.target().and_then(|target| target.dyn_into::<Element>().ok()) {
             with(|ui| ui.offer_typed(&target));
+        }
+    });
+    // The keyboard reached a link in the part that is cut off.
+    dom::listen_forever(&dom::id("offer-about"), "focusin", |e: web_sys::Event| {
+        with(|ui| {
+            if !ui.offer.whole_about {
+                ui.offer.whole_about = true;
+                ui.cut_about();
+            }
+        });
+        dom::id("offer-about").set_scroll_top(0);
+        if let Some(target) = e.target().and_then(|target| target.dyn_into::<Element>().ok()) {
+            // After the browser has scrolled to where the link was.
+            dom::after(0, move || target.scroll_into_view_with_scroll_into_view_options(&centred()));
         }
     });
     dom::listen_forever(&page, "click", |e: web_sys::Event| {
@@ -614,6 +687,9 @@ mod tests {
             in_the_way(&setup(vec![port()], ""), true),
             "1 setting needs a change before this can be installed."
         );
+        // One that cannot be changed here says what to do.
+        let stuck = Setting { fixed: true, ..port() };
+        assert_eq!(in_the_way(&setup(vec![stuck], ""), true), "App port 53 (UDP): In use.");
     }
 
     #[test]

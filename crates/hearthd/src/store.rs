@@ -208,6 +208,11 @@ fn parsed(file: &Path, text: &str, meta: Option<&Path>) -> (Option<String>, Meta
     (name, meta)
 }
 
+/// Forgets the files of stores that were replaced by a newer copy or removed.
+pub fn forget_gone() {
+    KNOWN.lock().unwrap().retain(|file, _| file.exists());
+}
+
 fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
     let v2 = is_v2(&catalog.root);
     let apps_dir = catalog.root.join(if v2 { "apps" } else { "Apps" });

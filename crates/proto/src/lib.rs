@@ -689,6 +689,11 @@ pub enum ServerMsg {
     },
     /// Answers `ClientMsg::Offer`.
     Offer(Box<Offer>),
+    /// Answers `ClientMsg::Offer` for an app that is in no store.
+    NoOffer {
+        id: String,
+        text: String,
+    },
     /// Answers `ClientMsg::Setup`.
     Setup(Setup),
     /// The compose file of an app, or of one about to be installed.

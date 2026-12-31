@@ -8,7 +8,8 @@ use crate::dom::esc;
 enum Block {
     None,
     Text(Vec<String>),
-    List { ordered: bool, items: Vec<String> },
+    /// `first` is the first item's number, in a numbered list.
+    List { first: Option<u32>, items: Vec<String> },
     Table(Vec<Vec<String>>),
     Code(Vec<String>),
 }
@@ -30,7 +31,8 @@ pub(crate) fn markup(text: &str) -> String {
             }
             continue;
         }
-        if line.starts_with("```") {
+        // With its end on the same line it is code within a line.
+        if line.strip_prefix("```").is_some_and(|rest| !rest.contains('`')) {
             close(&mut block, &mut out);
             block = Block::Code(Vec::new());
             continue;
@@ -52,10 +54,10 @@ pub(crate) fn markup(text: &str) -> String {
             if let Block::Table(rows) = &mut block {
                 rows.push(cells(line));
             }
-        } else if let Some((ordered, item)) = item(line) {
-            if !matches!(&block, Block::List { ordered: was, .. } if *was == ordered) {
+        } else if let Some((number, item)) = item(line) {
+            if !matches!(&block, Block::List { first, .. } if first.is_some() == number.is_some()) {
                 close(&mut block, &mut out);
-                block = Block::List { ordered, items: Vec::new() };
+                block = Block::List { first: number, items: Vec::new() };
             }
             if let Block::List { items, .. } = &mut block {
                 items.push(inline(item));
@@ -90,10 +92,15 @@ fn close(block: &mut Block, out: &mut String) {
                 out.push_str(&format!("<p>{}</p>", lines.join("<br>")));
             }
         }
-        Block::List { ordered, items } => {
-            let tag = if ordered { "ol" } else { "ul" };
+        Block::List { first, items } => {
+            let tag = if first.is_some() { "ol" } else { "ul" };
+            // Something between two steps does not start the count again.
+            let start = match first {
+                Some(number) if number != 1 => format!(r#" start="{number}""#),
+                _ => String::new(),
+            };
             let items: String = items.iter().map(|item| format!("<li>{item}</li>")).collect();
-            out.push_str(&format!("<{tag}>{items}</{tag}>"));
+            out.push_str(&format!("<{tag}{start}>{items}</{tag}>"));
         }
         Block::Table(rows) => out.push_str(&table(&rows)),
         Block::Code(lines) => out.push_str(&format!("<pre>{}</pre>", esc(&lines.join("\n")))),
@@ -111,15 +118,16 @@ fn heading(line: &str) -> Option<&str> {
     ((1..=6).contains(&level) && !text.is_empty()).then_some(text)
 }
 
-/// The text of a list item, and whether its list is numbered.
-fn item(line: &str) -> Option<(bool, &str)> {
+/// The text of a list item, and its number if it has one.
+fn item(line: &str) -> Option<(Option<u32>, &str)> {
     if let Some(text) = ["- ", "* ", "+ ", "• "].iter().find_map(|mark| line.strip_prefix(mark)) {
-        return Some((false, text.trim()));
+        return Some((None, text.trim()));
     }
     let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
     let digits = line.len() - rest.len();
     let text = rest.strip_prefix(". ").or(rest.strip_prefix(") "))?;
-    (1..=2).contains(&digits).then_some((true, text.trim()))
+    let number = line[..digits].parse().ok().filter(|_| digits <= 2)?;
+    Some((Some(number), text.trim()))
 }
 
 fn cells(line: &str) -> Vec<String> {
@@ -176,9 +184,12 @@ fn inline(text: &str) -> String {
 /// The markup of what `text` starts with, if that is more than a character,
 /// and what is left after it. `before` is the character it follows.
 fn span(text: &str, before: Option<char>) -> Option<(String, &str)> {
-    if let Some(rest) = text.strip_prefix('`') {
-        let (code, after) = rest.split_once('`')?;
-        return Some((format!("<code>{}</code>", esc(code)), after));
+    if text.starts_with('`') {
+        // As many as it starts with end it.
+        let marks = &text[..text.len() - text.trim_start_matches('`').len()];
+        let (code, after) = text[marks.len()..].split_once(marks)?;
+        let code = code.trim();
+        return (!code.is_empty()).then(|| (format!("<code>{}</code>", esc(code)), after));
     }
     if let Some(mark) = ["**", "__"].into_iter().find(|mark| text.starts_with(mark)) {
         let (bold, after) = text[2..].split_once(mark)?;
@@ -249,6 +260,16 @@ mod tests {
         assert_eq!(markup("```bash\na < b\n  **c**\n```\nafter"), "<pre>a &lt; b\n  **c**</pre><p>after</p>");
         assert_eq!(markup("one<br>two\n\n---\nthree"), "<p>one<br>two</p><p>three</p>");
         assert_eq!(markup(""), "");
+    }
+
+    #[test]
+    fn steps_keep_their_numbers_and_commands_their_place() {
+        assert_eq!(
+            markup("1. Go\n```cd /DATA```\n2. Then `run`\n\n- a\n3. End"),
+            r#"<ol><li>Go</li></ol><p><code>cd /DATA</code></p><ol start="2"><li>Then <code>run</code></li></ol><ul><li>a</li></ul><ol start="3"><li>End</li></ol>"#
+        );
+        assert_eq!(markup("``qemu`` and ``a`b``"), "<p><code>qemu</code> and <code>a`b</code></p>");
+        assert_eq!(markup("a `` b"), "<p>a `` b</p>");
     }
 
     #[test]

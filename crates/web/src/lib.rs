@@ -425,6 +425,7 @@ impl Ui {
             ServerMsg::History { range, points } => self.on_history(range, points),
             ServerMsg::Store { apps, sources } => self.on_store(apps, sources),
             ServerMsg::Offer(offer) => self.on_offer(*offer),
+            ServerMsg::NoOffer { id, text } => self.on_no_offer(&id, &text),
             ServerMsg::Setup(setup) => self.on_setup(setup),
             ServerMsg::Compose { id, text, path } => self.on_compose(id, text, path),
             ServerMsg::Settings { notify_url } => self.on_settings(notify_url),
@@ -663,8 +664,13 @@ impl Ui {
         }
         self.leave_page();
         let page_changed = name != self.page;
-        // Back from an app, the store is as it was left.
-        let back = self.store.scroll.take().filter(|_| name == "store" && self.page == "offer");
+        // Back from an app, the store is as it was left, also when the way
+        // led on to that app's own page.
+        let from_app = self.page == "offer";
+        let back = match name {
+            "store" => self.store.scroll.take().filter(|_| from_app),
+            _ => None,
+        };
         if self.page == "store" && name == "offer" {
             self.store.scroll = dom::window().scroll_y().ok();
         }
@@ -701,10 +707,16 @@ impl Ui {
         self.show_away();
         self.enter_page();
         if page_changed {
-            let place = web_sys::ScrollToOptions::new();
-            place.set_top(back.unwrap_or(0.0));
-            place.set_behavior(web_sys::ScrollBehavior::Instant);
-            dom::window().scroll_to_with_scroll_to_options(&place);
+            if back.is_some() || name == "offer" {
+                let place = web_sys::ScrollToOptions::new();
+                place.set_top(back.unwrap_or(0.0));
+                place.set_behavior(web_sys::ScrollBehavior::Instant);
+                dom::window().scroll_to_with_scroll_to_options(&place);
+            } else {
+                // Not at once: on Back, the browser goes to where the page
+                // was, and this must not undo that.
+                dom::window().scroll_to_with_x_and_y(0.0, 0.0);
+            }
             // Before the first data there is nothing to bring in yet; the
             // entrance does it when the data arrives. Navigation is frequent,
             // so the stagger is tighter than on first load.

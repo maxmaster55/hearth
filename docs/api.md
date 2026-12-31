@@ -139,6 +139,7 @@ was `critical`.
 | `history`         | `range` (`hour`/`day`/`week`), `points[]`       |
 | `store`           | `apps[], sources[]`                             |
 | `offer`           | `app, version, developer, links[], screenshots[], architectures[], setup` |
+| `no_offer`        | `id, text`: that app is in no store             |
 | `setup`           | `id, seq, text, path, services[], problem`      |
 | `compose`         | `id, text, path`                                |
 | `settings`        | `notify_url`                                    |

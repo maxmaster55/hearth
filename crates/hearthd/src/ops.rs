@@ -228,12 +228,23 @@ pub async fn handle(shared: &Arc<Shared>, msg: ClientMsg) -> Reply {
         ClientMsg::Offer { id } => {
             let shared = shared.clone();
             // It reads every store.
-            tokio::task::spawn_blocking(move || offer(&shared, &id))
-                .await
-                .map_err(|e| e.to_string())?
+            let found = tokio::task::spawn_blocking({
+                let id = id.clone();
+                move || offer(&shared, &id)
+            });
+            // Said of this app by name: the page may wait behind a command
+            // whose own error is about something else.
+            Ok(match found.await.map_err(|e| e.to_string())? {
+                Ok(reply) => reply,
+                Err(text) => vec![ServerMsg::NoOffer { id, text }],
+            })
         }
         ClientMsg::Setup { id, seq, text, changes } => {
-            let setup = set_up(shared, id, text, &changes)?;
+            let shared = shared.clone();
+            // It looks at folders, and one on a disk that sleeps takes a while.
+            let setup = tokio::task::spawn_blocking(move || set_up(&shared, id, text, &changes))
+                .await
+                .map_err(|e| e.to_string())??;
             Ok(vec![ServerMsg::Setup(Setup { seq, ..setup })])
         }
         ClientMsg::Install { id, compose, changes } => install(shared, id, compose, &changes),
@@ -465,7 +476,11 @@ pub fn refresh_sources(shared: &Arc<Shared>, quiet: bool) -> Result<(), String> 
         // Reading every store is file work: off the async threads.
         let reply = {
             let shared = shared.clone();
-            tokio::task::spawn_blocking(move || store_reply(&shared)).await
+            let read = move || {
+                store::forget_gone();
+                store_reply(&shared)
+            };
+            tokio::task::spawn_blocking(read).await
         };
         if let Ok(reply) = reply {
             // No receivers just means no browser is open.
@@ -869,6 +884,7 @@ fn set_up(shared: &Shared, id: String, text: String, changes: &[Change]) -> Resu
         setup.problem = problem;
         return Ok(setup);
     }
+    setup.problem = made_elsewhere(shared, &setup.id).unwrap_or_default();
     let state = shared.engines.state();
     let side = |text: &str| state.place(text).map(|placement| placement.side);
     let on = host(shared, &setup.id, &dir, side(&setup.text).unwrap_or(Side::Main));
@@ -905,6 +921,16 @@ fn set_up(shared: &Shared, id: String, text: String, changes: &[Change]) -> Resu
     Ok(setup)
 }
 
+/// Says so when containers of an app called `id` are on this server though
+/// its folder has no compose file. Compose tells apps apart by name only, so
+/// an install would put the store's app in the place of that one.
+fn made_elsewhere(shared: &Shared, id: &str) -> Option<String> {
+    let there = shared.containers.read().unwrap().iter().any(|c| apps::app_id(c) == id);
+    (there && apps::compose_file(&shared.config.stacks.join(id)).is_none()).then(|| {
+        format!("An app called {id} is already on this server, and Hearth did not install it. This one would take its place. Remove that one first.")
+    })
+}
+
 fn install(shared: &Arc<Shared>, id: String, compose: String, changes: &[Change]) -> Reply {
     let Some(found) = store::entry(&shared.catalogs(), &id) else {
         return Err("That app is not in the catalog.".into());
@@ -938,6 +964,9 @@ fn install(shared: &Arc<Shared>, id: String, compose: String, changes: &[Change]
         }
     }
     if let Some(reason) = found.meta.unavailable_reason() {
+        return Err(reason);
+    }
+    if let Some(reason) = made_elsewhere(shared, &id) {
         return Err(reason);
     }
     store::check_compose(&compose)?;

@@ -1129,9 +1129,45 @@ def store_settings(hearthd):
             check("but never over an edit made since",
                   error and "not the store's file as installed" in error["text"]
                   and open(installed).read() == tuned(2) + "# mine\n", error)
-            ws.send({"type": "offer", "id": "nosuchapp"})
+            # The port chosen is one the store's next file publishes too.
+            ws.send({"type": "save_compose", "id": "tuned", "text": tuned(2)})
+            ws.job("Applying changes to Tuned")
+            with open(store_file, "w") as handle:
+                handle.write(TUNED.format(tag=4).replace('      - "8480:80"\n', '      - "8480:80"\n      - "8481:443"\n'))
+            ws.send({"type": "check_updates"})
+            ws.apps(lambda a: a.get("tuned", {}).get("update"), 15)
+            ws.send({"type": "update", "id": "tuned"})
             error = ws.of("error")
-            check("an app in no store has no page", error and "no longer in a store" in error["text"], error)
+            check("nor when a port would be in the file twice",
+                  error and "8481/tcp is in this file twice" in error["text"] and open(installed).read() == tuned(2), error)
+
+            def add(name, text):
+                file = os.path.join(tmp, "tuned-store", "Apps", name, "docker-compose.yml")
+                os.makedirs(os.path.dirname(file))
+                with open(file, "w") as handle:
+                    handle.write(text)
+
+            # Docker reads this list; a stricter reader does not.
+            outdented = "name: outdented\nservices:\n  web:\n    image: example/outdented:1\n    command: [\n      \"serve\"\n    ]\n    ports:\n      - \"8490:80\"\n"
+            add("Outdented", outdented)
+            add("Immich", "name: immich\nservices:\n  web:\n    image: example/immich:1\n    ports:\n      - \"8491:80\"\n")
+            ws.send({"type": "offer", "id": "outdented"})
+            setup = (ws.of("offer") or {}).get("setup") or {}
+            check("a file whose settings cannot be changed one by one still shows them",
+                  setup.get("problem") == "" and [(s["value"], s["fixed"]) for s in setup["services"][0]["settings"]] == [("8490", True)], setup)
+            ws.send({"type": "install", "id": "outdented", "compose": outdented, "changes": []})
+            state, _ = ws.job("Installing Outdented")
+            check("and installs as it is", state == "done")
+            ws.send({"type": "offer", "id": "immich"})
+            setup = (ws.of("offer") or {}).get("setup") or {}
+            check("an app made elsewhere with the same name is said to be in the way", "called immich" in setup.get("problem", ""), setup)
+            ws.send({"type": "install", "id": "immich", "compose": setup.get("text"), "changes": []})
+            error = ws.of("error")
+            check("and is not replaced", error and "called immich" in error["text"]
+                  and not os.path.exists(os.path.join(data, "demo", "stacks", "immich")), error)
+            ws.send({"type": "offer", "id": "nosuchapp"})
+            none = ws.of("no_offer")
+            check("an app in no store has no page", none and none["id"] == "nosuchapp" and "no longer in a store" in none["text"], none)
             ws.sock.close()
 
 

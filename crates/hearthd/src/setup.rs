@@ -9,17 +9,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use hearth_proto::{Change, ServiceSetup, Setting, SettingKind};
 use saphyr_parser::{Event, Parser, ScalarStyle};
+use serde_yaml_ng::Value;
 
 use crate::apps;
-use crate::preflight::{self, Found, Host};
+use crate::preflight::{self, Found, Host, PortUse};
 
 /// How far above a taken port a free one is looked for.
 const PORTS_TRIED: u16 = 200;
+const IN_THE_FILE: &str = "Set in the file";
 /// Folders of the machine itself. An app that binds one wants what is in it,
 /// so an empty folder elsewhere is no replacement.
 const SYSTEM: [&str; 9] = ["/boot", "/dev", "/etc", "/lib", "/proc", "/run", "/sys", "/usr", "/var"];
@@ -131,14 +133,23 @@ fn parse(text: &str) -> Result<File, String> {
     let mut root = None;
     for event in Parser::new_from_str(text) {
         let (event, span) = event.map_err(|e| format!("This is not valid YAML: {e}"))?;
-        let at = byte(span.start.index())..byte(span.end.index());
+        let mut at = byte(span.start.index())..byte(span.end.index());
         let (anchor, node) = match event {
             Event::Scalar(value, style, anchor, tag) => {
                 let index = scalars.len();
                 scalars.push(value.to_string());
                 let one_line = !matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);
+                // In `&name value` only the value is replaced, so that an
+                // alias still finds the name.
+                let mut only_a_name = false;
+                if anchor != 0 && text[at.clone()].starts_with('&') {
+                    let name = text[at.clone()].find(char::is_whitespace).unwrap_or(at.len());
+                    let rest = text[at.start + name..at.end].trim_start();
+                    only_a_name = rest.is_empty();
+                    at.start = at.end - rest.len();
+                }
                 let kind = Kind::Scalar {
-                    plain: one_line && tag.is_none() && !value.contains('\n'),
+                    plain: one_line && !only_a_name && tag.is_none() && !value.contains('\n'),
                     text: value.into_owned(),
                     index,
                 };
@@ -194,6 +205,48 @@ fn parse(text: &str) -> Result<File, String> {
     })
 }
 
+/// The file without the places, for one that Docker reads and [`parse`] does
+/// not, such as a list with its `]` below its key. Its settings are shown but
+/// cannot be changed. `None` when it is no file at all.
+fn without_places(text: &str) -> Option<File> {
+    fn node(value: &Value, len: usize) -> Rc<Node> {
+        let mut at = 0..len;
+        let text = match value {
+            Value::Sequence(items) => {
+                let kind = Kind::List(items.iter().map(|item| node(item, len)).collect());
+                return Rc::new(Node { at, kind });
+            }
+            Value::Mapping(entries) => {
+                let entry = |(key, value): (&Value, &Value)| {
+                    let key = node(key, len).text().unwrap_or_default().to_owned();
+                    (key, node(value, len))
+                };
+                let kind = Kind::Map(entries.iter().map(entry).collect());
+                return Rc::new(Node { at, kind });
+            }
+            Value::Tagged(tagged) => return node(&tagged.value, len),
+            Value::Null => {
+                at = 0..0;
+                String::new()
+            }
+            Value::Bool(yes) => yes.to_string(),
+            Value::Number(number) => number.to_string(),
+            Value::String(text) => text.clone(),
+        };
+        let kind = Kind::Scalar {
+            text,
+            index: 0,
+            plain: false,
+        };
+        Rc::new(Node { at, kind })
+    }
+    let doc: Value = serde_yaml_ng::from_str(text).ok()?;
+    (!doc.is_null()).then(|| File {
+        root: node(&doc, text.len()),
+        scalars: Vec::new(),
+    })
+}
+
 /// A value left out is where the next thing is, as the parser sees it. A new
 /// one goes right after its key's colon, before any comment there.
 fn after_colon(node: Rc<Node>, text: &str, key_end: usize) -> Rc<Node> {
@@ -221,6 +274,8 @@ struct Service {
     name: String,
     image: String,
     reach: Vec<String>,
+    /// It only starts when asked for by name.
+    profiled: bool,
     slots: Vec<Slot>,
 }
 
@@ -349,7 +404,7 @@ fn port(entry: &Node, host: &Host) -> Option<Slot> {
             let name = port_name(&inside, &proto);
             // A variable may stand for more than the container's port.
             if published.is_none() && inside.contains(':') {
-                return Some(Slot::new(kind, &name, Ok(String::new()), None).fixed("Set in the file"));
+                return Some(Slot::new(kind, &name, Ok(String::new()), None).fixed(IN_THE_FILE));
             }
             let head = ip.map(|ip| format!("{ip}:")).unwrap_or_default();
             let place = Place::of(entry, &head, &format!(":{container}{suffix}"));
@@ -374,7 +429,8 @@ fn port(entry: &Node, host: &Host) -> Option<Slot> {
             slot
         }
     };
-    slot.ip = slot.ip.filter(|ip| !ip.is_empty());
+    // An IPv6 address is in brackets here and nowhere else.
+    slot.ip = slot.ip.map(|ip| ip.trim_matches(['[', ']']).to_owned()).filter(|ip| !ip.is_empty());
     if slot.setting.value.is_empty() && slot.setting.problem.is_empty() {
         slot.setting.note = "Docker picks a free one".into();
     }
@@ -409,6 +465,11 @@ fn folder(entry: &Node, host: &Host) -> Option<Slot> {
             }
             let create = entry.get("bind").map(|bind| bind.get_text("create_host_path") != "false");
             slot.create = create.unwrap_or(true);
+            // Here `data` is a folder too: the one beside the file.
+            let value = &mut slot.setting.value;
+            if !value.is_empty() && !preflight::looks_like_path(value) {
+                value.insert_str(0, "./");
+            }
             slot
         }
     };
@@ -435,22 +496,31 @@ fn variables(environment: &Node, host: &Host) -> Vec<Slot> {
     let one = |name: &str, raw: &str, place: Option<Place>| {
         let mut slot = Slot::new(SettingKind::Variable, name, host.expand(raw), place);
         if slot.place.is_none() {
-            slot.setting.note = "Set in the file".into();
+            slot.setting.note = IN_THE_FILE.into();
         } else if from_hearth(raw, host) {
             slot.setting.note = "Filled in by Hearth".into();
         }
         slot
     };
+    // With no value of its own, a variable is passed on as Docker has it.
+    let passed_on = |name: &str| match name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+        true => format!("${{{name}}}"),
+        false => String::new(),
+    };
     let listed = environment.items().iter().filter_map(|item| {
         let raw = item.text()?;
-        let (name, value) = raw.split_once('=').unwrap_or((raw, ""));
-        Some(one(name, value, Place::of(item, &format!("{name}="), "")))
+        let (name, value) = match raw.split_once('=') {
+            Some((name, value)) => (name, value.to_owned()),
+            None => (raw, passed_on(raw)),
+        };
+        Some(one(name, &value, Place::of(item, &format!("{name}="), "")))
     });
     let mapped = environment.entries().into_iter().filter_map(|(name, value)| {
         let raw = value.text()?;
         // An unquoted `null` or `~` is no value at all.
-        let left_out = value.at.len() == raw.len() && matches!(raw, "null" | "~");
-        Some(one(name, if left_out { "" } else { raw }, Place::of(value, "", "")))
+        let left_out = value.at.len() == raw.len() && matches!(raw, "" | "null" | "~");
+        let raw = if left_out { passed_on(name) } else { raw.to_owned() };
+        Some(one(name, &raw, Place::of(value, "", "")))
     });
     listed.chain(mapped).collect()
 }
@@ -469,23 +539,34 @@ fn descriptions(service: &Node, list: &str) -> Vec<(String, String, String)> {
     list.items().iter().filter_map(one).collect()
 }
 
+/// A word in a service as Docker takes it, in small letters.
+fn means(service: &Node, key: &str, host: &Host) -> String {
+    host.expand(service.get_text(key)).unwrap_or_default().trim().to_lowercase()
+}
+
 /// What a service can get at beyond the folders and ports listed.
 fn reach(service: &Node, host: &Host) -> Vec<String> {
     let mut found = Vec::new();
-    if matches!(service.get_text("privileged"), "true" | "yes" | "on") {
+    if matches!(means(service, "privileged", host).as_str(), "true" | "yes" | "on" | "y" | "t" | "1") {
         found.push("It runs with full control of this server (privileged).".to_owned());
     }
-    let docker = service.get("volumes").is_some_and(|volumes| {
-        let sources = volumes.items().iter().filter_map(|volume| folder(volume, host));
-        sources.into_iter().any(|slot| preflight::is_docker_socket(Path::new(&slot.setting.value)))
-    });
-    if docker {
+    let volumes = service.get("volumes").map(|volumes| volumes.items()).unwrap_or_default();
+    let binds: Vec<PathBuf> = volumes
+        .iter()
+        .filter_map(|volume| folder(volume, host))
+        .filter(|slot| preflight::looks_like_path(&slot.setting.value))
+        .map(|slot| preflight::bind_source(&slot.setting.value, host))
+        .collect();
+    if binds.iter().any(|source| preflight::is_docker_socket(source)) {
         found.push("It can control Docker, and through it every app on this server.".to_owned());
     }
-    if service.get_text("network_mode") == "host" {
+    if binds.iter().any(|source| source == Path::new("/")) {
+        found.push("It can get at every file on this server.".to_owned());
+    }
+    if means(service, "network_mode", host) == "host" {
         found.push("It uses the server's own network, and any port on it.".to_owned());
     }
-    if service.get_text("pid") == "host" {
+    if means(service, "pid", host) == "host" {
         found.push("It sees every process on this server.".to_owned());
     }
     let words = |key: &str| -> Vec<String> {
@@ -527,7 +608,7 @@ fn services(file: &File, host: &Host) -> Vec<Service> {
             let ports = list.items().iter().filter_map(|entry| port(entry, host));
             // There Docker leaves the list out, and the app has the ports it
             // asks for itself.
-            let own_network = service.get_text("network_mode") == "host";
+            let own_network = means(service, "network_mode", host) == "host";
             slots.extend(ports.map(|slot| match own_network {
                 true => slot.fixed("Set in the app itself: it uses the server's own network"),
                 false => slot,
@@ -543,6 +624,9 @@ fn services(file: &File, host: &Host) -> Vec<Service> {
         let about = ["ports", "volumes", "envs"].map(|list| descriptions(service, list));
         for slot in &mut slots {
             let setting = &mut slot.setting;
+            if setting.fixed && setting.note.is_empty() {
+                setting.note = IN_THE_FILE.into();
+            }
             let (word, known) = match setting.kind {
                 SettingKind::Port => ("port", &about[0]),
                 SettingKind::Folder => ("folder", &about[1]),
@@ -579,6 +663,7 @@ fn services(file: &File, host: &Host) -> Vec<Service> {
             name: name.to_owned(),
             image: host.expand(service.get_text("image")).unwrap_or_default(),
             reach: reach(service, host),
+            profiled: service.get("profiles").is_some_and(|names| !names.items().is_empty()),
             slots,
         });
     }
@@ -589,7 +674,7 @@ fn services(file: &File, host: &Host) -> Vec<Service> {
 
 /// Says of each setting whether the app can be installed with it.
 fn check(services: &mut [Service], host: &Host) {
-    let ports = |slot: &Slot| -> Vec<(u16, String)> {
+    let ports = |service: &str, slot: &Slot| -> Vec<PortUse> {
         let setting = &slot.setting;
         if setting.kind != SettingKind::Port || setting.value.is_empty() {
             return Vec::new();
@@ -599,15 +684,28 @@ fn check(services: &mut [Service], host: &Host) {
         if ports.len() != slot.count {
             return Vec::new();
         }
-        ports.into_iter().map(|port| (port, slot.proto.clone())).collect()
+        let inside = setting.name.split('/').next().unwrap_or_default();
+        preflight::uses(service, ports, inside, &slot.proto, slot.ip.as_deref())
     };
-    let mut wanted: BTreeMap<(u16, String), usize> = BTreeMap::new();
-    for slot in services.iter().flat_map(|service| &service.slots) {
-        for port in ports(slot) {
-            *wanted.entry(port).or_default() += 1;
+    let mut wanted: Vec<PortUse> = Vec::new();
+    // Where each folder's files will be, so that no two are given one place.
+    let mut homes: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for service in services.iter() {
+        for slot in &service.slots {
+            if !service.profiled {
+                wanted.extend(ports(&service.name, slot));
+            }
+            if slot.setting.kind == SettingKind::Folder && preflight::looks_like_path(&slot.setting.value) {
+                let source = preflight::bind_source(&slot.setting.value, host);
+                homes.insert(source.clone(), source);
+            }
         }
     }
-    for slot in services.iter_mut().flat_map(|service| &mut service.slots) {
+    let all = services.iter_mut().flat_map(|service| {
+        let (name, profiled) = (service.name.clone(), service.profiled);
+        service.slots.iter_mut().map(move |slot| (name.clone(), profiled, slot))
+    });
+    for (service, profiled, slot) in all {
         if !slot.setting.problem.is_empty() {
             continue;
         }
@@ -620,23 +718,26 @@ fn check(services: &mut [Service], host: &Host) {
                     }
                     continue;
                 }
-                let own = ports(slot);
+                let own = ports(&service, slot);
                 let ip = slot.ip.as_deref();
                 slot.setting.problem = own
                     .iter()
                     .find_map(|port| {
-                        if wanted[port] > 1 && ip.is_none() {
-                            return Some(format!("Port {}/{} is in this file twice.", port.0, port.1));
+                        if !profiled && wanted.iter().any(|other| other.clashes(port)) {
+                            return Some(port.twice());
                         }
-                        preflight::port_in_use(port.0, &port.1, ip, host)
+                        preflight::port_in_use(port.port, &port.proto, ip, host)
                     })
                     .unwrap_or_default();
-                if let ([(port, proto)], false) = (own.as_slice(), slot.setting.problem.is_empty()) {
+                if slot.setting.fixed && !slot.setting.problem.is_empty() {
+                    slot.setting.problem.push_str(" Stop what uses it first: this port cannot be changed here.");
+                } else if let ([PortUse { port, proto, .. }], false) =
+                    (own.as_slice(), slot.setting.problem.is_empty())
+                {
                     let free = (port.saturating_add(1)..=port.saturating_add(PORTS_TRIED)).find(|&next| {
-                        !wanted.contains_key(&(next, proto.clone()))
+                        !wanted.iter().any(|other| other.port == next && other.proto == *proto)
                             && preflight::port_in_use(next, proto, ip, host).is_none()
                     });
-                    let free = free.filter(|_| !slot.setting.fixed);
                     slot.setting.instead = free.map(|port| port.to_string()).unwrap_or_default();
                 }
             }
@@ -650,7 +751,10 @@ fn check(services: &mut [Service], host: &Host) {
                     Ok(Found::Missing) => slot.setting.note = "Will be created".into(),
                     Err(why) => {
                         slot.setting.problem = why;
-                        let own = own_folder(&source, host).filter(|_| !slot.setting.fixed);
+                        let own = own_folder(&source, host).filter(|own| {
+                            let home = homes.entry(preflight::bind_source(own, host));
+                            !slot.setting.fixed && *home.or_insert_with(|| source.clone()) == source
+                        });
                         slot.setting.instead = own.unwrap_or_default();
                     }
                 }
@@ -659,28 +763,39 @@ fn check(services: &mut [Service], host: &Host) {
     }
 }
 
-/// A new, empty folder of the app's own, for one that is not on this server.
+/// A new, empty folder for one that is not on this server. What a store puts
+/// under `/DATA` keeps its place in the data root, so that apps still share
+/// what they shared, and removing one with its data leaves that alone.
 fn own_folder(source: &Path, host: &Host) -> Option<String> {
     let name = source.file_name()?.to_str()?;
     if name.contains(['.', ':']) || SYSTEM.iter().any(|system| source.starts_with(system)) {
         return None;
     }
+    let id = host.var("AppID")?;
+    let pooled = source.strip_prefix("/DATA").ok();
     let folder = if host.data_root.is_dir() {
-        let id = host.var("AppID")?;
-        let own = host.data_root.join("AppData").join(&id);
-        // Its usual folder, `/DATA/AppData/<id>/config`, keeps its place.
-        let usual = source.strip_prefix(Path::new("/DATA/AppData").join(&id));
-        own.join(usual.unwrap_or(Path::new(name))).to_str()?.trim_end_matches('/').to_owned()
+        let own = match pooled {
+            Some(place) => host.data_root.join(place),
+            None => host.data_root.join("AppData").join(&id).join(name),
+        };
+        own.to_str()?.trim_end_matches('/').to_owned()
     } else {
-        format!("./{name}")
+        // Beside the file there is no need for the app's name again.
+        let place = pooled.map(|place| place.strip_prefix(Path::new("AppData").join(&id)).unwrap_or(place));
+        let place = place.filter(|place| !place.as_os_str().is_empty()).unwrap_or(Path::new(name));
+        format!("./{}", place.to_str()?)
     };
+    if folder.contains(':') || Path::new(&folder) == source {
+        return None;
+    }
     let free = preflight::check_bind(&preflight::bind_source(&folder, host), true, host).is_ok();
     free.then_some(folder)
 }
 
 /// What can be set in a compose file, and what is wrong with it here.
 pub fn read(text: &str, host: &Host) -> Result<Vec<ServiceSetup>, String> {
-    let mut services = services(&parse(text)?, host);
+    let file = parse(text).or_else(|why| without_places(text).ok_or(why))?;
+    let mut services = services(&file, host);
     check(&mut services, host);
     Ok(services
         .into_iter()
@@ -713,7 +828,8 @@ fn accept(slot: &Slot, value: &str) -> Result<String, String> {
             let value = value.trim();
             let ports = preflight::range(value).unwrap_or_default();
             if ports.len() == slot.count && ports[0] != 0 {
-                return Ok(value.to_owned());
+                // `7000 - 7002` is not a range to Docker.
+                return Ok(value.split_whitespace().collect());
             }
             Err(match slot.count {
                 1 => "This has to be a port number, from 1 to 65535.".to_owned(),
@@ -736,7 +852,13 @@ fn accept(slot: &Slot, value: &str) -> Result<String, String> {
 /// `text` with `changes` made in it, and those that could not be. A value
 /// is meant as typed: a `$` in it is a dollar sign, not a variable.
 pub fn change(text: &str, changes: &[Change], host: &Host) -> Result<(String, Vec<Refused>), String> {
-    let file = parse(text)?;
+    if changes.is_empty() {
+        return Ok((text.to_owned(), Vec::new()));
+    }
+    let file = parse(text).map_err(|why| match without_places(text) {
+        Some(_) => "Hearth cannot change this file's settings one by one. Edit the file instead.".to_owned(),
+        None => why,
+    })?;
     let services = services(&file, host);
     let slots: Vec<&Slot> = services.iter().flat_map(|service| &service.slots).collect();
     let mut refused = Vec::new();
@@ -1108,6 +1230,122 @@ volumes:
         assert_eq!(carry(APP, &format!("{mine}# mine\n"), &new, &host), None);
         assert_eq!(carry(APP, &mine.replace("postgres:16", "postgres:17"), &new, &host), None);
         assert_eq!(carry(APP, &mine, &new.replace("PASSWORD=change-me", "SECRET=x"), &host), None);
+    }
+
+    #[test]
+    fn a_file_only_docker_can_read_is_shown_and_not_changed() {
+        let (_dir, host) = server("outdented");
+        let text = "services:\n  web:\n    image: x\n    privileged: true\n    command: [\n      \"serve\"\n    ]\n    ports:\n      - 8080:80\n    environment:\n      A: one\n      TZ:\n      B: \"\"\n";
+        assert!(parse(text).is_err());
+        let services = read(text, &host).unwrap();
+        assert!(services[0].reach[0].contains("privileged"));
+        let shown: Vec<(&str, &str, bool, &str)> =
+            services[0].settings.iter().map(|s| (&*s.name, &*s.value, s.fixed, &*s.note)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("80/tcp", "8080", true, IN_THE_FILE),
+                ("A", "one", true, IN_THE_FILE),
+                ("TZ", "Africa/Cairo", true, IN_THE_FILE),
+                ("B", "", true, IN_THE_FILE),
+            ]
+        );
+        assert_eq!(change(text, &[], &host), Ok((text.to_owned(), Vec::new())));
+        assert!(change(text, &[to("web/variable/A", "two")], &host).unwrap_err().contains("Edit the file"));
+    }
+
+    #[test]
+    fn a_value_with_a_name_keeps_it() {
+        let (_dir, host) = server("named");
+        let text = "services:\n  db:\n    image: x\n    environment:\n      PW: &pw old   # shared\n      NONE: &none\n  web:\n    image: x\n    ports:\n      - &p 8080:80\n    environment:\n      DB_PW: *pw\n";
+        assert!(find(text, &host, "db/variable/NONE").fixed);
+        let new = changed(text, &host, &[to("db/variable/PW", "new"), to("web/port/80/tcp", "8081")]);
+        assert_eq!(new, text.replace("&pw old", "&pw \"new\"").replace("&p 8080:80", "&p \"8081:80\""));
+    }
+
+    #[test]
+    fn a_variable_passed_on_shows_what_the_app_gets() {
+        let (_dir, host) = server("passed");
+        let text = "services:\n  a:\n    image: x\n    environment: [TZ, PUID, odd-name]\n  b:\n    image: x\n    environment:\n      TZ:\n      PUID: \"\"\n";
+        let said = |key: &str| {
+            let setting = find(text, &host, key);
+            (setting.value, setting.note)
+        };
+        let filled = |value: &str| (value.to_owned(), "Filled in by Hearth".to_owned());
+        assert_eq!(said("a/variable/TZ"), filled("Africa/Cairo"));
+        assert_eq!(said("a/variable/PUID"), filled("1000"));
+        assert_eq!(said("a/variable/odd-name").0, "");
+        assert_eq!(said("b/variable/TZ"), filled("Africa/Cairo"));
+        assert_eq!(said("b/variable/PUID"), (String::new(), String::new()));
+        let new = changed(text, &host, &[to("a/variable/TZ", "UTC"), to("b/variable/TZ", "UTC")]);
+        assert_eq!(new, text.replace("[TZ,", "[\"TZ=UTC\",").replace("TZ:\n", "TZ: \"UTC\"\n"));
+    }
+
+    #[test]
+    fn what_it_can_reach_is_said_however_it_is_written() {
+        let (_dir, host) = server("written");
+        let said = |line: &str| {
+            let text = format!("services:\n  web:\n    image: x\n    {line}\n");
+            read(&text, &host).unwrap()[0].reach.join(" ")
+        };
+        for line in ["privileged: True", "privileged: ${P:-true}", "privileged: \"yes\""] {
+            assert!(said(line).contains("privileged"), "{line}");
+        }
+        assert!(said("network_mode: ${N:-host}").contains("own network"));
+        assert!(said("pid: ${N:-host}").contains("process"));
+        assert!(said("volumes: [\"/var/run/../run/docker.sock:/x\"]").contains("Docker"));
+        assert!(said("volumes: [\"/:/host:ro\"]").contains("every file"));
+        assert_eq!(said("privileged: false"), "");
+        assert_eq!(said("volumes: [\"./:/x\", \"cache:/y\"]"), "");
+    }
+
+    #[test]
+    fn a_folder_is_offered_a_place_of_its_own() {
+        let (dir, mut host) = server("places");
+        let root = |rest: &str| dir.0.join("DATA").join(rest).to_str().unwrap().to_owned();
+        let text = "services:\n  app:\n    image: x\n    volumes:\n      - /nowhere/app/data:/data\n      - /nowhere/app/data:/again\n      - {type: bind, source: files, target: /files}\n  db:\n    image: x\n    volumes:\n      - /nowhere/db/data:/var/lib/db\n";
+        assert_eq!(find(text, &host, "app/folder//data").instead, root("AppData/demo/data"));
+        assert_eq!(find(text, &host, "app/folder//again").instead, root("AppData/demo/data"));
+        // The database's files do not go in with the app's.
+        assert_eq!(find(text, &host, "db/folder//var/lib/db").instead, "");
+        let files = find(text, &host, "app/folder//files");
+        assert_eq!((files.value.as_str(), files.fixed, files.note.as_str()), ("./files", false, "Will be created"));
+        // What apps share stays where they share it.
+        let own = |path: &str, host: &Host| own_folder(Path::new(path), host).unwrap();
+        assert_eq!(own("/DATA/Media/Books", &host), root("Media/Books"));
+        host.data_root = dir.0.join("gone");
+        assert_eq!(own("/DATA/AppData/demo/redis/data", &host), "./redis/data");
+        assert_eq!(own("/DATA/Media/Books", &host), "./Media/Books");
+        assert_eq!(own("/DATA/AppData/demo", &host), "./demo");
+    }
+
+    #[test]
+    fn a_port_is_in_the_file_twice_only_when_both_would_start() {
+        let (_dir, host) = server("twice");
+        let twice = |ports: &str, other: &str| {
+            let text = format!("services:\n  a:\n    image: x\n    ports: [{ports}]\n  b:\n    image: x\n{other}");
+            let found = settings(&text, &host).iter().any(|s| s.problem.contains("twice"));
+            // The page and the install agree.
+            assert_eq!(preflight::check(&text, &host).is_err_and(|e| e.contains("twice")), found, "{text}");
+            found
+        };
+        assert!(twice("\"7000:1\", \"7000:2\"", ""));
+        assert!(twice("\"7000:1\"", "    ports: [\"7000:1\"]\n"));
+        assert!(twice("\"127.0.0.1:7000:1\", \"7000:2\"", ""));
+        assert!(twice("\"7000-7002:1-3\", \"7001:9\"", ""));
+        // Docker makes one of these.
+        assert!(!twice("\"7000:1\", \"7000:1/tcp\"", ""));
+        assert!(!twice("\"127.0.0.1:7000:1\", \"127.0.0.2:7000:2\"", ""));
+        assert!(!twice("\"7000:1\", \"7000:2/udp\"", ""));
+        assert!(!twice("\"7000:1\"", "    profiles: [gpu]\n    ports: [\"7000:1\"]\n"));
+    }
+
+    #[test]
+    fn a_range_is_written_the_way_docker_reads_it() {
+        let (_dir, host) = server("range");
+        let text = "services:\n  a:\n    image: x\n    ports:\n      - 7000-7002:80-82\n";
+        let new = changed(text, &host, &[to("a/port/80-82/tcp", " 7100 - 7102 ")]);
+        assert_eq!(new, text.replace("7000-7002:80-82", "\"7100-7102:80-82\""));
     }
 
     #[test]

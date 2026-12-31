@@ -72,9 +72,14 @@ pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
     let plan = check_binds(text, host)?;
     let doc = parse(text)?;
     let lookup = |name: &str| host.var(name);
-    for Port { port, proto, ip } in ports(&doc, &lookup)? {
-        if let Some(why) = port_in_use(port, &proto, ip.as_deref(), host) {
+    let ports = ports(&doc, &lookup)?;
+    for Port { of, profiled } in &ports {
+        if let Some(why) = port_in_use(of.port, &of.proto, of.ip.as_deref(), host) {
             return Err(format!("{why} Stop what uses it, or change the port."));
+        }
+        let both = |other: &Port| !other.profiled && other.of.clashes(of);
+        if !profiled && ports.iter().any(both) {
+            return Err(format!("{} Change one of them.", of.twice()));
         }
     }
     Ok(plan)
@@ -248,13 +253,51 @@ fn binds(
     Ok(found)
 }
 
-/// One host port the file needs free.
-#[derive(Debug, PartialEq)]
-struct Port {
-    port: u16,
-    proto: String,
+/// One host port, and what in the file it leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortUse {
+    pub port: u16,
+    pub proto: String,
     /// The address it is published on, when the file names one.
-    ip: Option<String>,
+    pub ip: Option<String>,
+    service: String,
+    container: String,
+}
+
+impl PortUse {
+    /// Whether the two cannot both be had. The same entry written twice is
+    /// one to compose.
+    pub fn clashes(&self, other: &PortUse) -> bool {
+        let every = |ip: &Option<String>| ip.as_deref().is_none_or(|ip| ip == "0.0.0.0" || ip == "::");
+        (self.port, &self.proto) == (other.port, &other.proto)
+            && (&self.service, &self.container) != (&other.service, &other.container)
+            && (every(&self.ip) || every(&other.ip) || self.ip == other.ip)
+    }
+
+    pub fn twice(&self) -> String {
+        format!("Port {}/{} is in this file twice.", self.port, self.proto)
+    }
+}
+
+/// The host ports `ports`, for the port or range `inside` the container.
+pub fn uses(service: &str, ports: Vec<u16>, inside: &str, proto: &str, ip: Option<&str>) -> Vec<PortUse> {
+    let within = range(inside).unwrap_or_default();
+    let one = |(i, port)| PortUse {
+        port,
+        proto: proto.to_owned(),
+        ip: ip.map(str::to_owned),
+        service: service.to_owned(),
+        container: within.get(i).map_or(inside.to_owned(), u16::to_string),
+    };
+    ports.into_iter().enumerate().map(one).collect()
+}
+
+/// One host port the file needs free.
+struct Port {
+    of: PortUse,
+    /// Its service only starts when asked for by name, so it does not stand
+    /// in the way of another.
+    profiled: bool,
 }
 
 /// Every host port the file needs free. A host range for a single
@@ -262,7 +305,11 @@ struct Port {
 /// checked; a range mapped onto a range of the same size needs each one.
 fn ports(doc: &Value, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Port>, String> {
     let mut found = Vec::new();
-    for service in services(doc) {
+    let all = doc.get("services").and_then(Value::as_mapping);
+    for (name, service) in all.into_iter().flatten() {
+        let name = name.as_str().unwrap_or_default();
+        let profiles = service.get("profiles").and_then(Value::as_sequence);
+        let profiled = profiles.is_some_and(|names| !names.is_empty());
         let Some(list) = service.get("ports").and_then(Value::as_sequence) else {
             continue;
         };
@@ -300,13 +347,8 @@ fn ports(doc: &Value, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Por
                 continue;
             }
             let ip = spec.ip.filter(|ip| !ip.is_empty());
-            for port in hosts {
-                found.push(Port {
-                    port,
-                    proto: spec.proto.clone(),
-                    ip: ip.clone(),
-                });
-            }
+            let uses = uses(name, hosts, &spec.container, &spec.proto, ip.as_deref());
+            found.extend(uses.into_iter().map(|of| Port { of, profiled }));
         }
     }
     Ok(found)
@@ -661,7 +703,7 @@ mod tests {
         let found: Vec<u16> = ports(&doc, &|_| None)
             .unwrap()
             .iter()
-            .map(|p| p.port)
+            .map(|p| p.of.port)
             .collect();
         assert_eq!(found, vec![9000, 9001]);
     }
