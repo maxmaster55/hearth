@@ -29,5 +29,6 @@ features = [
     "HtmlCanvasElement", "HtmlDialogElement", "HtmlElement", "HtmlFormElement", "HtmlIFrameElement", "HtmlInputElement", "HtmlSelectElement",
     "HtmlTextAreaElement", "KeyboardEvent", "Location",
     "MediaQueryList", "MessageEvent", "MouseEvent", "Navigator", "Node", "NodeList", "PointerEvent",
-    "Request", "RequestInit", "ResizeObserver", "Response", "Storage", "Text", "WebSocket", "Window",
+    "Request", "RequestInit", "ResizeObserver", "Response", "ScrollBehavior", "ScrollIntoViewOptions",
+    "ScrollLogicalPosition", "ScrollToOptions", "Storage", "Text", "WebSocket", "Window",
 ]

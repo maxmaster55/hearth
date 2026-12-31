@@ -512,6 +512,7 @@ fn apps_on(shared: &Shared, members: &[String]) -> Vec<String> {
                 vars: shared.compose_vars(&stack.id),
                 kiri: false,
                 taken: Vec::new(),
+                own: Vec::new(),
             };
             let sources = std::fs::read_to_string(&stack.file)
                 .map_err(|e| e.to_string())

@@ -9,8 +9,10 @@ mod files;
 mod gate;
 mod home;
 mod jobs;
+mod offer;
 mod palette;
 mod parts;
+mod prose;
 mod settings;
 mod storage;
 mod store;
@@ -41,8 +43,8 @@ const NET_SAMPLES: usize = 30;
 const DISK_TIGHT: f64 = 0.85;
 const SHOWN_EVENTS: usize = 30;
 const RECENT_EVENTS: usize = 4;
-const PAGES: [&str; 10] = [
-    "home", "agent", "apps", "app", "store", "storage", "activity", "files", "terminal", "settings",
+const PAGES: [&str; 11] = [
+    "home", "agent", "apps", "app", "store", "offer", "storage", "activity", "files", "terminal", "settings",
 ];
 /// CPU use above which the mascot looks busy.
 const BUSY_CPU: f32 = 70.0;
@@ -169,6 +171,7 @@ pub(crate) struct Ui {
     pub(crate) hist: home::History,
     pub(crate) app_page: app::Page,
     pub(crate) store: store::State,
+    pub(crate) offer: offer::Page,
     pub(crate) files: files::State,
     pub(crate) storage: storage::State,
     filter: String,
@@ -281,6 +284,7 @@ impl Ui {
             hist: home::History::default(),
             app_page: app::Page::default(),
             store: store::State::default(),
+            offer: offer::Page::default(),
             files: files::State::default(),
             storage: storage::State::default(),
             filter: "All".into(),
@@ -403,6 +407,7 @@ impl Ui {
                 }
                 self.sync_tiles();
                 self.compose_for = None;
+                self.offer_refused();
                 // The backup-copy place may have been refused: show the real one.
                 self.on_copies(self.copies.clone());
                 self.say(&text, None);
@@ -419,6 +424,9 @@ impl Ui {
             } => self.on_job(Job { id, title, state, lines: Vec::new(), quiet }, line),
             ServerMsg::History { range, points } => self.on_history(range, points),
             ServerMsg::Store { apps, sources } => self.on_store(apps, sources),
+            ServerMsg::Offer(offer) => self.on_offer(*offer),
+            ServerMsg::NoOffer { id, text } => self.on_no_offer(&id, &text),
+            ServerMsg::Setup(setup) => self.on_setup(setup),
             ServerMsg::Compose { id, text, path } => self.on_compose(id, text, path),
             ServerMsg::Settings { notify_url } => self.on_settings(notify_url),
             ServerMsg::Accounts { names, samba } => self.on_accounts(names, samba),
@@ -637,7 +645,12 @@ impl Ui {
     /// an optional argument, as in `app/jellyfin`; it keeps Back, Forward
     /// and reload working.
     fn show_page(&mut self, route: &str) {
-        let (name, arg) = route.split_once('/').unwrap_or((route, ""));
+        let (name, arg) = match route.split_once('/').unwrap_or((route, "")) {
+            // An app's page in the store has an address under the store's.
+            ("store", id) if !id.is_empty() => ("offer", id),
+            ("offer", _) => ("store", ""),
+            page => page,
+        };
         let allowed = match name {
             "files" => self.caps.files || !self.online,
             "terminal" => self.caps.terminal || !self.online,
@@ -651,6 +664,16 @@ impl Ui {
         }
         self.leave_page();
         let page_changed = name != self.page;
+        // Back from an app, the store is as it was left, also when the way
+        // led on to that app's own page.
+        let from_app = self.page == "offer";
+        let back = match name {
+            "store" => self.store.scroll.take().filter(|_| from_app),
+            _ => None,
+        };
+        if self.page == "store" && name == "offer" {
+            self.store.scroll = dom::window().scroll_y().ok();
+        }
         self.page = name.to_owned();
         self.arg = arg.to_owned();
         if let Ok(pages) = dom::doc().query_selector_all(".page") {
@@ -661,8 +684,12 @@ impl Ui {
                 }
             }
         }
-        // An app's page belongs under Apps in the rail.
-        let section = if name == "app" { "apps" } else { name };
+        // An app's page belongs under Apps in the rail, or under Store.
+        let section = match name {
+            "app" => "apps",
+            "offer" => "store",
+            name => name,
+        };
         if let Ok(links) = dom::doc().query_selector_all("a.nav") {
             for i in 0..links.length() {
                 if let Some(link) = links.item(i) {
@@ -680,11 +707,20 @@ impl Ui {
         self.show_away();
         self.enter_page();
         if page_changed {
-            dom::window().scroll_to_with_x_and_y(0.0, 0.0);
+            if back.is_some() || name == "offer" {
+                let place = web_sys::ScrollToOptions::new();
+                place.set_top(back.unwrap_or(0.0));
+                place.set_behavior(web_sys::ScrollBehavior::Instant);
+                dom::window().scroll_to_with_scroll_to_options(&place);
+            } else {
+                // Not at once: on Back, the browser goes to where the page
+                // was, and this must not undo that.
+                dom::window().scroll_to_with_x_and_y(0.0, 0.0);
+            }
             // Before the first data there is nothing to bring in yet; the
             // entrance does it when the data arrives. Navigation is frequent,
             // so the stagger is tighter than on first load.
-            if self.entered {
+            if self.entered && back.is_none() {
                 self.rise_page(0.025);
             }
         }
@@ -697,6 +733,7 @@ impl Ui {
             "agent" => self.open_agent(),
             "app" => self.open_app(),
             "store" => self.open_store(),
+            "offer" => self.open_offer(),
             "files" => self.open_files(),
             "terminal" => self.open_terminal(),
             "settings" => self.open_settings(),
@@ -708,6 +745,7 @@ impl Ui {
     fn leave_page(&mut self) {
         match self.page.as_str() {
             "app" => self.close_app(),
+            "offer" => self.close_offer(),
             "terminal" => self.close_terminal(),
             _ => {}
         }
@@ -715,8 +753,10 @@ impl Ui {
 
     /// A job ended: pages that list what is installed may be out of date.
     pub(crate) fn after_job(&mut self) {
-        if self.page == "store" {
-            self.open_store();
+        match self.page.as_str() {
+            "store" => self.open_store(),
+            "offer" => self.open_offer(),
+            _ => {}
         }
     }
 
@@ -1197,6 +1237,7 @@ fn wire_page() {
     agent::wire();
     app::wire();
     store::wire();
+    offer::wire();
     files::wire();
     term::wire();
     settings::wire();

@@ -4,7 +4,9 @@
 //! store lists all of them as one.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use hearth_proto::StoreApp;
 
@@ -172,6 +174,45 @@ fn with_meta(compose: &str, meta: &Path) -> String {
     serde_yaml_ng::to_string(&doc).unwrap_or_else(|_| compose.to_owned())
 }
 
+/// The compose `name` and the details of an app's file, beside a hash of
+/// what they were read from.
+type Known = (u64, Option<String>, Meta);
+/// Every page of the store needs every file, and parsing them is nearly all
+/// of that work, so each is parsed again only once it has changed.
+static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Known>>> = LazyLock::new(Mutex::default);
+/// More files than all stores have together; past it, start afresh.
+const KNOWN_MAX: usize = 20_000;
+
+/// What `text`, the compose file at `file`, and a v2 store's `meta.json`
+/// beside it say.
+fn parsed(file: &Path, text: &str, meta: Option<&Path>) -> (Option<String>, Meta) {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    meta.map(|meta| std::fs::read(meta).unwrap_or_default()).hash(&mut hasher);
+    let hash = hasher.finish();
+    if let Some((of, name, meta)) = KNOWN.lock().unwrap().get(file) {
+        if *of == hash {
+            return (name.clone(), meta.clone());
+        }
+    }
+    let name = apps::project_name(text);
+    let meta = match meta {
+        Some(meta) => Meta::parse(&with_meta(text, meta)),
+        None => Meta::parse(text),
+    };
+    let mut known = KNOWN.lock().unwrap();
+    if known.len() >= KNOWN_MAX {
+        known.clear();
+    }
+    known.insert(file.to_owned(), (hash, name.clone(), meta.clone()));
+    (name, meta)
+}
+
+/// Forgets the files of stores that were replaced by a newer copy or removed.
+pub fn forget_gone() {
+    KNOWN.lock().unwrap().retain(|file, _| file.exists());
+}
+
 fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
     let v2 = is_v2(&catalog.root);
     let apps_dir = catalog.root.join(if v2 { "apps" } else { "Apps" });
@@ -198,7 +239,9 @@ fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
         // The compose project name is the install id. The folder is only
         // the fallback, which is what a file with no legal `name` still needs.
         let folder_id = entry_id(&folder);
-        let Some(id) = apps::project_name(&text).or(folder_id.clone()) else {
+        let about = path.join("meta.json");
+        let (name, mut meta) = parsed(&file, &text, v2.then_some(&about));
+        let Some(id) = name.or(folder_id.clone()) else {
             continue;
         };
         if !seen.insert(id.clone()) {
@@ -210,11 +253,6 @@ fn catalog_entries(catalog: &Catalog) -> Vec<Entry> {
                 .is_some_and(|folder| picks.contains(folder));
         // Only a v1 folder name was ever an install id in an older Hearth.
         let legacy_id = folder_id.filter(|folder| !v2 && folder != &id);
-        let mut meta = if v2 {
-            Meta::parse(&with_meta(&text, &path.join("meta.json")))
-        } else {
-            Meta::parse(&text)
-        };
         if let Some(category) = &meta.category {
             if let Some(known) = categories.iter().find(|c| c.eq_ignore_ascii_case(category)) {
                 meta.category = Some(known.clone());
@@ -293,7 +331,7 @@ fn published_id(entry: &Entry, stack: Option<&apps::Stack>, exact: &HashSet<Stri
 }
 
 fn to_store_app(
-    entry: Entry,
+    entry: &Entry,
     id: String,
     installed_here: bool,
     engines: engine::State,
@@ -304,7 +342,7 @@ fn to_store_app(
         sources,
         recommended,
         ..
-    } = entry;
+    } = entry.clone();
     // Which engine would run it. An app already installed stays where it is.
     let (engine_note, refused) = match engines.place(&text) {
         Ok(placement) => (placement.note.unwrap_or_default(), None),
@@ -383,11 +421,12 @@ pub fn entry(catalogs: &[Catalog], id: &str) -> Option<Entry> {
     Some(all.swap_remove(index))
 }
 
-pub fn list(
+/// Every catalog app as the store lists it, beside the entry it is made from.
+fn rows(
     catalogs: &[Catalog],
     installed: &[apps::Stack],
     engines: engine::State,
-) -> Vec<StoreApp> {
+) -> Vec<(StoreApp, Entry)> {
     let all = entries(catalogs);
     let exact: HashSet<String> = all.iter().map(|entry| entry.id.clone()).collect();
     let rows: Vec<(String, bool)> = all
@@ -399,13 +438,34 @@ pub fn list(
             (id, installed_here)
         })
         .collect();
-    let mut list: Vec<StoreApp> = all
-        .into_iter()
+    all.into_iter()
         .zip(rows)
-        .map(|(entry, (id, installed_here))| to_store_app(entry, id, installed_here, engines))
-        .collect();
+        .map(|(entry, (id, installed_here))| {
+            (to_store_app(&entry, id, installed_here, engines), entry)
+        })
+        .collect()
+}
+
+pub fn list(
+    catalogs: &[Catalog],
+    installed: &[apps::Stack],
+    engines: engine::State,
+) -> Vec<StoreApp> {
+    let rows = rows(catalogs, installed, engines);
+    let mut list: Vec<StoreApp> = rows.into_iter().map(|(app, _)| app).collect();
     list.sort_by_key(|a| a.name.to_lowercase());
     list
+}
+
+/// The one app the store lists as `id`, and its entry.
+pub fn offer(
+    catalogs: &[Catalog],
+    installed: &[apps::Stack],
+    engines: engine::State,
+    id: &str,
+) -> Option<(StoreApp, Entry)> {
+    let rows = rows(catalogs, installed, engines);
+    rows.into_iter().find(|(app, _)| app.id == id)
 }
 
 /// What the stores call their apps, by [`apps::squashed`] id.

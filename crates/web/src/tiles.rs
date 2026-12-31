@@ -281,6 +281,16 @@ pub(crate) fn slide(knob: HtmlElement) -> impl FnMut(f64) {
     }
 }
 
+/// Draws the large avatar at the top of an app's page.
+pub(crate) fn draw_big(slot: &HtmlElement, id: &str, name: &str, icon: Option<&str>) {
+    let outline = Morph::new(&shapes::cookie(), &shapes::cookie()).points(0.0);
+    slot.set_class_name(&format!("avatar big t{}", tone(id)));
+    slot.set_inner_html(&format!(
+        r#"<svg viewBox="-0.08 -0.08 1.16 1.16"><polygon points="{outline}"></polygon></svg><b>{}</b>"#,
+        mark(name, icon)
+    ));
+}
+
 /// Which of the four tones an app wears. It comes from the id, so the app
 /// has the same one on every page.
 pub(crate) fn tone(id: &str) -> u32 {

@@ -100,7 +100,7 @@ snake_case.
 On connect the server sends `hello`, then `snapshot` every couple of seconds:
 
 ```json
-{"type":"hello","version":13,"demo":false,"events":[...],
+{"type":"hello","version":14,"demo":false,"events":[...],
  "caps":{"terminal":false,"files":true,"power":false,"mount":true},
  "app_domain":"","notify_url":"","jobs":[...]}
 ```
@@ -138,6 +138,9 @@ was `critical`.
 | `job`             | `id, title, state` (`running`/`done`/`failed`), `line, quiet` |
 | `history`         | `range` (`hour`/`day`/`week`), `points[]`       |
 | `store`           | `apps[], sources[]`                             |
+| `offer`           | `app, version, developer, links[], screenshots[], architectures[], setup` |
+| `no_offer`        | `id, text`: that app is in no store             |
+| `setup`           | `id, seq, text, path, services[], problem`      |
 | `compose`         | `id, text, path`                                |
 | `settings`        | `notify_url`                                    |
 | `storage`         | disks, mounts, shares, pool                     |
@@ -147,6 +150,13 @@ was `critical`.
 | `cloud_authorize` | `url` to open for an OAuth login                |
 | `backups`         | `id, every, files[]`                            |
 | `backup_copies`   | `to, folder, places[], problem, lost[]`         |
+
+An `offer` is everything about one store app, and its `setup` what can be set
+in its compose file: each of the `services` has `name, image`, `reach[]` (what
+it can get at beyond its own folders and ports, one sentence each) and
+`settings[]`: `key, kind` (`port`, `folder` or `variable`), `name, about,
+value, fixed, web, note`, and, when the app cannot be installed with that
+value, `problem` and maybe a value to use `instead`.
 
 A `quiet` job is one Hearth started by itself, such as a scheduled backup. A
 client shows it only while it runs: how it went is an alert, or on the page
@@ -160,9 +170,12 @@ Apps: `set_app {id, running}`, `restart {id}`, `pin {id, pinned}`,
 `clone_app {id, name}`.
 
 Store/compose: `store`, `add_source {location}`, `remove_source {id}`,
-`refresh_sources`, `get_compose {id, store}`, `install {id, compose}`,
-`save_compose {id, text}`, `preview_custom {name, text}`,
-`install_custom {name, text}`.
+`refresh_sources`, `offer {id}`, `setup {id, seq, text, changes}` (what the
+changes make of the compose file `text`; changes nothing on the server, and
+`seq` comes back in the answer), `get_compose {id, store}`,
+`install {id, compose, changes?}`, `save_compose {id, text}`,
+`preview_custom {name, text}`, `install_custom {name, text}`. A change is `{key, value}`, where `key` names a
+setting. Only its value is rewritten: comments and the rest of the file stay.
 
 Backups: `backup {id}`, `backups {id}`, `set_backup_schedule {id, every}`,
 `restore {id, file, copy?}` (`copy` is the server folder of a backup that is

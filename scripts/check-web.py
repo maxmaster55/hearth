@@ -340,13 +340,34 @@ PROBE = r"""
     search("uptime");
     await wait(100);
     await rep("the store narrows as you type", $$("#store-grid .tile").length === 1 && $("#store-empty").getClientRects().length === 0 && /Showing 1 of/.test($("#store-count").textContent), $("#store-count").textContent);
-    $('[data-install="uptimekuma"]').click();
-    await until(() => $("#sheet").open);
-    await rep("installing first shows the compose file", $("#sheet").open && /louislam\/uptime-kuma/.test($("#sheet-compose").value) && $("#sheet-title").textContent === "Install Uptime Kuma", $("#sheet-title").textContent);
-    const [ok, cancel] = ["#sheet-ok", "#sheet-cancel"].map((s) => $(s).getBoundingClientRect());
-    await rep("the accept button is as large as Cancel", Math.abs(ok.width - cancel.width) < 1 && Math.abs(ok.height - cancel.height) < 1 && ok.height >= 40, `${ok.width}x${ok.height} and ${cancel.width}x${cancel.height}`);
+    // The card is one large link: what is under the pointer near its corner.
+    const kuma = $("#store-grid .tile").getBoundingClientRect();
+    document.elementFromPoint(kuma.right - 12, kuma.bottom - 12).click();
+    await until(() => !$("#offer-setup").hidden && $("#offer-name").textContent === "Uptime Kuma");
+    await rep("a click on a card opens the app's page before it is installed", location.hash === "#store/uptimekuma" && !$("#offer-setup").hidden && $("#offer-about").textContent.length > 40 && /louislam\/uptime-kuma/.test($("#offer-facts").textContent), `${location.hash} ${$("#offer-facts").textContent}`);
+    await rep("it is under Store in the rail", $('a.nav[href="#store"]').classList.contains("on"));
+    const field = (name) => $$(".setting").find((s) => $("label", s).textContent.includes(name));
+    const type = (input, text) => { input.value = text; input.dispatchEvent(new Event("input", { bubbles: true })); };
+    const [webPort, folder] = [field("web page"), field("/app/data")];
+    await rep("its port and folder are fields", $("input", webPort).value === "3001" && $("input", folder).value === "./data" && /Will be created/.test(folder.textContent), $("#offer-fields").textContent);
+    type($("input", webPort), "8096");
+    await until(() => webPort.classList.contains("wrong"));
+    await rep("a port that is taken is said while typing", /in use by Jellyfin/.test(webPort.textContent) && !$("#offer-wrong").hidden, webPort.textContent);
+    $('[data-offer="instead"]', webPort).click();
+    await until(() => !webPort.classList.contains("wrong"));
+    await rep("and the free one offered is one press away", $("input", webPort).value === "8097" && $("#offer-wrong").hidden && field("web page") === webPort, $("input", webPort).value);
+    $('[data-offer="file"]').click();
+    await until(() => /8097/.test($("#offer-text").value));
+    await rep("the compose file has the change", /"8097:3001"/.test($("#offer-text").value) && visible($("#offer-text")) && !visible($("#offer-fields")), $("#offer-text").value.slice(0, 200));
+    type($("#offer-text"), $("#offer-text").value.replace("8097:", "8098:"));
+    $('[data-offer="fields"]').click();
+    await until(() => $("#setting-0").value === "8098");
+    await rep("and a change in the file shows in the fields", $("#setting-0").value === "8098", $("#setting-0").value);
+    $('[data-offer="reset"]').click();
+    await until(() => $("#setting-0").value === "3001");
+    await rep("Reset goes back to the store's file", $("#setting-0").value === "3001" && !visible($('[data-offer="reset"]')), $("#setting-0").value);
     if (MODE === "probe") {
-      $("#sheet-ok").click();
+      $('.app-hero [data-offer="install"]').click();
       await until(() => /Installing Uptime Kuma/.test($("#jobs").textContent));
       await rep("the install shows as a running job", /Installing Uptime Kuma/.test($("#jobs").textContent) && /Running/.test($("#jobs").textContent));
       $("[data-job-hide]").click();
@@ -362,6 +383,9 @@ PROBE = r"""
       $("[data-job-toggle]").click();
       await until(() => /Done/.test($("#jobs").textContent), 15000);
       await rep("the job's own output is one click away", /compose .*up --detach/.test($("#jobs pre").textContent) && /Started/.test($("#jobs pre").textContent), $("#jobs pre").textContent.slice(0, 60));
+      await until(() => !$("#offer-app").hidden);
+      await rep("the store's page of an installed app leads to the app", !$("#offer-app").hidden && $("#offer-app").getAttribute("href") === "#app/uptimekuma" && $("#offer-setup").hidden);
+      $('.page[data-page="offer"] .back').click();
       await until(() => /Installed/.test($("#store-grid").textContent));
       await rep("the store marks it installed", /Installed/.test($("#store-grid").textContent));
       await until(() => tileOf("Uptime Kuma"));
@@ -383,8 +407,6 @@ PROBE = r"""
       $("#sheet-ok").click();
       await until(() => location.hash === "#apps", 15000);
       await rep("after removal the page returns to Apps and the tile is gone", location.hash === "#apps" && !tileOf("Uptime Kuma"), `${location.hash} tile:${!!tileOf("Uptime Kuma")} sub:${$("#app-sub").textContent} toast:${toast()} sheet:${$("#sheet").open} jobs:${$("#jobs").textContent.slice(0, 160)} events:${$("#events").textContent.slice(0, 120)}`);
-    } else {
-      $("#sheet").close("cancel");
     }
 
     // ---- Custom install: a pasted run line is shown as compose first ---------------
@@ -396,6 +418,8 @@ PROBE = r"""
     $("#sheet-ok").click();
     await until(() => $("#sheet").open && $("#sheet-title").textContent === "Install whoami");
     await rep("a pasted run line is previewed as a compose file", /image: traefik\/whoami/.test($("#sheet-compose").value) && /8000:80/.test($("#sheet-compose").value), $("#sheet-title").textContent);
+    const [ok, cancel] = ["#sheet-ok", "#sheet-cancel"].map((s) => $(s).getBoundingClientRect());
+    await rep("the accept button is as large as Cancel", Math.abs(ok.width - cancel.width) < 1 && Math.abs(ok.height - cancel.height) < 1 && ok.height >= 40, `${ok.width}x${ok.height} and ${cancel.width}x${cancel.height}`);
     $("#sheet").close("cancel");
 
     // ---- Files -------------------------------------------------------------------

@@ -17,6 +17,15 @@ const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
 /// The pool CasaOS store files bind into.
 const CASAOS_ROOT: &str = "/DATA";
 
+/// A host port some container publishes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    pub port: u16,
+    pub proto: String,
+    /// The app it belongs to, by name.
+    pub by: String,
+}
+
 /// What one install is checked against.
 #[derive(Clone)]
 pub struct Host {
@@ -28,8 +37,27 @@ pub struct Host {
     pub vars: Vec<(&'static str, String)>,
     /// The app is placed on Kiri.
     pub kiri: bool,
-    /// Ports other containers already publish, with their protocol.
-    pub taken: Vec<(u16, String)>,
+    /// Ports other apps already publish.
+    pub taken: Vec<Taken>,
+    /// Ports this app's own containers publish now. They are let go when
+    /// the app is made again, so they are not in its way.
+    pub own: Vec<(u16, String)>,
+}
+
+impl Host {
+    /// A variable's value as compose will see it.
+    pub fn var(&self, name: &str) -> Option<String> {
+        self.vars
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(name).ok())
+    }
+
+    /// `text` with its variables filled in.
+    pub fn expand(&self, text: &str) -> Result<String, String> {
+        interpolate(text, &|name| self.var(name))
+    }
 }
 
 /// What the install will do before `compose up`.
@@ -43,68 +71,103 @@ pub struct Plan {
 pub fn check(text: &str, host: &Host) -> Result<Plan, String> {
     let plan = check_binds(text, host)?;
     let doc = parse(text)?;
-    let lookup = |name: &str| lookup(&host.vars, name);
-    for Port { port, proto, ip } in ports(&doc, &lookup)? {
-        let listed = host
-            .taken
-            .iter()
-            .any(|(p, other)| *p == port && other.eq_ignore_ascii_case(&proto));
-        if listed || bound(port, &proto, ip.as_deref()) {
-            return Err(format!(
-                "Port {port}/{proto} is already in use on this server. Stop what uses it, \
-                 or change the port in the file."
-            ));
+    let lookup = |name: &str| host.var(name);
+    let ports = ports(&doc, &lookup)?;
+    for Port { of, profiled } in &ports {
+        if let Some(why) = port_in_use(of.port, &of.proto, of.ip.as_deref(), host) {
+            return Err(format!("{why} Stop what uses it, or change the port."));
+        }
+        let both = |other: &Port| !other.profiled && other.of.clashes(of);
+        if !profiled && ports.iter().any(both) {
+            return Err(format!("{} Change one of them.", of.twice()));
         }
     }
     Ok(plan)
+}
+
+/// Says so when a host port is not free for this app.
+pub fn port_in_use(port: u16, proto: &str, ip: Option<&str>, host: &Host) -> Option<String> {
+    let same = |p: u16, other: &str| p == port && other.eq_ignore_ascii_case(proto);
+    if let Some(taken) = host.taken.iter().find(|t| same(t.port, &t.proto)) {
+        return Some(format!("Port {port}/{proto} is already in use by {}.", taken.by));
+    }
+    if host.own.iter().any(|(p, other)| same(*p, other)) || !bound(port, proto, ip) {
+        return None;
+    }
+    Some(format!("Port {port}/{proto} is already in use on this server."))
 }
 
 /// The bind half of `check`: for a file whose containers may already be
 /// running, so their own ports are not in the way.
 pub fn check_binds(text: &str, host: &Host) -> Result<Plan, String> {
     let doc = parse(text)?;
-    let lookup = |name: &str| lookup(&host.vars, name);
+    let lookup = |name: &str| host.var(name);
     let mut plan = Plan::default();
-    for Bind { source, create } in binds(&doc, &lookup, &host.stack)? {
-        if host.kiri && DOCKER_SOCKETS.iter().any(|s| source == Path::new(s)) {
-            return Err(format!(
-                "This app binds {}, the engine's root API. On a Kiri host that path is \
-                 missing, a link to /run/kiri/docker.sock, or Docker Engine's own socket, \
-                 so the app would not get what it expects. Edit the file, or send the app \
-                 to Docker Engine.",
-                source.display()
-            ));
-        }
-        if source.symlink_metadata().is_ok() {
-            continue;
-        }
-        if create
-            && (inside(&source, &host.stack)
-                || (host.data_root.is_dir() && inside(&source, &host.data_root)))
+    for bind in binds(&doc, &lookup, &host.stack)? {
+        if check_bind(&bind.source, bind.create, host)? == Found::Missing
+            && !plan.create.contains(&bind.source)
         {
-            if !plan.create.contains(&source) {
-                plan.create.push(source);
-            }
-        } else if source.starts_with(CASAOS_ROOT) && !Path::new(CASAOS_ROOT).is_dir() {
-            return Err(format!(
-                "This app keeps its data in {}, but {CASAOS_ROOT} does not exist on this \
-                 server. Create it (or mount your storage there), or edit the file.",
-                source.display()
-            ));
-        } else {
-            return Err(format!(
-                "This app binds {}, which does not exist. Create it, or edit the file.",
-                source.display()
-            ));
+            plan.create.push(bind.source);
         }
     }
     Ok(plan)
 }
 
+/// What there is at a bind source that an install can go ahead with.
+#[derive(Debug, PartialEq)]
+pub enum Found {
+    There,
+    /// Nothing yet, in a place where Hearth creates it.
+    Missing,
+}
+
+/// Checks one bind source. `create` is false for one the file says must be
+/// there already.
+pub fn check_bind(source: &Path, create: bool, host: &Host) -> Result<Found, String> {
+    if host.kiri && is_docker_socket(source) {
+        return Err(format!(
+            "This app binds {}, the engine's root API. On a Kiri host that path is \
+             missing, a link to /run/kiri/docker.sock, or Docker Engine's own socket, \
+             so the app would not get what it expects. Edit the file, or send the app \
+             to Docker Engine.",
+            source.display()
+        ));
+    }
+    if source.symlink_metadata().is_ok() {
+        return Ok(Found::There);
+    }
+    if create
+        && (inside(source, &host.stack)
+            || (host.data_root.is_dir() && inside(source, &host.data_root)))
+    {
+        return Ok(Found::Missing);
+    }
+    if source.starts_with(CASAOS_ROOT) && !Path::new(CASAOS_ROOT).is_dir() {
+        return Err(format!(
+            "This app keeps its data in {}, but {CASAOS_ROOT} does not exist on this \
+             server. Create it (or mount your storage there), or choose another folder.",
+            source.display()
+        ));
+    }
+    Err(format!(
+        "This app binds {}, which does not exist. Create it, or choose another folder.",
+        source.display()
+    ))
+}
+
+pub fn is_docker_socket(source: &Path) -> bool {
+    DOCKER_SOCKETS.iter().any(|s| source == Path::new(s))
+}
+
+/// A bind source as it is written, made absolute.
+pub fn bind_source(source: &str, host: &Host) -> PathBuf {
+    absolute(source, &host.stack, &|name| host.var(name))
+}
+
 /// Every bind source in the file, absolute, as `check` sees them.
 pub fn bind_sources(text: &str, host: &Host) -> Result<Vec<PathBuf>, String> {
     let doc = parse(text)?;
-    let lookup = |name: &str| lookup(&host.vars, name);
+    let lookup = |name: &str| host.var(name);
     Ok(binds(&doc, &lookup, &host.stack)?
         .into_iter()
         .map(|bind| bind.source)
@@ -117,7 +180,7 @@ pub fn bind_sources(text: &str, host: &Host) -> Result<Vec<PathBuf>, String> {
 /// removing an app with its data.
 pub fn app_data(text: &str, id: &str, host: &Host) -> Option<PathBuf> {
     let doc = parse(text).ok()?;
-    let lookup = |name: &str| lookup(&host.vars, name);
+    let lookup = |name: &str| host.var(name);
     let folder = host.data_root.join("AppData").join(id);
     let used = binds(&doc, &lookup, &host.stack)
         .ok()?
@@ -133,13 +196,6 @@ fn parse(text: &str) -> Result<Value, String> {
     doc.apply_merge()
         .map_err(|e| format!("This file's `<<:` merge keys are not valid: {e}"))?;
     Ok(doc)
-}
-
-fn lookup(vars: &[(&str, String)], name: &str) -> Option<String> {
-    vars.iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.clone())
-        .or_else(|| std::env::var(name).ok())
 }
 
 /// One bind mount's host side.
@@ -197,13 +253,51 @@ fn binds(
     Ok(found)
 }
 
-/// One host port the file needs free.
-#[derive(Debug, PartialEq)]
-struct Port {
-    port: u16,
-    proto: String,
+/// One host port, and what in the file it leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortUse {
+    pub port: u16,
+    pub proto: String,
     /// The address it is published on, when the file names one.
-    ip: Option<String>,
+    pub ip: Option<String>,
+    service: String,
+    container: String,
+}
+
+impl PortUse {
+    /// Whether the two cannot both be had. The same entry written twice is
+    /// one to compose.
+    pub fn clashes(&self, other: &PortUse) -> bool {
+        let every = |ip: &Option<String>| ip.as_deref().is_none_or(|ip| ip == "0.0.0.0" || ip == "::");
+        (self.port, &self.proto) == (other.port, &other.proto)
+            && (&self.service, &self.container) != (&other.service, &other.container)
+            && (every(&self.ip) || every(&other.ip) || self.ip == other.ip)
+    }
+
+    pub fn twice(&self) -> String {
+        format!("Port {}/{} is in this file twice.", self.port, self.proto)
+    }
+}
+
+/// The host ports `ports`, for the port or range `inside` the container.
+pub fn uses(service: &str, ports: Vec<u16>, inside: &str, proto: &str, ip: Option<&str>) -> Vec<PortUse> {
+    let within = range(inside).unwrap_or_default();
+    let one = |(i, port)| PortUse {
+        port,
+        proto: proto.to_owned(),
+        ip: ip.map(str::to_owned),
+        service: service.to_owned(),
+        container: within.get(i).map_or(inside.to_owned(), u16::to_string),
+    };
+    ports.into_iter().enumerate().map(one).collect()
+}
+
+/// One host port the file needs free.
+struct Port {
+    of: PortUse,
+    /// Its service only starts when asked for by name, so it does not stand
+    /// in the way of another.
+    profiled: bool,
 }
 
 /// Every host port the file needs free. A host range for a single
@@ -211,7 +305,11 @@ struct Port {
 /// checked; a range mapped onto a range of the same size needs each one.
 fn ports(doc: &Value, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Port>, String> {
     let mut found = Vec::new();
-    for service in services(doc) {
+    let all = doc.get("services").and_then(Value::as_mapping);
+    for (name, service) in all.into_iter().flatten() {
+        let name = name.as_str().unwrap_or_default();
+        let profiles = service.get("profiles").and_then(Value::as_sequence);
+        let profiled = profiles.is_some_and(|names| !names.is_empty());
         let Some(list) = service.get("ports").and_then(Value::as_sequence) else {
             continue;
         };
@@ -249,13 +347,8 @@ fn ports(doc: &Value, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Por
                 continue;
             }
             let ip = spec.ip.filter(|ip| !ip.is_empty());
-            for port in hosts {
-                found.push(Port {
-                    port,
-                    proto: spec.proto.clone(),
-                    ip: ip.clone(),
-                });
-            }
+            let uses = uses(name, hosts, &spec.container, &spec.proto, ip.as_deref());
+            found.extend(uses.into_iter().map(|of| Port { of, profiled }));
         }
     }
     Ok(found)
@@ -303,7 +396,7 @@ fn short_port(text: &str) -> PortSpec {
 }
 
 /// `8080` or `8080-8090`.
-fn range(text: &str) -> Result<Vec<u16>, String> {
+pub fn range(text: &str) -> Result<Vec<u16>, String> {
     let bad = || format!("The published port {text:?} is not a port number.");
     let number = |s: &str| s.trim().parse::<u16>().map_err(|_| bad());
     match text.split_once('-') {
@@ -332,7 +425,7 @@ fn bound(port: u16, proto: &str, ip: Option<&str>) -> bool {
     matches!(result, Err(e) if e.kind() == AddrInUse)
 }
 
-fn looks_like_path(source: &str) -> bool {
+pub fn looks_like_path(source: &str) -> bool {
     source.starts_with('/') || source.starts_with('.') || source.starts_with('~')
 }
 
@@ -506,8 +599,25 @@ mod tests {
     }
 
     fn expand_text(text: &str) -> Result<String, String> {
-        let vars = vars();
-        interpolate(text, &|name| lookup(&vars, name))
+        host(Path::new("/nowhere"), false, &[]).expand(text)
+    }
+
+    fn host(dir: &Path, kiri: bool, taken: &[(u16, &str)]) -> Host {
+        Host {
+            stack: dir.join("stacks/demo"),
+            data_root: dir.join("DATA"),
+            vars: vars(),
+            kiri,
+            taken: taken
+                .iter()
+                .map(|&(port, proto)| Taken {
+                    port,
+                    proto: proto.into(),
+                    by: "Other".into(),
+                })
+                .collect(),
+            own: Vec::new(),
+        }
     }
 
     struct Scratch(PathBuf);
@@ -531,16 +641,9 @@ mod tests {
         dir: &Path,
         text: &str,
         kiri: bool,
-        taken: &[(u16, String)],
+        taken: &[(u16, &str)],
     ) -> Result<Plan, String> {
-        let host = Host {
-            stack: dir.join("stacks/demo"),
-            data_root: dir.join("DATA"),
-            vars: vars(),
-            kiri,
-            taken: taken.to_vec(),
-        };
-        check(text, &host)
+        check(text, &host(dir, kiri, taken))
     }
 
     #[test]
@@ -600,7 +703,7 @@ mod tests {
         let found: Vec<u16> = ports(&doc, &|_| None)
             .unwrap()
             .iter()
-            .map(|p| p.port)
+            .map(|p| p.of.port)
             .collect();
         assert_eq!(found, vec![9000, 9001]);
     }
@@ -692,14 +795,14 @@ mod tests {
     fn a_taken_port_is_refused() {
         let dir = scratch("port");
         let text = "services:\n  web:\n    image: x\n    ports:\n      - \"8096:8096\"\n      - target: 53\n        published: \"53\"\n        protocol: udp\n";
-        let err = check_in(&dir.0, text, false, &[(8096, "tcp".into())]).unwrap_err();
-        assert!(err.contains("8096/tcp"), "{err}");
+        let err = check_in(&dir.0, text, false, &[(8096, "tcp")]).unwrap_err();
+        assert!(err.contains("8096/tcp") && err.contains("by Other"), "{err}");
         // Same number, other protocol: no clash.
         assert!(check_in(
             &dir.0,
             text,
             false,
-            &[(8096, "udp".into()), (53, "tcp".into())]
+            &[(8096, "udp"), (53, "tcp")]
         )
         .is_ok());
         // Something really listening counts too.
@@ -709,19 +812,17 @@ mod tests {
         assert!(check_in(&dir.0, &text, false, &[])
             .unwrap_err()
             .contains(&port.to_string()));
+        // Unless it is this app's own container, which the new one replaces.
+        let mut host = host(&dir.0, false, &[]);
+        host.own = vec![(port, "tcp".into())];
+        assert_eq!(check(&text, &host), Ok(Plan::default()));
     }
 
     #[test]
     fn app_data_is_only_the_folder_named_after_the_app() {
         let dir = scratch("appdata");
         let data_root = dir.0.join("DATA");
-        let host = Host {
-            stack: dir.0.join("stacks/demo"),
-            data_root: data_root.clone(),
-            vars: vars(),
-            kiri: false,
-            taken: Vec::new(),
-        };
+        let host = host(&dir.0, false, &[]);
         let text = format!(
             "services:\n  web:\n    image: x\n    volumes:\n      - {r}/AppData/$AppID/config:/config\n      - {r}/AppData/$AppID/cache:/cache\n      - {r}/Media:/media\n      - {r}:/all\n",
             r = data_root.display()

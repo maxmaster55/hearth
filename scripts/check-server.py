@@ -1014,6 +1014,163 @@ def store_updates(hearthd):
             ws.sock.close()
 
 
+TUNED = """# From the store.
+name: tuned
+services:
+  web:
+    image: example/tuned:{tag}
+    ports:
+      - "8480:80"
+    environment:
+      TOKEN: change-me
+      ROOT: /data/$AppID
+    volumes:
+      - ./data:/data
+x-casaos:
+  title: Tuned
+  version: "{tag}"
+  developer: Example
+  website: https://tuned.example
+  tips:
+    before_install: Log in as **admin**.
+  port_map: "8480"
+"""
+
+
+def store_settings(hearthd):
+    """What a store app's page asks and sends: its details, what can be set
+    in its file, the file with changes made, and an install with them that
+    keeps them when the store's file changes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        store_file = os.path.join(tmp, "tuned-store", "Apps", "Tuned", "docker-compose.yml")
+        os.makedirs(os.path.dirname(store_file))
+        write = lambda tag: open(store_file, "w").write(TUNED.format(tag=tag))
+        write(1)
+        with demo_hearthd(hearthd, tmp, os.environ.copy(), "Docker API", catalog=True) as (port, data, _):
+            _, ws = login(port)
+            installed = os.path.join(data, "demo", "stacks", "tuned", "compose.yaml")
+            ws.apps(lambda a: "jellyfin" in a)
+            ws.send({"type": "add_source", "location": os.path.join(tmp, "tuned-store")})
+            ws.of("store")
+
+            ws.send({"type": "offer", "id": "tuned"})
+            offer = ws.of("offer") or {}
+            setup = offer.get("setup") or {}
+            settings = {s["key"]: s for service in setup.get("services", []) for s in service["settings"]}
+            check("a store app's page has its details before it is installed",
+                  (offer.get("version"), offer.get("developer")) == ("1", "Example")
+                  and offer["links"] == [["Website", "https://tuned.example"]]
+                  and offer["app"]["name"] == "Tuned" and offer["app"]["tips"] == "Log in as **admin**."
+                  and not offer["app"]["installed"], offer)
+            check("and every port, folder and variable that can be set",
+                  {key: s["value"] for key, s in settings.items()} == {
+                      "web/port/80/tcp": "8480", "web/folder//data": "./data",
+                      "web/variable/TOKEN": "change-me", "web/variable/ROOT": "/data/tuned"}
+                  and settings["web/port/80/tcp"]["web"] and setup["text"] == TUNED.format(tag=1)
+                  and setup["path"] == installed and not setup["problem"]
+                  and not any(s["problem"] for s in settings.values()), setup)
+
+            def ask(seq, changes, text=TUNED.format(tag=1)):
+                ws.send({"type": "setup", "id": "tuned", "seq": seq, "text": text,
+                         "changes": [{"key": key, "value": value} for key, value in changes.items()]})
+                return ws.of("setup") or {}
+
+            def first(setup, key):
+                return next(s for service in setup["services"] for s in service["settings"] if s["key"] == key)
+
+            taken = ask(7, {"web/port/80/tcp": "8096"})
+            said = first(taken, "web/port/80/tcp")
+            check("a port another app has is said at once, with one that is free",
+                  taken["seq"] == 7 and "Jellyfin" in said["problem"] and said["instead"] == "8097", said)
+            wrong = ask(8, {"web/port/80/tcp": "http"})
+            said = first(wrong, "web/port/80/tcp")
+            check("what is not a port is shown as typed and left out of the file",
+                  said["value"] == "http" and "port number" in said["problem"] and wrong["text"] == TUNED.format(tag=1), wrong)
+            broken = ask(9, {}, "services: [oops")
+            check("a file that is not YAML says so and has no settings", broken["problem"] and not broken["services"], broken)
+            changes = {"web/port/80/tcp": "8481", "web/variable/TOKEN": "a$b \"c\" # d"}
+            tuned = lambda tag: (TUNED.format(tag=tag).replace('"8480:80"', '"8481:80"')
+                                 .replace("TOKEN: change-me", 'TOKEN: "a$$b \\"c\\" # d"')
+                                 .replace('port_map: "8480"', 'port_map: "8481"'))
+            good = ask(10, changes)
+            check("a change rewrites its own value and nothing else", good["text"] == tuned(1) and not good["problem"], good["text"])
+            check("and asking changes nothing on the server", not os.path.exists(installed))
+
+            sent = [{"key": key, "value": value} for key, value in changes.items()]
+            ws.send({"type": "install", "id": "tuned", "compose": TUNED.format(tag=1),
+                     "changes": [{"key": "web/port/80/tcp", "value": "http"}]})
+            error = ws.of("error")
+            check("an install with a change that cannot be made is refused",
+                  error and "port number" in error["text"] and not os.path.exists(installed), error)
+            ws.send({"type": "install", "id": "tuned", "compose": TUNED.format(tag=1), "changes": sent})
+            state, _ = ws.job("Installing Tuned")
+            apps = ws.apps(lambda a: a.get("tuned", {}).get("state") == "running")
+            check("an install takes the changes with it, and opens on the port chosen",
+                  state == "done" and open(installed).read() == tuned(1) and apps and apps["tuned"]["port"] == 8481,
+                  open(installed).read())
+            ws.send({"type": "offer", "id": "tuned"})
+            offer = ws.of("offer") or {}
+            check("its page knows it is installed", offer.get("app", {}).get("installed"), offer.get("app"))
+
+            write(2)
+            ws.send({"type": "check_updates"})
+            flagged = ws.apps(lambda a: a.get("tuned", {}).get("update"), 15)
+            ws.send({"type": "update", "id": "tuned"})
+            state, _ = ws.job("Updating Tuned")
+            check("the store's next file is taken with the same choices made in it",
+                  flagged is not None and state == "done" and open(installed).read() == tuned(2), open(installed).read())
+            write(3)
+            ws.send({"type": "save_compose", "id": "tuned", "text": tuned(2) + "# mine\n"})
+            ws.job("Applying changes to Tuned")
+            ws.send({"type": "check_updates"})
+            ws.apps(lambda a: a.get("tuned", {}).get("update"), 15)
+            ws.send({"type": "update", "id": "tuned"})
+            error = ws.of("error")
+            check("but never over an edit made since",
+                  error and "not the store's file as installed" in error["text"]
+                  and open(installed).read() == tuned(2) + "# mine\n", error)
+            # The port chosen is one the store's next file publishes too.
+            ws.send({"type": "save_compose", "id": "tuned", "text": tuned(2)})
+            ws.job("Applying changes to Tuned")
+            with open(store_file, "w") as handle:
+                handle.write(TUNED.format(tag=4).replace('      - "8480:80"\n', '      - "8480:80"\n      - "8481:443"\n'))
+            ws.send({"type": "check_updates"})
+            ws.apps(lambda a: a.get("tuned", {}).get("update"), 15)
+            ws.send({"type": "update", "id": "tuned"})
+            error = ws.of("error")
+            check("nor when a port would be in the file twice",
+                  error and "8481/tcp is in this file twice" in error["text"] and open(installed).read() == tuned(2), error)
+
+            def add(name, text):
+                file = os.path.join(tmp, "tuned-store", "Apps", name, "docker-compose.yml")
+                os.makedirs(os.path.dirname(file))
+                with open(file, "w") as handle:
+                    handle.write(text)
+
+            # Docker reads this list; a stricter reader does not.
+            outdented = "name: outdented\nservices:\n  web:\n    image: example/outdented:1\n    command: [\n      \"serve\"\n    ]\n    ports:\n      - \"8490:80\"\n"
+            add("Outdented", outdented)
+            add("Immich", "name: immich\nservices:\n  web:\n    image: example/immich:1\n    ports:\n      - \"8491:80\"\n")
+            ws.send({"type": "offer", "id": "outdented"})
+            setup = (ws.of("offer") or {}).get("setup") or {}
+            check("a file whose settings cannot be changed one by one still shows them",
+                  setup.get("problem") == "" and [(s["value"], s["fixed"]) for s in setup["services"][0]["settings"]] == [("8490", True)], setup)
+            ws.send({"type": "install", "id": "outdented", "compose": outdented, "changes": []})
+            state, _ = ws.job("Installing Outdented")
+            check("and installs as it is", state == "done")
+            ws.send({"type": "offer", "id": "immich"})
+            setup = (ws.of("offer") or {}).get("setup") or {}
+            check("an app made elsewhere with the same name is said to be in the way", "called immich" in setup.get("problem", ""), setup)
+            ws.send({"type": "install", "id": "immich", "compose": setup.get("text"), "changes": []})
+            error = ws.of("error")
+            check("and is not replaced", error and "called immich" in error["text"]
+                  and not os.path.exists(os.path.join(data, "demo", "stacks", "immich")), error)
+            ws.send({"type": "offer", "id": "nosuchapp"})
+            none = ws.of("no_offer")
+            check("an app in no store has no page", none and none["id"] == "nosuchapp" and "no longer in a store" in none["text"], none)
+            ws.sock.close()
+
+
 def crashes(hearthd):
     """What Activity says of an app that crashes: its alert the first time,
     and always how it is now."""
@@ -2369,6 +2526,7 @@ def main():
     install_checks(args.hearthd)
     custom_install(args.hearthd)
     store_updates(args.hearthd)
+    store_settings(args.hearthd)
     crashes(args.hearthd)
     privileged_helper(args.hearthd)
     agent_relay(args.hearthd)
@@ -2428,7 +2586,7 @@ def run(port, tmp, files):
     check("the socket opens with a session", ws.status == 101, ws.status)
 
     hello = ws.of("hello")
-    check("hello describes the server", hello and hello["demo"] and hello["version"] == 13
+    check("hello describes the server", hello and hello["demo"] and hello["version"] == 14
           and hello["caps"] == {"terminal": True, "files": True, "power": True, "mount": False, "agent": False}, hello and hello["caps"])
 
     # ---- Apps -------------------------------------------------------------
