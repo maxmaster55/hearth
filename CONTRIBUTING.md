@@ -32,6 +32,19 @@ or a check in `scripts/check-*.py`) for the behaviour it changes.
 - When a WebSocket or HTTP message changes shape, bump `VERSION` in the
   proto crate and update [docs/api.md](docs/api.md).
 
+## Releases
+
+1. Raise the version in `Cargo.toml`, run `cargo update --workspace`, write
+   what is new in `docs/releases/v<version>.md`, and merge that. The pull
+   request builds the release files once, without publishing them.
+2. Open [Release](https://github.com/maxmaster55/hearth/actions/workflows/release.yml)
+   under Actions and press **Run workflow**. It builds `main`, tags it, and
+   publishes the release with its files and notes. Every installed Hearth
+   offers it within a day.
+
+A release published by hand without its files gets them the same way, a few
+minutes later.
+
 ## Licence
 
 By contributing you agree your work is released under the project's

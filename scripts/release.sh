@@ -7,8 +7,9 @@
 #                                           install and uninstall scripts
 #   dist/hearth-linux-<arch>.tar.gz.sha256  its sha256, as sha256sum prints it
 #
-# Attach both to a GitHub release whose tag is the workspace version
-# (v0.2.0 for 0.2.0); self-update ignores drafts and pre-releases.
+# .github/workflows/release.yml runs this and attaches both to a GitHub
+# release whose tag is the workspace version (v0.2.0 for 0.2.0);
+# self-update ignores drafts and pre-releases.
 # HEARTH_TARGET=aarch64-unknown-linux-gnu builds arm64 on another machine,
 # given that target's linker.
 set -eu
