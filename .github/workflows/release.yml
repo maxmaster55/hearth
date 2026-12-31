@@ -2,7 +2,8 @@
 #
 # It builds the version in Cargo.toml with scripts/release.sh, tags it, and
 # publishes it with both files and the notes from docs/releases/. Nothing is
-# public until the files are there, so a failed run can simply be run again.
+# public until the files are there. If a run fails, press Run workflow again
+# rather than Re-run, which would build the same old commit.
 name: Release
 
 on:
@@ -26,7 +27,7 @@ permissions:
 
 # One release at a time.
 concurrency:
-  group: release-${{ github.head_ref || 'publish' }}
+  group: release-${{ github.event.pull_request.number || 'publish' }}
 
 defaults:
   run:
@@ -63,25 +64,27 @@ jobs:
               [ -s "$notes" ] || stop "Write what is new in $version in $notes."
               ;;
           release)
-              [ "$PUBLISHED" = "$tag" ] || stop "The release is tagged $PUBLISHED, but this is Hearth $version."
+              [ "$PUBLISHED" = "$tag" ] || stop "The release is tagged $PUBLISHED, but its tag has to be $tag, from the version in Cargo.toml."
               ;;
           workflow_dispatch)
               [ "$GITHUB_REF" = refs/heads/main ] || stop "Releases are made from main."
-              if files=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[].name' 2>/dev/null); then
-                  if grep -qxF "$file" <<< "$files" && grep -qxF "$file.sha256" <<< "$files"; then
-                      stop "Hearth $version is already released. Raise the version in Cargo.toml first."
-                  fi
-              else
+              # The tag if it is released, then its files. Not hidden in an if:
+              # an error here must stop the run, not read as "not released".
+              found=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                  --jq ".[] | select(.tag_name == \"$tag\" and (.draft | not)) | .tag_name, .assets[].name")
+              if [ -z "$found" ]; then
                   [ -s "$notes" ] || stop "Write what is new in $version in $notes."
+              elif grep -qxF "$file" <<< "$found" && grep -qxF "$file.sha256" <<< "$found"; then
+                  stop "Hearth $version is already released. Raise the version in Cargo.toml first."
+              fi
+              # The files must come from the commit the tag is on.
+              tagged=$(git ls-remote origin "refs/tags/$tag")
+              if [ -n "$tagged" ]; then
+                  git fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+                  git checkout --quiet "$tag"
               fi
               ;;
           esac
-
-          # The files must come from the commit the tag is on.
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] &&
-              git fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null; then
-              git checkout --quiet "$tag"
-          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -138,6 +141,9 @@ jobs:
           else
               # Stays a draft until both files are up.
               gh release create "$TAG" dist/* --target "$COMMIT" \
-                  --title "Hearth ${TAG#v}" --notes-file "docs/releases/$TAG.md"
+                  --title "Hearth ${TAG#v}" --notes-file "docs/releases/$TAG.md" || {
+                  echo "::error::Nothing was published. Press Run workflow again, not Re-run: main may have changed during the build."
+                  exit 1
+              }
           fi
           echo "[Hearth ${TAG#v}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG) is out." >> "$GITHUB_STEP_SUMMARY"
