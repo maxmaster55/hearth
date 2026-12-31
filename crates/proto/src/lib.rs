@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump it when a message changes shape.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 /// Everything the dashboard shows, sampled at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -286,6 +286,92 @@ pub struct StoreApp {
     /// Named in its store's `recommend-list.json`.
     #[serde(default)]
     pub recommended: bool,
+}
+
+/// One store app in full: what its page shows before it is installed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub app: StoreApp,
+    /// Empty when the file does not say.
+    pub version: String,
+    /// Who makes the app, or else who packaged it for the store.
+    pub developer: String,
+    /// Its website, code and the like: a word for each, and a web address.
+    pub links: Vec<(String, String)>,
+    /// Web addresses of pictures.
+    pub screenshots: Vec<String>,
+    /// CPU architectures it runs on; empty for any.
+    pub architectures: Vec<String>,
+    pub setup: Setup,
+}
+
+/// A compose file about to be installed, and what can be set in it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Setup {
+    /// The app it installs as.
+    pub id: String,
+    /// The number of the question it answers; 0 in an [`Offer`].
+    #[serde(default)]
+    pub seq: u32,
+    /// The file, with every change that could be made in it.
+    pub text: String,
+    /// Where it will be written.
+    pub path: String,
+    pub services: Vec<ServiceSetup>,
+    /// Why it cannot be installed like this, when no one setting is to blame.
+    pub problem: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServiceSetup {
+    pub name: String,
+    pub image: String,
+    /// What it can get at beyond its own folders and ports, such as Docker
+    /// itself: one sentence each.
+    pub reach: Vec<String>,
+    pub settings: Vec<Setting>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingKind {
+    /// A port on the server.
+    Port,
+    /// A folder on the server.
+    Folder,
+    /// An environment variable.
+    Variable,
+}
+
+/// One value in a compose file that a person may want to choose.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Setting {
+    /// Names it in a [`Change`].
+    pub key: String,
+    pub kind: SettingKind,
+    /// The port or folder inside the container, or the variable's name.
+    pub name: String,
+    /// What the store says it is for. Often empty.
+    pub about: String,
+    /// With compose's own variables filled in.
+    pub value: String,
+    /// It is shown, but only changed in the file.
+    pub fixed: bool,
+    /// The port the app's web page is on.
+    pub web: bool,
+    /// What else there is to know about the value.
+    pub note: String,
+    /// Why the app cannot be installed with this value. Empty when it can.
+    pub problem: String,
+    /// A value that would do instead, when there is a problem and one is known.
+    pub instead: String,
+}
+
+/// A new value for the setting named `key`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub key: String,
+    pub value: String,
 }
 
 /// A store the catalog is read from.
@@ -601,7 +687,11 @@ pub enum ServerMsg {
         #[serde(default)]
         sources: Vec<Source>,
     },
-    /// The compose file of an app, or of a catalog entry about to be installed.
+    /// Answers `ClientMsg::Offer`.
+    Offer(Box<Offer>),
+    /// Answers `ClientMsg::Setup`.
+    Setup(Setup),
+    /// The compose file of an app, or of one about to be installed.
     Compose {
         id: String,
         text: String,
@@ -824,10 +914,26 @@ pub enum ClientMsg {
         id: String,
         store: bool,
     },
-    /// Install a catalog app with this compose text.
+    /// Everything about one store app. Answered with `Offer`.
+    Offer {
+        id: String,
+    },
+    /// What `changes` make of the compose file `text`, before installing it
+    /// as app `id`. Changes nothing on the server. Answered with `Setup`,
+    /// which carries `seq` back: someone typing has asked again by then.
+    Setup {
+        id: String,
+        #[serde(default)]
+        seq: u32,
+        text: String,
+        changes: Vec<Change>,
+    },
+    /// Install a catalog app with this compose text and these changes to it.
     Install {
         id: String,
         compose: String,
+        #[serde(default)]
+        changes: Vec<Change>,
     },
     SaveCompose {
         id: String,

@@ -71,8 +71,24 @@ pub struct Meta {
     /// `architectures: []`, means every architecture. CasaOS hides that app.
     pub architectures: Vec<String>,
     pub version: Option<String>,
-    /// Guidance shown before install, as plain text.
+    /// Guidance shown before install, as the store wrote it: often Markdown.
     pub tips: Option<String>,
+    /// Who makes the app, or else who packaged it.
+    pub developer: Option<String>,
+    /// Its website and the like: a word for each, and a web address.
+    pub links: Vec<(String, String)>,
+    /// Web addresses of pictures.
+    pub screenshots: Vec<String>,
+}
+
+/// The locales a store's text is taken from, the first that is there.
+pub const ENGLISH: [&str; 4] = ["en_us", "en_US", "en_GB", "custom"];
+
+/// Only web addresses: the value ends up in an `<img src>` or a link.
+fn web_address(url: &str) -> Option<String> {
+    let url = url.trim();
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    web.then(|| url.to_owned())
 }
 
 /// The architecture name CasaOS lists for this machine (`amd64`, `arm64`, …).
@@ -143,6 +159,20 @@ impl Meta {
             version: String,
             #[serde(default)]
             tips: Option<serde_yaml_ng::Value>,
+            #[serde(default, deserialize_with = "lossy")]
+            developer: String,
+            #[serde(default, deserialize_with = "lossy")]
+            author: String,
+            #[serde(default, deserialize_with = "lossy")]
+            website: String,
+            #[serde(default, deserialize_with = "lossy")]
+            docs: String,
+            #[serde(default, deserialize_with = "lossy")]
+            repo: String,
+            #[serde(default, deserialize_with = "lossy")]
+            support: String,
+            #[serde(default, deserialize_with = "lossy")]
+            screenshot_link: Vec<String>,
         }
         let Some(block) = serde_yaml_ng::from_str::<File>(compose)
             .ok()
@@ -154,10 +184,7 @@ impl Meta {
             title: block.title.and_then(Text::english),
             tagline: block.tagline.and_then(Text::english),
             description: block.description.and_then(Text::english),
-            // Only web addresses: the value ends up in an <img src>.
-            icon: block
-                .icon
-                .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+            icon: block.icon.as_deref().and_then(web_address),
             category: block.category.filter(|c| !c.trim().is_empty()),
             port: block.port_map.and_then(|value| match value {
                 serde_yaml_ng::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
@@ -171,6 +198,24 @@ impl Meta {
             architectures: read_arches(block.architectures),
             version: clean_version(&block.version),
             tips: block.tips.as_ref().and_then(tips_of),
+            developer: [block.developer, block.author]
+                .into_iter()
+                .map(|name| name.trim().to_owned())
+                .find(|name| !name.is_empty()),
+            links: [
+                ("Website", block.website),
+                ("Documentation", block.docs),
+                ("Source code", block.repo),
+                ("Support", block.support),
+            ]
+            .into_iter()
+            .filter_map(|(word, url)| Some((word.to_owned(), web_address(&url)?)))
+            .collect(),
+            screenshots: block
+                .screenshot_link
+                .iter()
+                .filter_map(|url| web_address(url))
+                .collect(),
         }
     }
 }
@@ -187,7 +232,7 @@ impl Text {
     fn english(self) -> Option<String> {
         match self {
             Text::Plain(text) => Some(text),
-            Text::Localised(map) => ["en_us", "en_US", "en_GB", "custom"]
+            Text::Localised(map) => ENGLISH
                 .iter()
                 .find_map(|key| map.get(*key).cloned())
                 .or_else(|| map.into_values().next()),

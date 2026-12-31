@@ -15,6 +15,9 @@ serde_json.workspace = true
 # Query strings; already in the tree through axum.
 serde_urlencoded = "0.7"
 serde_yaml_ng.workspace = true
+# Says where in a compose file each value is written, to change one and
+# leave the rest as it is.
+saphyr-parser = "0.5"
 ureq.workspace = true
 zip.workspace = true
 axum = { version = "0.8", features = ["ws"] }

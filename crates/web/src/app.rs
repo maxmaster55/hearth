@@ -3,7 +3,7 @@
 
 use hearth_proto::{App, AppDetail, AppState, BackupEvery, BackupFile, ClientMsg, ContainerDetail};
 
-use crate::{dom, fmt, parts, shapes, sheet, store, tiles, with, Ui};
+use crate::{dom, fmt, parts, sheet, store, tiles, with, Ui};
 
 /// Log lines kept on the page; older ones scroll away.
 const KEEP_LINES: usize = 1500;
@@ -183,13 +183,7 @@ impl Ui {
                 self.load(ClientMsg::BackupCopies);
                 self.load(ClientMsg::Backups { id: app.id.clone() });
             }
-            let outline = shapes::Morph::new(&shapes::cookie(), &shapes::cookie()).points(0.0);
-            let avatar = dom::id("app-avatar");
-            avatar.set_class_name(&format!("avatar big t{}", tiles::tone(&app.id)));
-            avatar.set_inner_html(&format!(
-                r#"<svg viewBox="-0.08 -0.08 1.16 1.16"><polygon points="{outline}"></polygon></svg><b>{}</b>"#,
-                tiles::mark(&app.name, app.icon.as_deref())
-            ));
+            tiles::draw_big(&dom::id("app-avatar"), &app.id, &app.name, app.icon.as_deref());
         }
         dom::text(&dom::id("app-name"), &app.name);
         let kind = if app.containers.len() > 1 {

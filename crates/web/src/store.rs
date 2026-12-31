@@ -1,4 +1,5 @@
-//! The app store page, and the compose editor it shares with the app page.
+//! The app store page, and the compose editor for a custom install and for
+//! an app that is installed. A store app's own page is in `offer.rs`.
 
 use hearth_proto::{ClientMsg, Source, StoreApp};
 
@@ -7,7 +8,6 @@ use crate::{dom, fmt, sheet, tiles, with, Ui};
 /// Why a compose file was asked for.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Purpose {
-    Install,
     Edit,
     /// A pasted file or `docker run` line, or a clone, as a new app.
     Custom,
@@ -23,9 +23,16 @@ pub(crate) struct State {
     store: String,
     /// What was typed into the search box.
     query: String,
+    /// How far down the page was when one of its apps was opened.
+    pub(crate) scroll: Option<f64>,
 }
 
 impl State {
+    /// The app listed as `id`.
+    pub(crate) fn app(&self, id: &str) -> Option<&StoreApp> {
+        self.apps.iter().find(|app| app.id == id)
+    }
+
     /// Nothing filtered, nothing typed.
     fn clear_filters(&mut self) {
         self.filter = "All".into();
@@ -233,15 +240,19 @@ impl Ui {
                     format!(r#"<p class="note">{}</p>"#, dom::esc(&app.engine_note))
                 };
                 format!(
-                    r#"{note}<button class="primary small" data-install="{}" type="button">Install</button>"#,
-                    dom::esc(&app.id)
+                    r##"{note}<a class="primary small" href="#store/{}" aria-label="Install {}">Install</a>"##,
+                    dom::esc(&app.id),
+                    dom::esc(&app.name)
                 )
             };
+            // The whole card is the link to the app's page: the stylesheet
+            // stretches the name's over it, under the button.
             cards.push(format!(
-                r#"<article class="tile"><div class="tile-top"><span class="mini t{}" aria-hidden="true">{}</span><span class="state">{}</span></div><div class="tile-body"><div class="tile-name">{}</div><p>{}</p></div><div class="tile-foot">{from}{recommended}</div>{action}</article>"#,
+                r##"<article class="tile"><div class="tile-top"><span class="mini t{}" aria-hidden="true">{}</span><span class="state">{}</span></div><div class="tile-body"><a class="tile-name" href="#store/{}">{}</a><p>{}</p></div><div class="tile-foot">{from}{recommended}</div>{action}</article>"##,
                 tiles::tone(&app.id),
                 tiles::mark(&app.name, app.icon.as_deref()),
                 dom::esc(&app.category),
+                dom::esc(&app.id),
                 dom::esc(&app.name),
                 dom::esc(&app.tagline),
             ));
@@ -288,23 +299,6 @@ impl Ui {
             return;
         };
         let (title, intro, ok) = match purpose {
-            Purpose::Install => {
-                let app = self.store.apps.iter().find(|a| a.id == id);
-                let name = app.map_or(id.as_str(), |a| a.name.as_str());
-                let about = app.map(|a| a.description.as_str()).unwrap_or_default();
-                // Tips from the file, then which engine will run it.
-                let tips: String = app
-                    .into_iter()
-                    .flat_map(|a| [a.tips.as_str(), a.engine_note.as_str()])
-                    .filter(|text| !text.is_empty())
-                    .map(|text| format!("<p>{}</p>", dom::esc(text)))
-                    .collect();
-                (
-                    format!("Install {name}"),
-                    format!("<p>{}</p>{tips}<p>This is the compose file that will be written. Change ports, folders or passwords here before installing.</p>", dom::esc(about)),
-                    "Install",
-                )
-            }
             Purpose::Custom => (
                 format!("Install {id}"),
                 "<p>This is the compose file that will be written. Check the image, ports and folders, then install. A missing folder is created only inside the data root or the app's own folder. A run line's --name becomes the app's name; its container is named by the app.</p>".to_owned(),
@@ -325,7 +319,6 @@ impl Ui {
             let text = dom::id("sheet-compose").unchecked_text();
             with(|ui| {
                 ui.request(match purpose {
-                    Purpose::Install => ClientMsg::Install { id, compose: text },
                     Purpose::Custom => ClientMsg::InstallCustom { name: id, text },
                     Purpose::Edit => ClientMsg::SaveCompose { id, text },
                 })
@@ -472,16 +465,6 @@ pub(crate) fn wire() {
                 true,
                 move || with(|ui| ui.request(ClientMsg::RemoveSource { id })),
             );
-        }
-    });
-    dom::listen_forever(&dom::id("store-grid"), "click", |e: web_sys::Event| {
-        if let Some(id) =
-            dom::hit(&e, "[data-install]").and_then(|b| b.get_attribute("data-install"))
-        {
-            with(|ui| {
-                ui.compose_for = Some(Purpose::Install);
-                ui.request(ClientMsg::GetCompose { id, store: true });
-            });
         }
     });
     dom::listen_forever(&dom::id("store-filters"), "click", |e: web_sys::Event| {

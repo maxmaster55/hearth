@@ -221,6 +221,7 @@ fn host_for(shared: &Shared, id: &str) -> preflight::Host {
         vars: shared.compose_vars(id),
         kiri: false,
         taken: Vec::new(),
+        own: Vec::new(),
     }
 }
 

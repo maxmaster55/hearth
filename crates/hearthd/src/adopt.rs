@@ -170,6 +170,7 @@ pub fn plan(options: &Options, taken: impl Fn(&str) -> bool) -> Plan {
             vars: crate::compose_vars(&id, options.owner),
             kiri: false,
             taken: Vec::new(),
+            own: Vec::new(),
         };
         // A relative path resolves somewhere else beside the copy: a new,
         // empty folder, or a different one.

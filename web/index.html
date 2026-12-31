@@ -249,6 +249,62 @@
     </section>
   </div>
 
+  <div class="page" data-page="offer" hidden>
+    <a class="more back" href="#store"><span class="icon" data-icon="arrow-left"></span>Store</a>
+    <div class="offer" id="offer-body" hidden>
+      <section class="app-hero" data-enter>
+        <span class="avatar big" id="offer-avatar" aria-hidden="true"></span>
+        <div class="app-title">
+          <h1 id="offer-name"></h1>
+          <p id="offer-tagline"></p>
+          <p class="offer-note" id="offer-note" hidden></p>
+          <p class="offer-note wrong" id="offer-wrong" hidden></p>
+        </div>
+        <div class="app-main">
+          <button class="more" data-offer="settings" type="button">Settings</button>
+          <button class="primary small" data-offer="install" type="button">Install</button>
+          <a class="primary small" id="offer-app" hidden>Go to the app</a>
+        </div>
+      </section>
+      <div class="row top">
+        <div class="offer-main">
+          <section class="panel" aria-label="About" data-enter>
+            <h2>About</h2>
+            <div class="prose" id="offer-about"></div>
+            <button class="more" id="offer-more" data-offer="about" type="button" hidden>Read more</button>
+            <div class="shots" id="offer-shots"></div>
+          </section>
+          <section class="panel" aria-label="Good to know" id="offer-tips-panel" data-enter hidden>
+            <h2>Good to know</h2>
+            <div class="prose" id="offer-tips"></div>
+          </section>
+        </div>
+        <section class="panel app-side" aria-label="Details" data-enter>
+          <h2>Details</h2>
+          <dl class="facts" id="offer-facts"></dl>
+          <div id="offer-reach-part" hidden><h3>What it can reach</h3><ul class="reach" id="offer-reach"></ul></div>
+          <div class="actions" id="offer-links"></div>
+        </section>
+      </div>
+      <section class="panel" aria-label="Settings" id="offer-setup" data-enter hidden>
+        <div class="panel-head">
+          <h2>Settings</h2>
+          <div class="filters" id="offer-view" role="group" aria-label="How to edit"><button class="filter" data-offer="fields" aria-pressed="true" type="button">Fields</button><button class="filter" data-offer="file" aria-pressed="false" type="button">Compose file</button></div>
+        </div>
+        <div class="settings-form" id="offer-fields"></div>
+        <p class="empty" id="offer-none" hidden>This app has no ports, folders or variables to set.</p>
+        <div id="offer-file" hidden><textarea id="offer-text" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="Compose file"></textarea></div>
+        <div class="settings-foot">
+          <div>
+            <p class="settings-problem" id="offer-problem" role="status" tabindex="-1" hidden></p>
+            <p class="path">Installing writes the compose file to <code id="offer-path"></code></p>
+          </div>
+          <div class="actions"><button class="more" data-offer="reset" type="button" hidden>Reset</button><button class="primary small" data-offer="install" type="button">Install</button></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
   <div class="page" data-page="storage" hidden>
     <h1 data-enter>Storage</h1>
     <section class="panel" aria-label="Disks" data-enter>

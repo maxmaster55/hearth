@@ -134,15 +134,19 @@ light or dark setting.
   app's page has its containers, ports, storage, environment (secrets
   masked), CPU and memory, live logs, restart, update, back up, and its
   compose file to edit.
-- **Store.** One-click installs from a catalog of compose files. You see,
-  and can change, the file before it is written. Add more stores by URL
+- **Store.** Installs from a catalog of compose files. Each app has a page
+  with its description, screenshots and what it can reach on your server.
+  Its ports, folders and variables are fields there, checked as you type
+  (a port another app has, a folder that is missing), or edit the compose
+  file itself, before anything is written. Add more stores by URL
   (a CasaOS app store zip, such as the official one or Big Bear's) or by a
   folder on the server; they are downloaded again twice a day. Custom
   install takes a pasted compose file or `docker run` line, and Clone
   copies an installed app under a new name.
 - **Updates.** Compares each image with its registry without pulling, and
-  offers a store's new compose file for an app installed from it (never
-  over a file you edited).
+  offers a store's new compose file for an app installed from it. The
+  ports, folders and variables chosen when it was installed are kept; a
+  file you edited yourself is never written over.
 - **Backups.** An app's folder, compose file and data, and its folder in
   `/DATA/AppData`, by hand or every day or week, and restored from the app
   page in one click. A scheduled one that fails is an alert.

@@ -25,6 +25,7 @@ mod ops;
 mod preflight;
 mod privileged;
 mod runline;
+mod setup;
 mod shares;
 mod smart;
 mod sources;
