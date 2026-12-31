@@ -1,0 +1,149 @@
+# A release at the press of a button: Actions > Release > Run workflow.
+#
+# It builds the version in Cargo.toml with scripts/release.sh, tags it, and
+# publishes it with both files and the notes from docs/releases/. Nothing is
+# public until the files are there. If a run fails, press Run workflow again
+# rather than Re-run, which would build the same old commit.
+name: Release
+
+on:
+  workflow_dispatch:
+  # A release published by hand without its files: build and add them.
+  release:
+    types: [published]
+  # Builds and never publishes, so that what would break a release shows
+  # before the button is pressed.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.lock
+      - Cargo.toml
+      - docs/releases/**
+      - scripts/build-web.sh
+      - scripts/release.sh
+
+permissions:
+  contents: read
+
+# One release at a time.
+concurrency:
+  group: release-${{ github.event.pull_request.number || 'publish' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.event_name != 'release' || toJSON(github.event.release.assets) == '[]'
+    # Not ubuntu-latest: hearthd needs the glibc it was built with, or newer.
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Find what to release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED: ${{ github.event.release.tag_name }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          tag=v$version
+          notes=docs/releases/$tag.md
+          file=hearth-linux-amd64.tar.gz
+
+          case $GITHUB_EVENT_NAME in
+          pull_request)
+              [ -s "$notes" ] || stop "Write what is new in $version in $notes."
+              ;;
+          release)
+              [ "$PUBLISHED" = "$tag" ] || stop "The release is tagged $PUBLISHED, but its tag has to be $tag, from the version in Cargo.toml."
+              ;;
+          workflow_dispatch)
+              [ "$GITHUB_REF" = refs/heads/main ] || stop "Releases are made from main."
+              # The tag if it is released, then its files. Not hidden in an if:
+              # an error here must stop the run, not read as "not released".
+              found=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                  --jq ".[] | select(.tag_name == \"$tag\" and (.draft | not)) | .tag_name, .assets[].name")
+              if [ -z "$found" ]; then
+                  [ -s "$notes" ] || stop "Write what is new in $version in $notes."
+              elif grep -qxF "$file" <<< "$found" && grep -qxF "$file.sha256" <<< "$found"; then
+                  stop "Hearth $version is already released. Raise the version in Cargo.toml first."
+              fi
+              # The files must come from the commit the tag is on.
+              tagged=$(git ls-remote origin "refs/tags/$tag")
+              if [ -n "$tagged" ]; then
+                  git fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+                  git checkout --quiet "$tag"
+              fi
+              ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install the tools
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+          cargo install --locked wasm-bindgen-cli --version "$(sh scripts/build-web.sh --bindgen-version)"
+
+      - name: Build
+        run: sh scripts/release.sh
+
+      - name: Check the files
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          (cd dist && sha256sum -c hearth-linux-amd64.tar.gz.sha256)
+          tar -xzf dist/hearth-linux-amd64.tar.gz -C "$RUNNER_TEMP"
+          said=$("$RUNNER_TEMP/hearth/hearthd" --version)
+          [ "$said" = "hearthd ${TAG#v}" ] || { echo "::error::The build says it is $said, not ${TAG#v}."; exit 1; }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only part that may write to the repository. It builds nothing.
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --clobber
+          else
+              # Stays a draft until both files are up.
+              gh release create "$TAG" dist/* --target "$COMMIT" \
+                  --title "Hearth ${TAG#v}" --notes-file "docs/releases/$TAG.md" || {
+                  echo "::error::Nothing was published. Press Run workflow again, not Re-run: main may have changed during the build."
+                  exit 1
+              }
+          fi
+          echo "[Hearth ${TAG#v}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG) is out." >> "$GITHUB_STEP_SUMMARY"
